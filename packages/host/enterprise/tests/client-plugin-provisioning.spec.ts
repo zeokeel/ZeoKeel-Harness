@@ -138,6 +138,7 @@ interface FakeManager {
   manager: PluginManagerLike
   listBundles: ReturnType<typeof vi.fn>
   installBundle: ReturnType<typeof vi.fn>
+  removeBundle: ReturnType<typeof vi.fn>
 }
 
 function fakeManager(
@@ -146,7 +147,13 @@ function fakeManager(
 ): FakeManager {
   const listBundles = vi.fn(async () => bundles)
   const installBundle = vi.fn(async () => ({ application }))
-  return { manager: { listBundles, installBundle } as PluginManagerLike, listBundles, installBundle }
+  const removeBundle = vi.fn(async () => ({ application }))
+  return {
+    manager: { listBundles, installBundle, removeBundle } as PluginManagerLike,
+    listBundles,
+    installBundle,
+    removeBundle,
+  }
 }
 
 function fakeCtx(services: Record<string, unknown> = {}): {
@@ -254,18 +261,33 @@ describe('global client plugin provisioning', () => {
     expect(error).not.toHaveBeenCalled()
   })
 
-  it('版本变化：即使同名包已装旧版本，仍然下载并安装新版本', async () => {
+  it('版本变化：先移除旧版本再安装新版本', async () => {
     const bytes = bundleBytes(PACKAGE_NAME, '1.1.0')
     const item = itemFor(bytes, { version: '1.1.0', url: '/api/client/v2/plugins/example-dsh-global-plugin/1.1.0/bundle' })
     const { io, fetchMock, removed } = fakeIo(bytes)
-    const { manager, installBundle } = fakeManager([{ name: item.package_name, version: '1.0.0', installed: true }])
+    const { manager, installBundle, removeBundle } = fakeManager([{ name: item.package_name, version: '1.0.0', installed: true }])
     const { ctx } = fakeCtx({ pluginManager: manager })
 
     await syncClientPlugins(ctx, SESSION, [item], io)
 
+    expect(removeBundle).toHaveBeenCalledWith(item.package_name)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(installBundle).toHaveBeenCalledWith(expect.stringMatching(/\.tgz$/), { enabled: true })
     expect(removed).toEqual(['/tmp/dsh-client-plugin-test'])
+  })
+
+  it('旧版本移除失败：不下载也不安装', async () => {
+    const bytes = bundleBytes(PACKAGE_NAME, '1.1.0')
+    const item = itemFor(bytes, { version: '1.1.0', url: '/api/client/v2/plugins/example-dsh-global-plugin/1.1.0/bundle' })
+    const { io, fetchMock } = fakeIo(bytes)
+    const { manager, installBundle } = fakeManager([{ name: item.package_name, version: '1.0.0', installed: true }])
+    ;(manager as PluginManagerLike).removeBundle = vi.fn(async () => ({ application: 'failed', error: { code: 'remove-failed' } }))
+    const { ctx } = fakeCtx({ pluginManager: manager })
+
+    await syncClientPlugins(ctx, SESSION, [item], io)
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(installBundle).not.toHaveBeenCalled()
   })
 
   it('tarball 内 package.json 的 name/version 与清单不符：拒绝安装', async () => {

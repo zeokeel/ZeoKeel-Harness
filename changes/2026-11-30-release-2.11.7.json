@@ -1,0 +1,29 @@
+{
+  "id": "2026-11-30-release-2.11.7",
+  "status": "implemented",
+  "intent": {
+    "zh": "v2.11.6 的 tag 被误打在 v2.11.5 提交上，受 protect-release-tags 规则保护无法重指；在正确的合并提交上重新发布 v2.11.7，包含 v2.11.5 连接器出站策略与 v2.11.6 全局客户端插件自动更新两项修复。",
+    "en": "The v2.11.6 tag was created on the v2.11.5 commit and cannot be moved under protect-release-tags; re-release as v2.11.7 on the correct merge commit, containing the v2.11.5 connector egress policy and the v2.11.6 global client plugin auto-update fixes."
+  },
+  "modules": [
+    "package.json",
+    "packages/host/desktop/package.json",
+    "docs/releases/v2.11.7.md",
+    "scripts/check-release-notes-migrations.mjs"
+  ],
+  "acceptance": [
+    {
+      "criterion": "版本号 root/desktop 均为 2.11.7，发布说明与 RELEASE_CHAIN 登记 v2.11.7，数据库迁移锚点为「无」。",
+      "evidence": "guard",
+      "command": "node scripts/version.mjs check v2.11.7 && node scripts/check-change-intent.mjs"
+    },
+    {
+      "criterion": "在合并提交上打 v2.11.7 tag 后，tag CI 完成三平台构建、服务端镜像、更新服务器发布与 GitHub Release。",
+      "evidence": "guard",
+      "command": "gh run list --workflow=release.yml"
+    }
+  ],
+  "risk": "v2.11.6 tag 仍指向错误提交且不可删除；本版不依赖该 tag，发布 v2.11.7。",
+  "rollback": "回退到 v2.11.5 客户端/服务端镜像；v2.11.6 tag 保持现状，不再使用。",
+  "verification": []
+}

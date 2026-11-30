@@ -1,0 +1,31 @@
+{
+  "id": "2026-11-30-client-plugin-update",
+  "status": "implemented",
+  "intent": {
+    "zh": "webadmin 上传的全局客户端插件新版本在已装旧版本的客户端上不会自动替换：上游 installBundle 对同名包返回 already-installed，旧版本继续加载，只有手动删除 $DSH_HOME/profiles 才生效。",
+    "en": "New versions of global client plugins uploaded in webadmin were not replacing an older installed version: upstream installBundle returns already-installed, so the old bundle keeps loading until $DSH_HOME/profiles is deleted manually."
+  },
+  "modules": [
+    "packages/host/enterprise/src/client-plugin-provisioning.ts",
+    "packages/host/enterprise/tests/client-plugin-provisioning.spec.ts",
+    "package.json",
+    "packages/host/desktop/package.json",
+    "docs/releases/v2.11.6.md",
+    "scripts/check-release-notes-migrations.mjs"
+  ],
+  "acceptance": [
+    {
+      "criterion": "同名插件已装旧版本时，同步先 removeBundle 再 download/install 新版本；同版本仍跳过。",
+      "evidence": "test",
+      "command": "yarn workspace @zeokeel/dsh-enterprise vitest run tests/client-plugin-provisioning.spec.ts"
+    },
+    {
+      "criterion": "removeBundle 失败/不可用时不下发下载、不安装，日志保留原因。",
+      "evidence": "test",
+      "command": "yarn workspace @zeokeel/dsh-enterprise vitest run tests/client-plugin-provisioning.spec.ts"
+    }
+  ],
+  "risk": "removeBundle 会先移除旧插件再安装；安装失败时客户端暂时没有该插件，下次登录重试；不改变服务端数据。",
+  "rollback": "git revert 本提交并重新发布客户端；已移除旧插件但未装新插件时，可重新登录或手动安装。",
+  "verification": []
+}

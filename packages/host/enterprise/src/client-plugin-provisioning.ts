@@ -46,6 +46,14 @@ export interface PluginManagerLike {
     spec: string,
     options?: { enabled?: boolean },
   ): Promise<{ application?: string; error?: { code?: string; diagnostic?: string } }>
+  /**
+   * Remove an installed bundle so a newer version can be installed.
+   *
+   * Upstream `installBundle` refuses a second version of the same package with
+   * `already-installed`; deleting `$DSH_HOME/profiles` was the only manual
+   * workaround. The install path must remove first, then install.
+   */
+  removeBundle?(name: string): Promise<{ application?: string; error?: { code?: string; diagnostic?: string } }>
 }
 
 /** `desktopRuntime.notify` 的结构面（形状见 desktop/src/runtime.ts 的 DesktopNotification）。 */
@@ -141,9 +149,30 @@ export async function syncClientPlugins(
         log(ctx, 'warn', 'client plugins: ignoring malformed bootstrap entry')
         continue
       }
-      if (isInstalled(bundles, item)) {
+      const installed = installedBundle(bundles, item)
+      if (installed?.version === item.version) {
         log(ctx, 'info', `client plugins: ${item.package_name}@${item.version} already installed; skipping`)
         continue
+      }
+      if (installed !== undefined) {
+        // Upstream installBundle rejects a second version with `already-installed`.
+        // Replacing a version therefore needs removeBundle first; without it the
+        // sync would log a failure and the old bundle would load forever.
+        if (typeof manager.removeBundle !== 'function') {
+          log(ctx, 'error', `client plugins: ${item.package_name}@${installed.version ?? 'unknown'} is installed but the plugin manager has no removeBundle; cannot replace it with ${item.version}`)
+          continue
+        }
+        try {
+          const removed = await manager.removeBundle(item.package_name)
+          if (removed?.application === 'failed' || removed?.application === 'cancelled') {
+            const detail = removed.error?.diagnostic === undefined ? '' : `: ${removed.error.diagnostic}`
+            throw new Error(`removeBundle reported ${removed.error?.code ?? removed.application}${detail}`)
+          }
+          log(ctx, 'info', `client plugins: removed ${item.package_name}@${installed.version ?? 'unknown'} before installing ${item.version}`)
+        } catch (cause) {
+          log(ctx, 'error', `client plugins: ${item.package_name}@${item.version} remove failed: ${describe(cause)}`)
+          continue
+        }
       }
       try {
         const needsRestart = await provisionOne(ctx, session, item, manager, io)
@@ -222,10 +251,9 @@ async function provisionOne(
   }
 }
 
-function isInstalled(bundles: readonly PluginBundleInfo[], item: ClientPluginItem): boolean {
-  return bundles.some((bundle) => bundle !== undefined
+function installedBundle(bundles: readonly PluginBundleInfo[], item: ClientPluginItem): PluginBundleInfo | undefined {
+  return bundles.find((bundle) => bundle !== undefined
     && bundle.name === item.package_name
-    && bundle.version === item.version
     && bundle.installed !== false)
 }
 

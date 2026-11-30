@@ -1,0 +1,50 @@
+{
+  "id": "2026-11-30-release-2.11.8",
+  "status": "implemented",
+  "intent": {
+    "zh": "发布 v2.11.8：包含全局客户端插件替换的两项修复——安装包落到稳定缓存（不再指向安装后即删的临时目录）与运行中插件按覆盖安装更新。客户现场因旧临时路径失效停在插件 0.2.7，无法升级到修复后的 0.2.9。",
+    "en": "Release v2.11.8 containing the two global client plugin replacement fixes: install the tarball into a persistent cache (instead of a temp path deleted right after install) and update a running bundle by installing over it. The field report was stuck on plugin 0.2.7 because the old temp path was gone."
+  },
+  "modules": [
+    "package.json",
+    "packages/host/desktop/package.json",
+    "docs/releases/v2.11.8.md",
+    "scripts/check-release-notes-migrations.mjs",
+    "packages/host/enterprise/src/client-plugin-provisioning.ts",
+    "packages/host/enterprise/tests/client-plugin-provisioning.spec.ts",
+    "changes/2026-11-30-client-plugin-update.json"
+  ],
+  "acceptance": [
+    {
+      "criterion": "版本号 root/desktop 均为 2.11.8，发布说明与 RELEASE_CHAIN 登记 v2.11.8，数据库迁移锚点为「无」；变更记录与发布说明通过根守卫。",
+      "evidence": "guard",
+      "command": "node scripts/version.mjs manifests && node scripts/check-change-intent.mjs && node scripts/check-release-notes-migrations.mjs"
+    },
+    {
+      "criterion": "企业插件同步 13 项测试与两套 TypeScript 检查通过。",
+      "evidence": "test",
+      "command": "cd packages/host/enterprise && npx vitest run tests/client-plugin-provisioning.spec.ts && npx tsc -p tsconfig.json --noEmit && npx tsc -p tsconfig.client.json --noEmit"
+    },
+    {
+      "criterion": "在已通过全量 CI 的合并提交上打 v2.11.8 tag 后，tag CI 完成三平台构建、服务端镜像、更新服务器发布与 GitHub Release。",
+      "evidence": "guard",
+      "command": "gh run list --workflow=release.yml --limit 3"
+    }
+  ],
+  "risk": "本版只改企业插件同步的安装路径与替换策略，不影响模型链路与已有插件加载；历史坏 profile 需要一次性手工清理失效的 file: 依赖。更新服务器与 GitHub Release 由 tag 流水线自动完成，若三平台构建或上传失败则该 tag 不产出发布面。",
+  "rollback": "回退到 v2.11.7 客户端；已安装的插件与 client-plugin-cache 缓存可保留，回滚不涉及服务端/数据库。",
+  "verification": [
+    {
+      "command": "node scripts/version.mjs manifests",
+      "result": "OK — 两处 manifest 一致，root=2.11.8 desktop=2.11.8"
+    },
+    {
+      "command": "cd packages/host/enterprise && npx vitest run tests/client-plugin-provisioning.spec.ts",
+      "result": "13 passed"
+    },
+    {
+      "command": "cd packages/host/enterprise && npx tsc -p tsconfig.json --noEmit && npx tsc -p tsconfig.client.json --noEmit",
+      "result": "exit 0"
+    }
+  ]
+}

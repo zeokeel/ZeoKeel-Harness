@@ -2,16 +2,16 @@
   "id": "2026-11-30-client-plugin-update",
   "status": "implemented",
   "intent": {
-    "zh": "webadmin 上传的全局客户端插件新版本在已装旧版本的客户端上不会自动替换：上游 installBundle 对同名包返回 already-installed，旧版本继续加载，只有手动删除 $DSH_HOME/profiles 才生效。",
-    "en": "New versions of global client plugins uploaded in webadmin were not replacing an older installed version: upstream installBundle returns already-installed, so the old bundle keeps loading until $DSH_HOME/profiles is deleted manually."
+    "zh": "webadmin 上传的全局客户端插件新版本在已装旧版本的客户端上不会自动替换，现场有两道互相独立的拦路：(1) 安装把 tarball 下载到 %TEMP% 并把该临时路径固化成 profile 的 file: 依赖，安装后临时目录被删除，之后每次 pnpm remove/add 都因 ENOENT 失败；(2) 真实桌面无 HMR，运行中的 bundle 不能原地卸载（removeBundle 返回 stop-profile），旧实现把它当失败跳过。",
+    "en": "New versions of global client plugins did not replace an older installed version, for two independent reasons: (1) the tarball was downloaded into %TEMP% and that path was persisted as the profile's file: dependency, but the temp directory was deleted after install, so every later pnpm remove/add failed with ENOENT; (2) a real desktop has no HMR, a running bundle cannot be unloaded in place (removeBundle answers stop-profile), and the old code skipped the update on that answer."
   },
   "modules": [
     "packages/host/enterprise/src/client-plugin-provisioning.ts",
     "packages/host/enterprise/tests/client-plugin-provisioning.spec.ts",
+    "changes/2026-11-30-release-2.11.8.json",
+    "docs/releases/v2.11.8.md",
     "package.json",
-    "packages/host/desktop/package.json",
-    "docs/releases/v2.11.6.md",
-    "scripts/check-release-notes-migrations.mjs"
+    "packages/host/desktop/package.json"
   ],
   "acceptance": [
     {
@@ -20,12 +20,26 @@
       "command": "yarn workspace @zeokeel/dsh-enterprise vitest run tests/client-plugin-provisioning.spec.ts"
     },
     {
-      "criterion": "removeBundle 失败/不可用时不下发下载、不安装，日志保留原因。",
+      "criterion": "真实桌面（无 HMR）里旧版本插件仍在运行、removeBundle 返回 stop-profile 时，不能放弃：继续下载并 installBundle 覆盖旧依赖，重启后加载新版本；其它 removeBundle 失败仍不下载、不安装并保留原因。",
+      "evidence": "test",
+      "command": "yarn workspace @zeokeel/dsh-enterprise vitest run tests/client-plugin-provisioning.spec.ts"
+    },
+    {
+      "criterion": "下载的 tgz 落到 <userData>/client-plugin-cache/<slug>-<version>.tgz 并保留（安装成功后不删除）；校验失败时删除该缓存文件；没有 desktopRuntime.updates.userDataPath 时退化到 os.tmpdir()。",
       "evidence": "test",
       "command": "yarn workspace @zeokeel/dsh-enterprise vitest run tests/client-plugin-provisioning.spec.ts"
     }
   ],
-  "risk": "removeBundle 会先移除旧插件再安装；安装失败时客户端暂时没有该插件，下次登录重试；不改变服务端数据。",
+  "risk": "stop-profile 时改为覆盖安装：安装成功也要重启才加载新版本；安装失败时旧版本继续运行（不丢功能），下次登录重试。缓存目录每个版本约 2.3MB 且不自动清理（后续可按包前缀清旧版本）；已经坏掉的旧 profile（file: 指向已删除的 %TEMP% tgz）需要用户手工修复一次，客户端在本版无法自愈。",
   "rollback": "git revert 本提交并重新发布客户端；已移除旧插件但未装新插件时，可重新登录或手动安装。",
-  "verification": []
+  "verification": [
+    {
+      "command": "cd packages/host/enterprise && npx vitest run tests/client-plugin-provisioning.spec.ts",
+      "result": "13 passed（含 stop-profile 覆盖安装、稳定缓存路径、校验失败删缓存）"
+    },
+    {
+      "command": "cd packages/host/enterprise && npx tsc -p tsconfig.json --noEmit && npx tsc -p tsconfig.client.json --noEmit",
+      "result": "exit 0"
+    }
+  ]
 }

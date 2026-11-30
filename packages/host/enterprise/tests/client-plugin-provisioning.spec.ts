@@ -113,16 +113,18 @@ interface FakeIo {
   fetchMock: ReturnType<typeof vi.fn>
   writes: Map<string, Uint8Array>
   removed: string[]
+  madeDirs: string[]
 }
 
 function fakeIo(bytes: Uint8Array): FakeIo {
   const writes = new Map<string, Uint8Array>()
   const removed: string[] = []
+  const madeDirs: string[] = []
   const fetchMock = vi.fn(async () => new Response(bytes, { status: 200 }))
   const io: ClientPluginProvisioningIo = {
     fetch: fetchMock as unknown as ClientPluginProvisioningIo['fetch'],
     tmpdir: () => '/tmp',
-    mkdtemp: async prefix => `${prefix}test`,
+    mkdir: async path => { madeDirs.push(path) },
     writeFile: async (path, data) => { writes.set(path, data) },
     readFile: async (path) => {
       const data = writes.get(path)
@@ -131,7 +133,7 @@ function fakeIo(bytes: Uint8Array): FakeIo {
     },
     rm: async (path) => { removed.push(path) },
   }
-  return { io, fetchMock, writes, removed }
+  return { io, fetchMock, writes, removed, madeDirs }
 }
 
 interface FakeManager {
@@ -208,8 +210,9 @@ describe('global client plugin provisioning', () => {
 
     expect(installBundle).toHaveBeenCalledTimes(1)
     const [spec, options] = installBundle.mock.calls[0] as [string, { enabled?: boolean }]
-    expect(spec.startsWith('/tmp/dsh-client-plugin-test/')).toBe(true)
-    expect(spec.endsWith('.tgz')).toBe(true)
+    // 稳定缓存路径：installBundle 会把它固化成 profile 的 file: 依赖，
+    // 所以不能再用安装后即删的 %TEMP% 目录。
+    expect(spec).toBe('/tmp/client-plugin-cache/example-dsh-global-plugin-1.0.0.tgz')
     expect(options).toEqual({ enabled: true })
 
     expect(notify).toHaveBeenCalledTimes(1)
@@ -217,11 +220,28 @@ describe('global client plugin provisioning', () => {
       title: expect.any(String),
       body: expect.stringContaining(`${PACKAGE_NAME}@${VERSION}`),
     }))
-    expect(removed).toEqual(['/tmp/dsh-client-plugin-test'])
+    expect(removed).toEqual([])
     expect(error).not.toHaveBeenCalled()
   })
 
-  it('sha256 不匹配：不安装、记错误日志、清理临时目录', async () => {
+  it('缓存落在 Electron userData（跨启动保留），不再写 %TEMP%', async () => {
+    const bytes = bundleBytes()
+    const item = itemFor(bytes)
+    const { io, removed, madeDirs } = fakeIo(bytes)
+    const { manager, installBundle } = fakeManager()
+    const { ctx } = fakeCtx({
+      pluginManager: manager,
+      desktopRuntime: { updates: { userDataPath: '/data-home' } },
+    })
+
+    await syncClientPlugins(ctx, SESSION, [item], io)
+
+    expect(madeDirs).toContain('/data-home/client-plugin-cache')
+    expect(installBundle.mock.calls[0]?.[0]).toBe('/data-home/client-plugin-cache/example-dsh-global-plugin-1.0.0.tgz')
+    expect(removed).toEqual([])
+  })
+
+  it('sha256 不匹配：不安装、记错误日志、删除未通过校验的缓存文件', async () => {
     const bytes = bundleBytes()
     const item = itemFor(bytes, { sha256: '0'.repeat(64) })
     const { io, removed } = fakeIo(bytes)
@@ -232,7 +252,7 @@ describe('global client plugin provisioning', () => {
 
     expect(installBundle).not.toHaveBeenCalled()
     expect(error).toHaveBeenCalledWith(expect.stringContaining('sha256 mismatch'))
-    expect(removed).toEqual(['/tmp/dsh-client-plugin-test'])
+    expect(removed).toEqual(['/tmp/client-plugin-cache/example-dsh-global-plugin-1.0.0.tgz'])
   })
 
   it('没有 pluginManager（web/headless）：整轮 no-op', async () => {
@@ -273,10 +293,32 @@ describe('global client plugin provisioning', () => {
     expect(removeBundle).toHaveBeenCalledWith(item.package_name)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(installBundle).toHaveBeenCalledWith(expect.stringMatching(/\.tgz$/), { enabled: true })
-    expect(removed).toEqual(['/tmp/dsh-client-plugin-test'])
+    expect(removed).toEqual([])
   })
 
-  it('旧版本移除失败：不下载也不安装', async () => {
+  it('旧版本仍在运行（stop-profile）：覆盖安装新版本，重启后生效', async () => {
+    // 真实桌面没有 HMR：已加载的 bundle 不能原地卸载，removeBundle 返回
+    // `stop-profile`。这不是失败——覆盖安装依赖即可，重启后加载新版本
+    //（与上游插件管理 UI 的更新流程一致）。
+    const bytes = bundleBytes(PACKAGE_NAME, '1.1.0')
+    const item = itemFor(bytes, { version: '1.1.0', url: '/api/client/v2/plugins/example-dsh-global-plugin/1.1.0/bundle' })
+    const { io, fetchMock } = fakeIo(bytes)
+    const { manager, installBundle } = fakeManager([{ name: item.package_name, version: '1.0.0', installed: true }])
+    ;(manager as PluginManagerLike).removeBundle = vi.fn(async () => ({
+      application: 'failed',
+      error: { code: 'stop-profile' },
+    }))
+    const { ctx, info, error } = fakeCtx({ pluginManager: manager })
+
+    await syncClientPlugins(ctx, SESSION, [item], io)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(installBundle).toHaveBeenCalledWith(expect.stringMatching(/\.tgz$/), { enabled: true })
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('installing 1.1.0 over it'))
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  it('旧版本移除失败（非 stop-profile）：不下载也不安装', async () => {
     const bytes = bundleBytes(PACKAGE_NAME, '1.1.0')
     const item = itemFor(bytes, { version: '1.1.0', url: '/api/client/v2/plugins/example-dsh-global-plugin/1.1.0/bundle' })
     const { io, fetchMock } = fakeIo(bytes)
@@ -301,7 +343,7 @@ describe('global client plugin provisioning', () => {
 
     expect(installBundle).not.toHaveBeenCalled()
     expect(error).toHaveBeenCalledWith(expect.stringContaining('does not match bootstrap entry'))
-    expect(removed).toEqual(['/tmp/dsh-client-plugin-test'])
+    expect(removed).toEqual(['/tmp/client-plugin-cache/example-dsh-global-plugin-1.0.0.tgz'])
   })
 
   it('tarball 含符号链接：拒绝安装（不能把链接交给 pnpm 解包）', async () => {
@@ -359,7 +401,7 @@ describe('global client plugin provisioning', () => {
     const io: ClientPluginProvisioningIo = {
       fetch: fetchMock as unknown as ClientPluginProvisioningIo['fetch'],
       tmpdir: () => '/tmp',
-      mkdtemp: async prefix => `${prefix}test`,
+      mkdir: async () => undefined,
       writeFile: async (path, data) => { writes.set(path, data) },
       readFile: async (path) => writes.get(path)!,
       rm: async () => undefined,

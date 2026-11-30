@@ -11,14 +11,16 @@
  *
  * 安全要点：
  *  - 只接受相对下载地址；`session.serverURL + url` 保证会话 Bearer 只发给当前服务端。
- *  - 下载落到 `os.tmpdir()` 下的独立临时目录，复核 size / sha256，并解析 tar 校验
- *    `package.json` 的 name/version；安装结束后无论成败都删除临时目录。
+ *  - 下载落到 `<userData>/client-plugin-cache/`（无桌面运行时时退化为 os.tmpdir()），
+ *    复核 size / sha256，并解析 tar 校验 `package.json` 的 name/version；**安装成功后
+ *    保留该文件**——plugin manager 会把传进去的路径固化成 profile 的 `file:` 依赖，
+ *    放进 %TEMP% 再删掉会让之后每一次 pnpm 操作都以 ENOENT 失败（2026-11-30 现场）。
  *  - tar 只允许普通文件与目录。符号链接/硬链接/越界路径（绝对路径、`..`、反斜杠）
  *    一律拒绝 —— pnpm 会真正解包这个 tarball，客户端不能把这类输入交给它。
  */
 
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -51,14 +53,17 @@ export interface PluginManagerLike {
    *
    * Upstream `installBundle` refuses a second version of the same package with
    * `already-installed`; deleting `$DSH_HOME/profiles` was the only manual
-   * workaround. The install path must remove first, then install.
+   * workaround. A live bundle without HMR cannot be unloaded in place and answers
+   * `stop-profile`; the caller then installs over the old dependency instead.
    */
   removeBundle?(name: string): Promise<{ application?: string; error?: { code?: string; diagnostic?: string } }>
 }
 
-/** `desktopRuntime.notify` 的结构面（形状见 desktop/src/runtime.ts 的 DesktopNotification）。 */
+/** `desktopRuntime.notify` / Electron user-data 的结构面（见 desktop/src/runtime.ts）。 */
 export interface DesktopRuntimeLike {
   notify?(notification: { title: string; body: string; sessionId?: string }): void
+  /** Electron adapter; `updates.userDataPath` 是跨启动保留的应用数据目录。 */
+  updates?: { userDataPath?: string }
 }
 
 /**
@@ -66,7 +71,7 @@ export interface DesktopRuntimeLike {
  */
 export interface ClientPluginProvisioningIo {
   fetch: (url: string, init?: RequestInit) => Promise<Response>
-  mkdtemp: (prefix: string) => Promise<string>
+  mkdir: (path: string) => Promise<void>
   writeFile: (path: string, data: Uint8Array) => Promise<void>
   readFile: (path: string) => Promise<Uint8Array>
   rm: (path: string, options: { recursive: boolean; force: boolean }) => Promise<void>
@@ -75,7 +80,7 @@ export interface ClientPluginProvisioningIo {
 
 const DEFAULT_IO: ClientPluginProvisioningIo = {
   fetch: (url, init) => globalThis.fetch(url, init),
-  mkdtemp: prefix => mkdtemp(prefix),
+  mkdir: async path => { await mkdir(path, { recursive: true }) },
   writeFile: (path, data) => writeFile(path, data),
   readFile: path => readFile(path),
   rm: (path, options) => rm(path, options),
@@ -155,23 +160,33 @@ export async function syncClientPlugins(
         continue
       }
       if (installed !== undefined) {
-        // Upstream installBundle rejects a second version with `already-installed`.
-        // Replacing a version therefore needs removeBundle first; without it the
-        // sync would log a failure and the old bundle would load forever.
+        // Upstream installBundle refuses a second version of the same package
+        // (`already-installed`), so a version change normally uninstalls first.
+        // A real desktop has no HMR: a bundle that is currently loaded cannot be
+        // unloaded in place, and removeBundle answers `stop-profile`. That is not
+        // fatal — upstream's own update flow falls back to installing over the
+        // old dependency and applies the new version on the next start.
         if (typeof manager.removeBundle !== 'function') {
           log(ctx, 'error', `client plugins: ${item.package_name}@${installed.version ?? 'unknown'} is installed but the plugin manager has no removeBundle; cannot replace it with ${item.version}`)
           continue
         }
+        let removal: { application?: string, error?: { code?: string, diagnostic?: string } } | undefined
         try {
-          const removed = await manager.removeBundle(item.package_name)
-          if (removed?.application === 'failed' || removed?.application === 'cancelled') {
-            const detail = removed.error?.diagnostic === undefined ? '' : `: ${removed.error.diagnostic}`
-            throw new Error(`removeBundle reported ${removed.error?.code ?? removed.application}${detail}`)
-          }
-          log(ctx, 'info', `client plugins: removed ${item.package_name}@${installed.version ?? 'unknown'} before installing ${item.version}`)
+          removal = await manager.removeBundle(item.package_name)
         } catch (cause) {
           log(ctx, 'error', `client plugins: ${item.package_name}@${item.version} remove failed: ${describe(cause)}`)
           continue
+        }
+        if (removal?.application === 'failed' || removal?.application === 'cancelled') {
+          const code = removal.error?.code
+          if (code !== 'stop-profile') {
+            const detail = removal.error?.diagnostic === undefined ? '' : `: ${removal.error.diagnostic}`
+            log(ctx, 'error', `client plugins: ${item.package_name}@${item.version} remove failed: ${code ?? removal.application}${detail}`)
+            continue
+          }
+          log(ctx, 'info', `client plugins: ${item.package_name}@${installed.version ?? 'unknown'} is running; installing ${item.version} over it (applies after restart)`)
+        } else {
+          log(ctx, 'info', `client plugins: removed ${item.package_name}@${installed.version ?? 'unknown'} before installing ${item.version}`)
         }
       }
       try {
@@ -215,10 +230,8 @@ async function provisionOne(
     throw new Error(`download is ${downloaded.byteLength} bytes, over the ${MAX_BUNDLE_BYTES}-byte limit`)
   }
 
-  let workDir: string | undefined
+  const file = await bundleCacheFile(ctx, io, item)
   try {
-    workDir = await io.mkdtemp(join(io.tmpdir(), 'dsh-client-plugin-'))
-    const file = join(workDir, tempFileName(item))
     await io.writeFile(file, downloaded)
     // 从磁盘读回复核，确保真正交给 pnpm 的是通过校验的那份字节。
     const stored = new Uint8Array(await io.readFile(file))
@@ -230,25 +243,49 @@ async function provisionOne(
         `tarball package ${identity.name}@${identity.version} does not match bootstrap entry ${item.package_name}@${item.version}`,
       )
     }
-
-    const result = await manager.installBundle(file, { enabled: true })
-    if (result?.application === 'failed' || result?.application === 'cancelled') {
-      // installBundle 以返回值报告失败（而非抛错）时不能记成安装成功。
-      const detail = result.error?.diagnostic === undefined ? '' : `: ${result.error.diagnostic}`
-      throw new Error(`installBundle reported ${result.error?.code ?? result.application}${detail}`)
+  } catch (cause) {
+    // 校验失败不留可疑缓存；成功的那份必须保留（见 bundleCacheFile）。
+    try {
+      await io.rm(file, { recursive: false, force: true })
+    } catch {
+      // 删除失败不影响失败结论；下次同步会覆盖同一路径。
     }
-    log(ctx, 'info', `client plugins: installed ${item.package_name}@${item.version} (${result?.application ?? 'unknown'})`)
-    return result?.application === 'restart-required'
-  } finally {
-    if (workDir !== undefined) {
-      try {
-        await io.rm(workDir, { recursive: true, force: true })
-      } catch (cause) {
-        // 临时文件清理失败不影响安装结果；下次登录会重新下载。
-        log(ctx, 'warn', `client plugins: could not remove ${workDir}: ${describe(cause)}`)
-      }
-    }
+    throw cause
   }
+
+  const result = await manager.installBundle(file, { enabled: true })
+  if (result?.application === 'failed' || result?.application === 'cancelled') {
+    // installBundle 以返回值报告失败（而非抛错）时不能记成安装成功。
+    const detail = result.error?.diagnostic === undefined ? '' : `: ${result.error.diagnostic}`
+    throw new Error(`installBundle reported ${result.error?.code ?? result.application}${detail}`)
+  }
+  log(ctx, 'info', `client plugins: installed ${item.package_name}@${item.version} (${result?.application ?? 'unknown'})`)
+  return result?.application === 'restart-required'
+}
+
+/**
+ * Stable cache path for one bundle version.
+ *
+ * The plugin manager persists the path handed to `installBundle` as the
+ * profile's `file:` dependency, so it must outlive the install. A `%TEMP%` path
+ * (the pre-2.11.8 behavior) is deleted right after the install and then every
+ * later pnpm remove/add fails with ENOENT — the 2026-11-30 incident. Keep the
+ * tarball under Electron's persistent user-data directory instead.
+ * @param ctx - host context; `desktopRuntime.updates.userDataPath` is optional.
+ * @param io - fs seam.
+ * @param item - bootstrap entry naming the package and version.
+ * @returns absolute path of the cached tarball (parent directory created).
+ */
+async function bundleCacheFile(
+  ctx: Context,
+  io: ClientPluginProvisioningIo,
+  item: ClientPluginItem,
+): Promise<string> {
+  const runtime = ctx.get?.('desktopRuntime') as DesktopRuntimeLike | undefined
+  const root = runtime?.updates?.userDataPath ?? io.tmpdir()
+  const dir = join(root, 'client-plugin-cache')
+  await io.mkdir(dir)
+  return join(dir, tempFileName(item))
 }
 
 function installedBundle(bundles: readonly PluginBundleInfo[], item: ClientPluginItem): PluginBundleInfo | undefined {

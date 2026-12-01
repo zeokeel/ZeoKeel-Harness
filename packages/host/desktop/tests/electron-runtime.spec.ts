@@ -143,6 +143,7 @@ const electron = vi.hoisted(() => {
     getURL: vi.fn(() => ''),
     on: vi.fn(),
     off: vi.fn(),
+    executeJavaScript: vi.fn(async () => false),
     setZoomLevel: vi.fn((level: number) => { zoomLevel = level }),
     setWindowOpenHandler: vi.fn(),
     session: {
@@ -153,6 +154,8 @@ const electron = vi.hoisted(() => {
       },
       cookies: {
         set: vi.fn(async () => {}),
+        get: vi.fn(async () => [] as { name: string }[]),
+        remove: vi.fn(async () => {}),
       },
     },
   }
@@ -428,6 +431,12 @@ describe('Electron compatibility runtime', () => {
     diagnostics.export.mockReset()
     electron.loadURL.mockReset()
     electron.loadURL.mockResolvedValue(undefined)
+    electron.webContents.executeJavaScript.mockReset()
+    electron.webContents.executeJavaScript.mockResolvedValue(false)
+    electron.webContents.session.cookies.get.mockReset()
+    electron.webContents.session.cookies.get.mockResolvedValue([])
+    electron.webContents.session.cookies.remove.mockReset()
+    electron.webContents.session.cookies.remove.mockResolvedValue(undefined)
     electron.dialog.showMessageBox.mockResolvedValue({ response: 0, checkboxChecked: false })
     electron.dialog.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] })
     electron.shell.openPath.mockResolvedValue('')
@@ -649,6 +658,112 @@ describe('Electron compatibility runtime', () => {
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(electron.loadURL).toHaveBeenCalledTimes(2)
     await release()
+  })
+
+  /**
+   * 2026-12-01 现场：本地服务对页面请求返回 431（Cookie 头超限）时窗口全白，
+   * 且 431 不触发 did-fail-load ⇒ 主进程无任何日志。这里钉住两件事：
+   * 首屏加载前清掉上一代进程遗留的 dsh-auth-*（30 天持久、host-only、按 host:port
+   * 命名，而桌面每次启动换随机端口 ⇒ 每次多一条永不清理），以及 431 的可观测性。
+   */
+  describe('stale browser-auth cookie cleanup and 431 observability', () => {
+    function testLogger() {
+      return {
+        error: vi.fn((_message: string) => {}),
+        errorCause: vi.fn((_cause: unknown) => {}),
+      }
+    }
+
+    async function mount(
+      seed: readonly { name: string }[],
+      logger = testLogger(),
+    ): Promise<{ release: () => Promise<void>, logger: ReturnType<typeof testLogger> }> {
+      electron.webContents.session.cookies.get.mockResolvedValue([...seed])
+      const { ElectronDesktopRuntime } = await import('../src/electron-runtime.ts')
+      const runtime = new ElectronDesktopRuntime(async () => {}, undefined, logger)
+      const release = runtime.schedule(spec)
+      await runtime.mountScheduled()
+      return { release, logger }
+    }
+
+    it('clears every dsh-auth-* cookie for the shell origin before the first load (fails without the prune)', async () => {
+      const stale = Array.from({ length: 70 }, (_, index) => ({ name: `dsh-auth-${String(index).padStart(2, '0')}` }))
+      const order: string[] = []
+      electron.webContents.session.cookies.remove.mockImplementation(async () => { order.push('remove') })
+      electron.loadURL.mockImplementation(async () => { order.push('load') })
+
+      const { release } = await mount([...stale, { name: 'dsh-desktop-env' }])
+
+      expect(electron.webContents.session.cookies.get).toHaveBeenCalledWith({ url: 'http://127.0.0.1:43120' })
+      expect(electron.webContents.session.cookies.remove).toHaveBeenCalledTimes(70)
+      for (const cookie of stale) {
+        expect(electron.webContents.session.cookies.remove)
+          .toHaveBeenCalledWith('http://127.0.0.1:43120', cookie.name)
+      }
+      expect(electron.webContents.session.cookies.remove)
+        .not.toHaveBeenCalledWith('http://127.0.0.1:43120', 'dsh-desktop-env')
+      expect(order.filter(item => item === 'remove')).toHaveLength(70)
+      expect(order.at(-1)).toBe('load')
+      expect(order.indexOf('load')).toBeGreaterThan(order.lastIndexOf('remove'))
+      await release()
+    })
+
+    it('keeps mounting when the cookie jar cannot be listed', async () => {
+      const logger = testLogger()
+      electron.webContents.session.cookies.get.mockRejectedValue(new Error('cookie store unavailable'))
+      const { ElectronDesktopRuntime } = await import('../src/electron-runtime.ts')
+      const runtime = new ElectronDesktopRuntime(async () => {}, undefined, logger)
+      const release = runtime.schedule(spec)
+      await runtime.mountScheduled()
+
+      expect(electron.loadURL).toHaveBeenCalledOnce()
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('could not list browser-auth cookies'))
+      await release()
+    })
+
+    it('logs the main-frame HTTP status without leaking the launch token', async () => {
+      const { release, logger } = await mount([])
+      const handler = (electron.webContents.on.mock.calls as Array<[string, (...args: never[]) => void]>)
+        .filter(([name]) => name === 'did-navigate').at(-1)?.[1] as
+        | ((event: unknown, url: string, code: number, text: string) => void)
+        | undefined
+      expect(handler, 'mount 必须安装 did-navigate 处理器').toBeDefined()
+
+      handler!({}, 'http://127.0.0.1:43120/?token=secret-launch-token', 431, 'Request Header Fields Too Large')
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('HTTP 431'))
+      for (const [message] of logger.error.mock.calls) expect(String(message)).not.toContain('secret-launch-token')
+
+      logger.error.mockClear()
+      handler!({}, 'http://127.0.0.1:43120/', 200, 'OK')
+      handler!({}, 'https://example.com/', 500, 'Server Error')
+      expect(logger.error).not.toHaveBeenCalled()
+      await release()
+    })
+
+    it('shows the readable fallback page for an empty document (431 leaves body children at 0)', async () => {
+      const logger = testLogger()
+      electron.webContents.executeJavaScript.mockResolvedValue(true)
+      electron.webContents.getURL.mockReturnValue('http://127.0.0.1:43120/')
+
+      const { release } = await mount([], logger)
+
+      expect(electron.loadURL).toHaveBeenCalledTimes(2)
+      expect(String(electron.loadURL.mock.calls[1]?.[0])).toMatch(/^data:text\/html;charset=utf-8,/u)
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('shell document is empty'))
+      await release()
+    })
+
+    it('does not replace a non-empty document and tolerates a failed probe', async () => {
+      const first = await mount([])
+      expect(electron.loadURL).toHaveBeenCalledOnce()
+      await first.release()
+
+      electron.loadURL.mockClear()
+      electron.webContents.executeJavaScript.mockRejectedValue(new Error('renderer unavailable'))
+      const second = await mount([])
+      expect(electron.loadURL).toHaveBeenCalledOnce()
+      await second.release()
+    })
   })
 
   it('starts from the saved locale and rebuilds native tray commands when it changes', async () => {

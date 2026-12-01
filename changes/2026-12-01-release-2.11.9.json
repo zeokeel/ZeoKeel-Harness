@@ -1,0 +1,58 @@
+{
+  "id": "2026-12-01-release-2.11.9",
+  "status": "implemented",
+  "intent": {
+    "zh": "发布 v2.11.9：修复桌面客户端启动后窗口全白（本地 loopback 服务对页面请求返回 431）。壳在首屏加载前清理上一代进程遗留的 browser-auth cookie，并让主框架 HTTP 错误与空文档可观测；已有累积 cookie 的机器首次启动即恢复，无需手工清理用户数据目录。",
+    "en": "Release v2.11.9 fixing the desktop startup white screen where the local loopback server answered the page request with HTTP 431. The shell now clears browser-auth cookies left by previous launches before the first navigation and makes main-frame HTTP failures and empty documents observable; affected machines recover on first launch without manual user-data cleanup."
+  },
+  "modules": [
+    "package.json",
+    "packages/host/desktop/package.json",
+    "docs/releases/v2.11.9.md",
+    "scripts/check-release-notes-migrations.mjs",
+    "packages/host/desktop/src/browser-auth-cookies.ts",
+    "packages/host/desktop/src/electron-runtime.ts",
+    "packages/host/desktop/tests/browser-auth-cookies.spec.ts",
+    "packages/host/desktop/tests/electron-runtime.spec.ts",
+    "packages/host/desktop/README.md",
+    "packages/host/desktop/README.zh.md",
+    "changes/2026-12-01-desktop-stale-auth-cookies.json"
+  ],
+  "acceptance": [
+    {
+      "criterion": "版本号 root/desktop 均为 2.11.9，发布说明与 RELEASE_CHAIN 登记 v2.11.9，数据库迁移锚点为「无」；变更记录与发布说明通过根守卫。",
+      "evidence": "guard",
+      "command": "node scripts/version.mjs manifests && node scripts/check-change-intent.mjs && node scripts/check-release-notes-migrations.mjs"
+    },
+    {
+      "criterion": "桌面定向用例与全量门禁通过；70 条 cookie 回归用例在移除清理接线后变红。",
+      "evidence": "test",
+      "command": "node scripts/check-workspaces.mjs --only dsh-plugin-desktop"
+    },
+    {
+      "criterion": "在已通过全量 CI 的合并提交上打 v2.11.9 tag 后，tag CI 完成三平台构建、更新服务器发布与 GitHub Release。",
+      "evidence": "guard",
+      "command": "gh run list --workflow=ci.yml --limit 3 && gh release view v2.11.9"
+    }
+  ],
+  "risk": "本版只改桌面壳的启动清理与错误可观测性，不改变模型链路、登录态持久化或服务端。清理只删除当前 loopback origin 上已无法通过验签的旧 authority cookie；若首屏 URL 不带 launch token（桌面 profile 不会发生），当前 cookie 不会重签，本地写面会 401/403。发布面由 tag 流水线自动完成。",
+  "rollback": "回退到 v2.11.8 客户端；无服务端/数据库迁移。被删的旧 cookie 对任何端口都已无效，回滚不影响登录或本地写面。",
+  "verification": [
+    {
+      "command": "node scripts/version.mjs manifests",
+      "result": "OK — root=2.11.9 desktop=2.11.9"
+    },
+    {
+      "command": "corepack yarn workspace dsh-plugin-desktop vitest run tests/browser-auth-cookies.spec.ts tests/electron-runtime.spec.ts",
+      "result": "2 files / 70 tests passed"
+    },
+    {
+      "command": "Electron + CDP：预置 69 条同形 cookie 后启动修复版 dev 应用",
+      "result": "navStatus=200、htmlLength=53937；jar 内只剩 1 条当前 authority 的 dsh-auth-*"
+    },
+    {
+      "command": "DISPLAY=:251 DSH_AGENTS_HOME=/tmp/empty-dsh-agents corepack yarn check",
+      "result": "exit 0；check-workspaces VERDICT PASS planned=37 executed=37（未隔离 DSH_AGENTS_HOME 时 enterprise 的两个 skill-overwrite-dirty 用例因用户级同名技能误拒，与本改动无关）"
+    }
+  ]
+}

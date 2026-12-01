@@ -43,6 +43,7 @@ import type {
   UpdateDownloadProgressSnapshot,
 } from './runtime.ts'
 import type { RendererBootReport } from './renderer-boot-contract.ts'
+import { clearBrowserAuthCookies } from './browser-auth-cookies.ts'
 import { parseDesktopDeepLink } from './deep-link.ts'
 import { DEFAULT_DEEP_LINK_SCHEME } from './desktop-channel.ts'
 import { formatDesktopExitCode, type DesktopLogger } from './desktop-logger.ts'
@@ -1426,6 +1427,28 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
         window,
       )
     })
+    // 2026-12-01 现场白屏：HTTP 错误（例如 431）不走 did-fail-load，主进程原来
+    // 没有任何一行日志。did-navigate 的 httpResponseCode 是 431 唯一可见的信号；
+    // 只记 origin，绝不把带 launch token 的 URL 写进日志。
+    const reportFailedNavigation = (
+      _event: Electron.Event,
+      url: string,
+      httpResponseCode: number,
+      httpStatusText: string,
+    ): void => {
+      let target: string
+      try {
+        target = new URL(url).origin
+      } catch {
+        return
+      }
+      if (target !== origin || httpResponseCode < 400) return
+      this.logError(
+        `dsh-plugin-desktop: shell navigation returned HTTP ${String(httpResponseCode)}`
+        + `${httpStatusText === '' ? '' : ` ${httpStatusText}`} (${origin})`,
+      )
+    }
+    window.webContents.on('did-navigate', reportFailedNavigation)
     window.webContents.setWindowOpenHandler(({ url }) => {
       try {
         const target = new URL(url)
@@ -1443,6 +1466,17 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
     window.once('ready-to-show', show)
     let tray: Tray | undefined
     try {
+      // 2026-12-01 现场白屏（431）：上游 BrowserAuth cookie 按 host:port 命名、30 天
+      // 持久，而 Chromium 发送 cookie 不看端口；桌面默认 port=0 每次启动都会留下一条
+      // 永远不会再通过验签的旧条目（authority 不匹配），69 条以上即撑爆 Node 默认
+      // 16 KiB 的头上限。首屏 URL 固定带本次 launch token，303 换票会在任何页面/API
+      // 请求之前重签当前 authority 的 cookie，所以加载前整批清掉既安全又能修好已累积
+      // 的机器（登录态在 $DSH_HOME/session.json，不在这条 cookie 里）。
+      await clearBrowserAuthCookies(
+        window.webContents.session.cookies,
+        origin,
+        (message) => { this.logError(`dsh-plugin-desktop: ${message}`) },
+      )
       // Upstream 0.1.2: the index token exchange clears the query string (and
       // the auth-gate login page is reached through that clean redirect), so
       // the desktop shell marker travels in a cookie set before the first
@@ -1453,6 +1487,20 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
         value: encodeURIComponent(`dsh-desktop-mode=advanced&dsh-desktop-platform=${this.platform}`),
       })
       await window.loadURL(spec.url)
+      // 431 空文档实测为 39 字节、body 子节点为 0（401 文本页有 1 个子节点，
+      // 不会误判）。只做一次可读错误页，不自动 reload，避免与 crash 恢复状态机叠加。
+      const blankDocument = await window.webContents.executeJavaScript(
+        'document.body !== null && document.body.children.length === 0',
+      ).catch(() => false) === true
+      if (blankDocument) {
+        this.logError(
+          'dsh-plugin-desktop: shell document is empty after load; the local server likely answered with an error and no body (HTTP 431 from accumulated dsh-auth-* cookies is the known case)',
+        )
+        await showCrashFallbackPage(
+          { log: (message) => this.logError(message), productName: this.productName, locale: this.currentLocale },
+          window,
+        )
+      }
       tray = new Tray(prepareTrayIcon(spec.trayIcons, this.platform))
       this.tray = tray
       tray.setToolTip(spec.productName)
@@ -1483,6 +1531,7 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
       window.off('close', close)
       window.off('page-title-updated', preserveBlankTitle)
       window.webContents.off('before-input-event', handleZoomShortcut)
+      window.webContents.off('did-navigate', reportFailedNavigation)
       window.webContents.off('will-navigate', refuseNavigation)
       window.webContents.off('will-frame-navigate', refuseNavigation)
       window.webContents.off('will-redirect', refuseNavigation)

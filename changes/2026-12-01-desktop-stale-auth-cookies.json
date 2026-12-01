@@ -1,0 +1,57 @@
+{
+  "id": "2026-12-01-desktop-stale-auth-cookies",
+  "status": "implemented",
+  "intent": {
+    "zh": "桌面客户端启动后窗口全白：本地 loopback 服务对页面请求返回 431。根因是上游 BrowserAuth cookie 按 host:port 命名、30 天持久，而 Chromium 发送 cookie 不看端口；桌面默认每次启动换随机端口，旧 cookie 永不清理，69 条以上即超 Node 默认 16 KiB 头上限。启动前清理旧 authority 的 dsh-auth-*，并让 HTTP 错误与空文档可观测。",
+    "en": "The desktop window was blank at startup because the local loopback server answered the page request with HTTP 431. Upstream BrowserAuth cookies are named by host:port and persist for 30 days, while Chromium sends cookies regardless of port; the desktop assigns a new random port per launch, so stale cookies accumulate until they exceed Node's 16 KiB header limit. Clear stale dsh-auth-* cookies before the first load and make HTTP failures/empty documents observable."
+  },
+  "modules": [
+    "packages/host/desktop/src/browser-auth-cookies.ts",
+    "packages/host/desktop/src/electron-runtime.ts",
+    "packages/host/desktop/tests/browser-auth-cookies.spec.ts",
+    "packages/host/desktop/tests/electron-runtime.spec.ts",
+    "packages/host/desktop/README.md",
+    "packages/host/desktop/README.zh.md"
+  ],
+  "acceptance": [
+    {
+      "criterion": "定向用例全绿；删掉 mount 里的清理接线后，70 条 cookie 的回归用例必须变红。",
+      "evidence": "test",
+      "command": "corepack yarn workspace dsh-plugin-desktop vitest run tests/browser-auth-cookies.spec.ts tests/electron-runtime.spec.ts"
+    },
+    {
+      "criterion": "真机对照：同一 userData 预置 70 条 dsh-auth-* 时旧包返回 431/空文档（htmlLength=39、bodyChildren=0），修复版启动后页面 200 且 jar 内只剩当前 authority 的 1 条。",
+      "evidence": "probe",
+      "command": "Electron + CDP：预置 69 条同形 cookie 后启动修复版，读 navStatus/htmlLength 与 Network.getAllCookies"
+    },
+    {
+      "criterion": "桌面包全量门禁通过。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only dsh-plugin-desktop"
+    }
+  ],
+  "risk": "删除的是按 host:port 签发、当前端口已无法通过验签的浏览器会话证明；登录态在 $DSH_HOME/session.json，不受影响。清理失败只记日志、不阻断启动。若首屏 URL 不带 launch token，当前 authority 的 cookie 不会重签，本机会 401/写面 403；桌面 profile 的 URL 固定带 token，顺序由用例钉住。",
+  "rollback": "回退本提交即可；无需数据迁移。被删的旧 cookie 不会自动恢复，但它们对任何端口都已无效，回退不影响登录或本地写面。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace dsh-plugin-desktop vitest run tests/browser-auth-cookies.spec.ts tests/electron-runtime.spec.ts",
+      "result": "2 files / 70 tests passed"
+    },
+    {
+      "command": "corepack yarn workspace dsh-plugin-desktop typecheck",
+      "result": "exit 0"
+    },
+    {
+      "command": "移除 mount 中的清理接线后重跑 70 条 cookie 回归用例",
+      "result": "1 failed（remove 0 次，断言 toHaveBeenCalledTimes(70) 变红）；恢复接线后全绿"
+    },
+    {
+      "command": "Electron + CDP：预置 69 条同形 cookie 后启动修复版 dev 应用",
+      "result": "navStatus=200、htmlLength=53937、bodyChildren=2；jar 内 dsh-auth-* 只剩当前 authority 的 1 条（52/173 字节）"
+    },
+    {
+      "command": "DISPLAY=:251 DSH_AGENTS_HOME=/tmp/empty-dsh-agents corepack yarn check",
+      "result": "exit 0；check-workspaces VERDICT PASS planned=37 executed=37。未隔离 DSH_AGENTS_HOME 时 enterprise 的 skill-overwrite-dirty 因用户级 /root/.agents/skills 同名技能误拒（与本改动无关），隔离空 skills 根后 10/10 通过"
+    }
+  ]
+}

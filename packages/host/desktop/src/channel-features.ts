@@ -76,15 +76,15 @@ export interface FeatureModuleSurface {
  *     以及 `src/profile.ts` 的 `REQUIRED_BUNDLES` 里的同名字符串；
  *   - `rows`：`src/startup-rows.ts` 的 `REQUIRED_DESKTOP_ROWS` 里与各模块对应的行，
  *     以及各模块自己的 `cordis.patch.yml` 的 `- insert:` 行 id
- *     （`capability-center/cordis.patch.yml` 插 `zeokeel-capability-center` 与
- *     `zeokeel-skill-telemetry`；`connectors/cordis.patch.yml` 插 `zeokeel-connectors`；
+ *     （`capability-center/cordis.patch.yml` 插 `zeokeel-capability-center`、
+ *     `zeokeel-skill-telemetry` 与 `zeokeel-skill-provisioning`；`connectors/cordis.patch.yml` 插 `zeokeel-connectors`；
  *     `wasm-apps-host/cordis.patch.yml` 插 `zeokeel-wasm-apps-host`）。
  */
 export const FEATURE_MODULE_SURFACES: readonly FeatureModuleSurface[] = [
   {
     module: 'skills',
     packages: ['@zeokeel/dsh-capability-center'],
-    rows: ['zeokeel-capability-center', 'zeokeel-skill-telemetry'],
+    rows: ['zeokeel-capability-center', 'zeokeel-skill-telemetry', 'zeokeel-skill-provisioning'],
     directories: ['packages/host/capability-center'],
   },
   {

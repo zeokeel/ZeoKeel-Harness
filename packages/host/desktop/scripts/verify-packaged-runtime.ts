@@ -317,6 +317,9 @@ export const REQUIRED_PACKAGED_RUNTIME_ENTRIES = [
   // 它掉出 asar ⇒ 那一行 `failed to import loader entry`，而技能用量计数会**静默**
   // 变成"服务端一行都没有" —— 没有别的判据会看见。
   'node_modules/@zeokeel/dsh-capability-center/lib/skill-telemetry.js',
+  // 登录后技能自动分发行（2026-12）。它掉出 asar ⇒ 那一行 `failed to import loader
+  // entry`，新员工登录后技能库永远是空的，而没有任何别的判据看得见。
+  'node_modules/@zeokeel/dsh-capability-center/lib/skill-provisioning.js',
   'node_modules/@zeokeel/dsh-capability-center/package.json',
   'node_modules/@zeokeel/dsh-capability-center/cordis.patch.yml',
   'node_modules/@zeokeel/dsh-wasm-apps/lib/index.js',
@@ -1525,11 +1528,12 @@ function desktopProductRoot(): string {
 export const REQUIRED_WORKSPACE_PACKAGE_COVERAGE: readonly WorkspacePackageCoverageFloor[] = [
   { package: 'dsh-account-card', flattened: 4, effective: 4, library: 2 },
   { package: 'dsh-browser', flattened: 6, effective: 6, library: 4 },
-  // 能力中心的 host + client 双面（2026-10-13 从 enterprise 搬出）：5 条扁平条目
-  // （`lib/index.js` / `lib/client.js` / `lib/skill-telemetry.js` / `package.json` /
-  // `cordis.patch.yml`），生效清单同样 5 条（锚点表里的 package.json + cordis.patch.yml
-  // 与扁平表**同一条**，并集不增）；`lib/` 产物 3 条。
-  { package: 'dsh-capability-center', flattened: 5, effective: 5, library: 3 },
+  // 能力中心的 host + client 双面（2026-10-13 从 enterprise 搬出）：6 条扁平条目
+  // （`lib/index.js` / `lib/client.js` / `lib/skill-telemetry.js` /
+  // `lib/skill-provisioning.js` / `package.json` / `cordis.patch.yml`），生效清单同样
+  // 6 条（锚点表里的 package.json + cordis.patch.yml 与扁平表**同一条**，并集不增）；
+  // `lib/` 产物 4 条（2026-12 新增技能自动分发入口）。
+  { package: 'dsh-capability-center', flattened: 6, effective: 6, library: 4 },
   // connectors / enterprise 的条目**全部**在 `REQUIRED_ASAR_EXPORTS`（specifier + 落点）里，
   // 扁平清单里一条都没有 ⇒ `flattened: 0` 是有意的，不是漏登记。
   { package: 'dsh-connectors', flattened: 0, effective: 6, library: 4 },
@@ -1572,9 +1576,10 @@ export const REQUIRED_WORKSPACE_PACKAGE_COVERAGE: readonly WorkspacePackageCover
  * schedule/badge/preset 产物（交叉审计 EXP-4/RC-4 要求这些链进产物清单）；同一批
  * 上游删除运行时不变式、退役自研 cron ⇒ 两处各自 −1/-12。
  * 2026-10-19 合并 P0 集成（#181）：两条线的增量互不重叠 ⇒ 138 + (146 − 129) = 155。
- * 实测：`effectivePackagedRuntimeEntries().length === 155`。
+ * 2026-12-07：155 → 156（技能自动分发行新增 `lib/skill-provisioning.js`）。
+ * 实测：`effectivePackagedRuntimeEntries().length === 156`。
  */
-export const REQUIRED_WORKSPACE_PACKAGE_COVERAGE_MANIFEST_FLOOR = 155
+export const REQUIRED_WORKSPACE_PACKAGE_COVERAGE_MANIFEST_FLOOR = 156
 // 111 → 114（2026-09-23 合并 origin/master 的 #138）：那条线给必需清单加了
 // `@deepseek-ai/dsh-plugin-manager` 的 3 个 `lib/**` 条目，生效清单随之增长 3 条。
 // 棘轮语义是"贴住下限、只允许上调" ⇒ 合并后同步上调（删条目仍会打破等式）。

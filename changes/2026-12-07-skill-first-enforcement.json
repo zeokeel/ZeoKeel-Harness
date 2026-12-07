@@ -1,0 +1,45 @@
+{
+  "id": "2026-12-07-skill-first-enforcement",
+  "status": "implemented",
+  "intent": {
+    "zh": "技能已安装、按名也能加载，但默认模型（flash + reasoningEffort=off）看到 MCP 工具表就直接开跑，从不主动调用 skill：系统提示第一句还是上游的 coding-agent 人格，且没有任何机制在命中技能时把技能送到模型面前。本版把「技能优先」变成确定性行为：业务人格 + 触发词匹配 + 命中即自动注入技能正文 + 未加载就调数据工具时拦截一次并给可执行纠正。",
+    "en": "Skills were installed and loadable by name, yet the default model (flash with reasoningEffort=off) called the MCP data tools directly and never invoked `skill`: the prompt still opened with the upstream coding-agent persona, and nothing put the matched skill in front of the model. This change makes skill-first deterministic: business persona, trigger matching, automatic injection of the matched skill body, and a one-per-turn denial when a matched skill is not loaded before a data tool call."
+  },
+  "modules": [
+    "packages/host/desktop/src/skill-routing.ts",
+    "packages/host/desktop/tests/skill-routing-enforce.spec.ts",
+    "packages/host/desktop/tests/skill-routing-render.spec.ts",
+    "packages/host/desktop/tests/skill-routing-prompt.spec.ts",
+    "packages/host/desktop/tests/skill-routing-nudge.spec.ts",
+    "packages/host/desktop/cordis.patch.yml",
+    "packages/host/desktop/package.json",
+    "packages/host/desktop/tsdown.config.ts",
+    "packages/host/desktop/tests/skill-first-composition.spec.ts",
+    "packages/host/desktop/src/channel-features.ts",
+    "packages/host/desktop/src/startup-rows.ts",
+    "packages/host/desktop/scripts/verify-packaged-runtime.ts",
+    "packages/host/desktop/tests/channel-variant-packaging.spec.ts",
+    "packages/host/desktop/tests/channel-variant.spec.ts",
+    "docs/decisions/2026-12-03-skill-first-routing.md"
+  ],
+  "acceptance": [
+    {
+      "criterion": "触发词解析/匹配、自动加载（含历史去重）、autoLoad=off 的提醒、deny-once 与 require 上限、回合重置、无技能 no-op 全部通过；删除自动加载或 deny 分支后对应用例必须变红。",
+      "evidence": "test",
+      "command": "corepack yarn workspace dsh-plugin-desktop vitest run tests/skill-routing-enforce.spec.ts tests/skill-routing-render.spec.ts tests/skill-routing-prompt.spec.ts tests/skill-routing-nudge.spec.ts"
+    },
+    {
+      "criterion": "桌面单包门禁通过（含构建、四套 TypeScript 检查、测试与 verify:profile 组合树），且 system-prompt/tool-skill 覆盖行在组合树里生效。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only dsh-plugin-desktop"
+    },
+    {
+      "criterion": "真机新会话依次问 12 条业务问法，≥10 条首个工具调用是 skill；每个 MCP 数据工具调用之前对应技能必须已加载（日志出现 skill routing: auto-loaded）。",
+      "evidence": "manual",
+      "command": "新会话依次问：今年的薪酬分析情况 / 25年和26年薪酬对比 / 我这三年工资涨了多少 / 他调薪合理吗 / 今年的报销情况分析 / 本月报销多少 / 报销排行前20 / 有没有出差住宿标准 / 固浮比合不合理 / 某子公司的补贴怎么算 / 今天天气怎么样 / 帮我写个 Python 排序；记录首个工具调用"
+    }
+  ],
+  "risk": "自动加载会把技能正文注入本回合上下文：按 whenToUse 触发词匹配，top-1、每会话每技能一次，误命中只会多一段可被后续纠正的上下文，不会执行任何新工具。拦截每个回合最多一次（maxDenials 默认 1），超限放行，不会把会话卡死。persona 覆盖对官方/渠道构建全局生效，渠道品牌短语由私有身份插件替换。",
+  "rollback": "desktop-skill-routing 行配置 enabled: false 整体回退；或单独 autoLoad: off / enforce: off 回退对应机制；persona 回滚为上游默认（删除 system-prompt 覆盖行）。无数据迁移。",
+  "verification": []
+}

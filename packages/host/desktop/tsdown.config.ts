@@ -12,6 +12,9 @@ export default defineConfig([
       'asar-spawn': 'src/asar-spawn.ts',
       'asar-file-system': 'src/asar-file-system.ts',
       'asar-guidance': 'src/asar-guidance.ts',
+      // 技能优先路由（2026-12-03）：上游目录只在发现快照 complete 时发布，这里从
+      // `ctx.skills.snapshot()` 的摘要独立渲染，并在 MCP 工具报错处追加纠正。
+      'skill-routing': 'src/skill-routing.ts',
       'desktop-home': 'src/desktop-home.ts',
       'host-locale': 'src/host-locale.ts',
       'desktop-channel': 'src/desktop-channel.ts',

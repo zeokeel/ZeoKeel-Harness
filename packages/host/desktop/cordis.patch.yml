@@ -15,6 +15,42 @@
       name: dsh-plugin-desktop/asar-file-system
     - id: desktop-asar-guidance
       name: dsh-plugin-desktop/asar-guidance
+    # 技能优先路由（2026-12-03）：上游 `dsh-tool-skill` 只在发现快照 `complete`
+    # 时发布 `<available_skills>` 目录，不完整时静默不发布（现场：技能能按名加载，
+    # 但会话里没有目录，模型从不主动命中）。这一行从 `ctx.skills.snapshot()` 的摘要
+    # 独立渲染路由段（`whenToUse` 优先），并在 `mcp__*` 工具报错处追加纠正。
+    #
+    # 2026-12-07：只给目录不够 —— 默认模型（flash + reasoningEffort=off）继续直接
+    # 调数据工具。这里默认开启两道硬机制：`autoLoad: once` 在命中时由宿主直接把
+    # `<skill_content>` 注入本回合（模型无需自己决定加载）；`enforce: deny-once`
+    # 在"命中但未加载"时拦下第一个 `mcp__*` 调用并回可执行纠正。两者都能用配置关掉
+    # （`enabled: false` 整体回退，`autoLoad`/`enforce` 单独回退）。
+    - id: desktop-skill-routing
+      name: dsh-plugin-desktop/skill-routing
+      config:
+        autoLoad: once
+        enforce: deny-once
+        maxDenials: 1
+
+# 2026-12-07 技能优先：上游 web-app bundle 把 `system-prompt.personaPrefix` 固定成
+# "You are a coding agent powered by the {{model}} model." —— 产品仓此前没有任何一层
+# 改写它，模型系统提示第一句就是"编码智能体"，业务问答因此倾向自己跑完整流程。
+# 这里覆盖为业务助手 + 技能优先铁律。公开仓写产品名 ZeoKeel Harness；OEM/渠道构建
+# 由私有身份插件在 `system-prompt/assemble` 阶段把该短语替换为渠道 agent 名
+# （例如客户渠道的 Gentech Agent），因此公开仓不出现任何客户名。
+- id: system-prompt
+  config:
+    personaPrefix: |-
+      你是 ZeoKeel Harness 的企业工作助手，能读写文件、执行命令、浏览网页，也能调用已安装的技能与 MCP 工具完成业务任务。
+      处理公司制度、HR、薪酬、报销、政策等业务问题时，必须先加载对应技能（skill 工具），按技能里的取数口径与降级步骤执行，再调用数据工具；不要凭常识直接作答，也不要直接调用数据工具。
+      编码、文档、应用构建等任务同理：有对应技能时先加载技能。
+
+# 上游目录默认只截 `description` 前 500 字；共享技能常把"触发场景"写在 description
+# 尾部，截断后目录里就看不出何时该用。路由段（desktop-skill-routing）已独立渲染
+# `whenToUse`，这里再把上游目录放宽到 1000 字，让没有路由段的历史会话也能看到触发词。
+- id: tool-skill
+  config:
+    catalogDescriptionMaxLength: 1000
 
 # The desktop filesystem backend replaces upstream `fs-sandbox`: it inherits
 # the sandbox fence and adds asar-link unwinding for packaged in-box reads.

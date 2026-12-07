@@ -21,8 +21,16 @@
  * The desktop launcher also writes the resolved home back into `DSH_HOME`
  * at startup (main.ts), so every downstream consumer that reads the
  * environment agrees on one location.
+ *
+ * **旧数据目录回落（2026-12-03，数据根兼容）**：产品在 v2.11 之前以 PicoAide
+ * Harness 之名发布，默认数据根是 `~/.picoaide-harness`；重命名后若直接改用
+ * `~/.zeokeel-harness`，已装用户的会话/登录态/设置会在升级后"凭空消失"（旧目录
+ * 里数据完好，只是新客户端再也不看它）。所以**官方默认目录**在自己缺失或为空时
+ * 回落到旧目录：只回落、不迁移 —— 数据仍留在原处，回滚到旧版本也不会出现
+ * 两份互相漂移的副本。渠道目录（`productDir` 非官方）**一律不回落**：渠道客户端
+ * 碰另一个渠道/产品的数据根是跨租户泄漏面。
  */
-import { realpathSync } from 'node:fs'
+import { readdirSync, realpathSync, statSync, type Stats } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, win32 } from 'node:path'
 
@@ -31,6 +39,56 @@ export const DSH_HOME_ENV = 'DSH_HOME'
 
 /** Directory name of the product default Harness home under the OS home. */
 export const PRODUCT_DSH_HOME_DIR = '.zeokeel-harness'
+
+/**
+ * 旧产品（PicoAide Harness）的默认数据目录名 —— 数据根兼容回落的唯一目标。
+ *
+ * 它不是"另一个产品"：同一个 DSH 数据布局、同一套会话/凭据文件，只是产品在
+ * v2.11 改名前的目录名。因此回落时**直接沿用**（`session.json`/`settings.yaml`/
+ * `skills/` 全部原地可读），不做复制/重命名。
+ */
+export const LEGACY_PRODUCT_DSH_HOME_DIR = '.picoaide-harness'
+
+/**
+ * 目录探测结果：不存在（含读不了/不是目录）、存在但为空、存在且有内容。
+ *
+ * "空"与"有内容"必须分开：一个已存在但为空的 `~/.zeokeel-harness` 说明不了
+ * "用户已经开始在新目录里用"（首次启动/安装器预创建都会留下空目录），那正是
+ * 应该继续用旧数据的形态。
+ */
+export type DshHomeDirectoryState = 'absent' | 'empty' | 'present'
+
+/**
+ * 目录状态探测器（**测试 seam**）：默认实现读真实磁盘（`node:fs`）。
+ *
+ * 参数是绝对路径；返回值决定数据根回落。实现必须**不抛错**：判不清的目录
+ * 按 `'absent'` 处理（默认实现已捕获 ENOENT/ENOTDIR/EACCES）。
+ */
+export type DshHomeProbe = (path: string) => DshHomeDirectoryState
+
+/**
+ * 默认探测器：`statSync` 判存在/是否为目录，`readdirSync` 判空。
+ *
+ * 所有失败都归为 `'absent'` —— 回落是"延续旧安装"的便利，不是必须成功的
+ * 迁移：目录读不了（权限/链接环/父级是文件）时宁可在目标目录新建，也不把
+ * 数据根指到一个用不了的位置（那会让整次启动失败）。
+ * @param path - 绝对路径（`resolveDshHome` 已归一）。
+ */
+function probeDshHomeDirectory(path: string): DshHomeDirectoryState {
+  let stats: Stats
+  try {
+    stats = statSync(path)
+  } catch {
+    return 'absent'
+  }
+  // 旧目录位置是个文件（历史安装脚本写错/被占用）：它不是数据根，按不存在处理。
+  if (!stats.isDirectory()) return 'absent'
+  try {
+    return readdirSync(path).length === 0 ? 'empty' : 'present'
+  } catch {
+    return 'absent'
+  }
+}
 
 /** Stable user-facing display form for the default product home. */
 export const DEFAULT_DSH_HOME_DISPLAY = `~/${PRODUCT_DSH_HOME_DIR}`
@@ -102,11 +160,31 @@ export function expandHomePath(path: string, home: string = homedir()): string {
 }
 
 /**
+ * Optional inputs for {@link resolveDshHome} / {@link dshHomeSafe} /
+ * {@link applyInstallDshHome}（可选，前四个位置参数保持旧签名）。
+ */
+export interface DshHomeResolveOptions {
+  /**
+   * 目录状态探测 seam（缺省读真实磁盘）。测试注入假探测即可在无 I/O 的前提下
+   * 覆盖"旧目录缺失/为空/有内容"的全部分支。
+   */
+  readonly probe?: DshHomeProbe | undefined
+}
+
+/**
  * Resolve the single-root product Harness home.
  *
- * Precedence, highest first: an explicit configured path, `$DSH_HOME`, then
- * `~/.zeokeel-harness`. The product keeps all user data under one root. An
- * empty or whitespace-only `$DSH_HOME` is treated as unset.
+ * Precedence, highest first: an explicit configured path, `$DSH_HOME`, then the
+ * product default (`productDir`, normally `~/.zeokeel-harness`). The product
+ * keeps all user data under one root. An empty or whitespace-only `$DSH_HOME` is
+ * treated as unset.
+ *
+ * 旧数据目录回落（2026-12-07）：在走到**官方默认目录**这一步时，若目标目录缺失
+ * 或为空、而 `~/.picoaide-harness` 有内容，则返回旧目录。渠道目录
+ * （`productDir` 非官方）不参与回落，直接返回渠道目标目录 —— 渠道客户端读另一个
+ * 产品/渠道的数据根是跨租户泄漏面。只回落不迁移：这里不创建、不复制、不删除
+ * 任何路径 —— 迁移语义（删旧/合并）会制造两份互相漂移的数据，而回滚到旧版本时
+ * 用户还会看到"新数据消失了"。
  *
  * 审计 2026-08-25 P2-3:DSH_HOME 是完全可注入的环境变量(同机进程可设置后
  * 以同一用户拉起应用)。虽保留其覆盖能力(e2e/多 profile 依赖),但拒绝把
@@ -116,8 +194,9 @@ export function expandHomePath(path: string, home: string = homedir()): string {
  * @param env - environment mapping used to read `DSH_HOME`.
  * @param home - platform home directory fallback (test seam).
  * @param productDir - `~` 下的目录名（渠道构建传 `channelDshHomeDir(...)`；
- *   缺省即官方目录，官方行为逐字节不变）。只在既没有配置也没有 `$DSH_HOME`
- *   时参与取值 —— 显式覆盖（e2e/便携安装）永远优先。
+ *   缺省即官方目录）。只在既没有配置也没有 `$DSH_HOME` 时参与取值 —— 显式覆盖
+ *   （e2e/便携安装）永远优先。旧目录回落**只对官方目录**生效。
+ * @param options - 目录状态探测 seam（测试用）。
  * @returns the normalized absolute product home path.
  */
 export function resolveDshHome(
@@ -125,10 +204,23 @@ export function resolveDshHome(
   env: Record<string, string | undefined> = process.env,
   home: string = homedir(),
   productDir: string = PRODUCT_DSH_HOME_DIR,
+  options: DshHomeResolveOptions = {},
 ): string {
   const fromEnv = env[DSH_HOME_ENV]
-  const selected = configured ?? (fromEnv !== undefined && fromEnv.trim().length > 0 ? fromEnv : join(home, productDir))
-  return resolve(expandHomePath(selected, home))
+  const envHome = fromEnv !== undefined && fromEnv.trim().length > 0 ? fromEnv : undefined
+  // 显式覆盖永远最高优先：便携安装/e2e/多 profile 依赖它们，回落不能插队。
+  if (configured !== undefined) return resolve(expandHomePath(configured, home))
+  if (envHome !== undefined) return resolve(expandHomePath(envHome, home))
+  const target = resolve(join(home, productDir))
+  // 渠道目录只属于自己：非官方目录**不探测、不回落**（连读旧目录都不做，
+  // 免得"是否存在"本身成为跨渠道信息面）。
+  if (productDir !== PRODUCT_DSH_HOME_DIR) return target
+  const probe = options.probe ?? probeDshHomeDirectory
+  // 目标目录已有内容 = 用户已经在新目录里工作过，绝不能因为旧目录有内容而换根
+  // （否则装上第二次就成了"我昨天的会话去哪了"）。空目录不算"已使用"。
+  if (probe(target) === 'present') return target
+  const legacy = resolve(join(home, LEGACY_PRODUCT_DSH_HOME_DIR))
+  return probe(legacy) === 'present' ? legacy : target
 }
 
 /**
@@ -318,9 +410,13 @@ export function dshHomeSafe(
     home?: string | undefined
     /** 渠道数据目录名（见 `channelDshHomeDir`）；缺省官方目录。 */
     productDir?: string | undefined
+    /** 目录状态探测 seam（透传给 {@link resolveDshHome}）。 */
+    probe?: DshHomeProbe | undefined
   } = {},
 ): string {
-  const resolved = resolveDshHome(options.configured, options.env, options.home, options.productDir)
+  const resolved = resolveDshHome(options.configured, options.env, options.home, options.productDir, {
+    probe: options.probe,
+  })
   if (!isSafeDshHome(resolved, options.env ?? process.env)) {
     const source = options.env?.[DSH_HOME_ENV] ?? options.configured
     throw new Error(`unsafe DSH_HOME: ${String(source ?? resolved)} resolves into a system directory`)
@@ -334,7 +430,12 @@ export function dshHomeSafe(
  * 桌面启动（`main.ts` 的 `start()`）与 `--export-diagnostics` 的早退分支都必须
  * 走这里，两条路径的口径才会一致：早退分支在 `start()` **之前**运行，此前没有
  * 这一步，于是渠道包的支持包会去数**官方**数据根里的会话（desktop-3）。
- * @param options - 渠道包的 `desktop.home_dir`、环境映射与 home 测试 seam。
+ *
+ * 旧目录回落（2026-12-03）也在这里收口：写回 `DSH_HOME` 的是**回落之后**的
+ * 结果，所以同一进程里后续所有 `dshHomeSafe()`/`resolveSkillsDir()` 调用者
+ * （兄弟插件、子进程）自动跟随同一条数据根 —— 不会出现"启动器在旧目录、
+ * 插件在新目录"的劈叉。
+ * @param options - 渠道包的 `desktop.home_dir`、环境映射、home 测试 seam 与探测 seam。
  * @returns 已解析的绝对数据根（同时已写入 `env[DSH_HOME]`）。
  */
 export function applyInstallDshHome(
@@ -342,10 +443,17 @@ export function applyInstallDshHome(
     readonly productDir?: string | undefined
     readonly env?: Record<string, string | undefined>
     readonly home?: string | undefined
+    /** 目录状态探测 seam（测试用；缺省读真实磁盘）。 */
+    readonly probe?: DshHomeProbe | undefined
   } = {},
 ): string {
   const env = options.env ?? process.env
-  const resolved = dshHomeSafe({ productDir: options.productDir, env, home: options.home })
+  const resolved = dshHomeSafe({
+    productDir: options.productDir,
+    env,
+    home: options.home,
+    probe: options.probe,
+  })
   env[DSH_HOME_ENV] = resolved
   return resolved
 }

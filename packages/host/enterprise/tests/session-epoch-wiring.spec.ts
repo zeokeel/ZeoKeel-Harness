@@ -210,6 +210,10 @@ const ENTRY_EXEMPTIONS: Readonly<Record<string, EntryExemption>> = {
     // 依赖 provider 的 `declare module`）。见证字面量跟着改。
     witness: 'const session = currentSession(ctx)',
   },
+  'packages/host/capability-center/src/host/skill-provisioning.ts': {
+    reason: '事件归属（与 `skill-telemetry` 同族）：`zeokeel/session-changed` 回调在**同步段**把事件带来的会话归一化成不可变快照（`usableSession(next)`），随后所有安装/升级都只使用这份快照与按 `(serverURL, username)` 的进程内节流表，不再回头读 `ctx.zeokeelSession`，因此不存在"上一代的响应写进当前代"的投影路径。判据见 `tests/skill-provisioning.spec.ts` 的换账号/尾斜杠归一/节流用例。',
+    witness: 'const session = usableSession(next)',
+  },
 }
 
 /**

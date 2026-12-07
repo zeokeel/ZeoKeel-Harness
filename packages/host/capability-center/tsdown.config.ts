@@ -14,6 +14,9 @@ export default defineConfig([
       // 声明了的入口就必须真的构建（本仓已踩过"声明了 ./app-proof 却没构建 ⇒
       // 打包版启动即挂"的坑）。
       'skill-telemetry': 'src/host/skill-telemetry.ts',
+      // 登录后技能自动分发（`cordis.patch.yml` 的 `zeokeel-skill-provisioning` 行）：
+      // 与 skill-telemetry 同形 —— 独立行 ⇒ 独立入口，声明了就必须真的构建。
+      'skill-provisioning': 'src/host/skill-provisioning.ts',
     },
     outDir: 'lib',
     format: 'esm',

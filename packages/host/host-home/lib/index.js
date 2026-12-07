@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 //#region src/index.ts
@@ -25,11 +25,49 @@ import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 * The desktop launcher also writes the resolved home back into `DSH_HOME`
 * at startup (main.ts), so every downstream consumer that reads the
 * environment agrees on one location.
+*
+* **旧数据目录回落（2026-12-03，数据根兼容）**：产品在 v2.11 之前以 PicoAide
+* Harness 之名发布，默认数据根是 `~/.picoaide-harness`；重命名后若直接改用
+* `~/.zeokeel-harness`，已装用户的会话/登录态/设置会在升级后"凭空消失"（旧目录
+* 里数据完好，只是新客户端再也不看它）。所以**官方默认目录**在自己缺失或为空时
+* 回落到旧目录：只回落、不迁移 —— 数据仍留在原处，回滚到旧版本也不会出现
+* 两份互相漂移的副本。渠道目录（`productDir` 非官方）**一律不回落**：渠道客户端
+* 碰另一个渠道/产品的数据根是跨租户泄漏面。
 */
 /** Environment variable that overrides the product home. */
 const DSH_HOME_ENV = "DSH_HOME";
 /** Directory name of the product default Harness home under the OS home. */
 const PRODUCT_DSH_HOME_DIR = ".zeokeel-harness";
+/**
+* 旧产品（PicoAide Harness）的默认数据目录名 —— 数据根兼容回落的唯一目标。
+*
+* 它不是"另一个产品"：同一个 DSH 数据布局、同一套会话/凭据文件，只是产品在
+* v2.11 改名前的目录名。因此回落时**直接沿用**（`session.json`/`settings.yaml`/
+* `skills/` 全部原地可读），不做复制/重命名。
+*/
+const LEGACY_PRODUCT_DSH_HOME_DIR = ".picoaide-harness";
+/**
+* 默认探测器：`statSync` 判存在/是否为目录，`readdirSync` 判空。
+*
+* 所有失败都归为 `'absent'` —— 回落是"延续旧安装"的便利，不是必须成功的
+* 迁移：目录读不了（权限/链接环/父级是文件）时宁可在目标目录新建，也不把
+* 数据根指到一个用不了的位置（那会让整次启动失败）。
+* @param path - 绝对路径（`resolveDshHome` 已归一）。
+*/
+function probeDshHomeDirectory(path) {
+	let stats;
+	try {
+		stats = statSync(path);
+	} catch {
+		return "absent";
+	}
+	if (!stats.isDirectory()) return "absent";
+	try {
+		return readdirSync(path).length === 0 ? "empty" : "present";
+	} catch {
+		return "absent";
+	}
+}
 /** Stable user-facing display form for the default product home. */
 const DEFAULT_DSH_HOME_DISPLAY = `~/${PRODUCT_DSH_HOME_DIR}`;
 /** 官方渠道 id（渠道化构建之外的默认渠道）。 */
@@ -86,9 +124,17 @@ function expandHomePath(path, home = homedir()) {
 /**
 * Resolve the single-root product Harness home.
 *
-* Precedence, highest first: an explicit configured path, `$DSH_HOME`, then
-* `~/.zeokeel-harness`. The product keeps all user data under one root. An
-* empty or whitespace-only `$DSH_HOME` is treated as unset.
+* Precedence, highest first: an explicit configured path, `$DSH_HOME`, then the
+* product default (`productDir`, normally `~/.zeokeel-harness`). The product
+* keeps all user data under one root. An empty or whitespace-only `$DSH_HOME` is
+* treated as unset.
+*
+* 旧数据目录回落（2026-12-07）：在走到**官方默认目录**这一步时，若目标目录缺失
+* 或为空、而 `~/.picoaide-harness` 有内容，则返回旧目录。渠道目录
+* （`productDir` 非官方）不参与回落，直接返回渠道目标目录 —— 渠道客户端读另一个
+* 产品/渠道的数据根是跨租户泄漏面。只回落不迁移：这里不创建、不复制、不删除
+* 任何路径 —— 迁移语义（删旧/合并）会制造两份互相漂移的数据，而回滚到旧版本时
+* 用户还会看到"新数据消失了"。
 *
 * 审计 2026-08-25 P2-3:DSH_HOME 是完全可注入的环境变量(同机进程可设置后
 * 以同一用户拉起应用)。虽保留其覆盖能力(e2e/多 profile 依赖),但拒绝把
@@ -98,13 +144,22 @@ function expandHomePath(path, home = homedir()) {
 * @param env - environment mapping used to read `DSH_HOME`.
 * @param home - platform home directory fallback (test seam).
 * @param productDir - `~` 下的目录名（渠道构建传 `channelDshHomeDir(...)`；
-*   缺省即官方目录，官方行为逐字节不变）。只在既没有配置也没有 `$DSH_HOME`
-*   时参与取值 —— 显式覆盖（e2e/便携安装）永远优先。
+*   缺省即官方目录）。只在既没有配置也没有 `$DSH_HOME` 时参与取值 —— 显式覆盖
+*   （e2e/便携安装）永远优先。旧目录回落**只对官方目录**生效。
+* @param options - 目录状态探测 seam（测试用）。
 * @returns the normalized absolute product home path.
 */
-function resolveDshHome(configured, env = process.env, home = homedir(), productDir = PRODUCT_DSH_HOME_DIR) {
+function resolveDshHome(configured, env = process.env, home = homedir(), productDir = PRODUCT_DSH_HOME_DIR, options = {}) {
 	const fromEnv = env[DSH_HOME_ENV];
-	return resolve(expandHomePath(configured ?? (fromEnv !== void 0 && fromEnv.trim().length > 0 ? fromEnv : join(home, productDir)), home));
+	const envHome = fromEnv !== void 0 && fromEnv.trim().length > 0 ? fromEnv : void 0;
+	if (configured !== void 0) return resolve(expandHomePath(configured, home));
+	if (envHome !== void 0) return resolve(expandHomePath(envHome, home));
+	const target = resolve(join(home, productDir));
+	if (productDir !== ".zeokeel-harness") return target;
+	const probe = options.probe ?? probeDshHomeDirectory;
+	if (probe(target) === "present") return target;
+	const legacy = resolve(join(home, LEGACY_PRODUCT_DSH_HOME_DIR));
+	return probe(legacy) === "present" ? legacy : target;
 }
 /**
 * 系统关键目录的**唯一真源**（POSIX 面）。
@@ -290,7 +345,7 @@ function isSafeDshHome(resolved, env = process.env) {
 }
 /** Resolve the product home and refuse an unsafe override (throws a clear error). */
 function dshHomeSafe(options = {}) {
-	const resolved = resolveDshHome(options.configured, options.env, options.home, options.productDir);
+	const resolved = resolveDshHome(options.configured, options.env, options.home, options.productDir, { probe: options.probe });
 	if (!isSafeDshHome(resolved, options.env ?? process.env)) {
 		const source = options.env?.["DSH_HOME"] ?? options.configured;
 		throw new Error(`unsafe DSH_HOME: ${String(source ?? resolved)} resolves into a system directory`);
@@ -303,7 +358,12 @@ function dshHomeSafe(options = {}) {
 * 桌面启动（`main.ts` 的 `start()`）与 `--export-diagnostics` 的早退分支都必须
 * 走这里，两条路径的口径才会一致：早退分支在 `start()` **之前**运行，此前没有
 * 这一步，于是渠道包的支持包会去数**官方**数据根里的会话（desktop-3）。
-* @param options - 渠道包的 `desktop.home_dir`、环境映射与 home 测试 seam。
+*
+* 旧目录回落（2026-12-03）也在这里收口：写回 `DSH_HOME` 的是**回落之后**的
+* 结果，所以同一进程里后续所有 `dshHomeSafe()`/`resolveSkillsDir()` 调用者
+* （兄弟插件、子进程）自动跟随同一条数据根 —— 不会出现"启动器在旧目录、
+* 插件在新目录"的劈叉。
+* @param options - 渠道包的 `desktop.home_dir`、环境映射、home 测试 seam 与探测 seam。
 * @returns 已解析的绝对数据根（同时已写入 `env[DSH_HOME]`）。
 */
 function applyInstallDshHome(options = {}) {
@@ -311,7 +371,8 @@ function applyInstallDshHome(options = {}) {
 	const resolved = dshHomeSafe({
 		productDir: options.productDir,
 		env,
-		home: options.home
+		home: options.home,
+		probe: options.probe
 	});
 	env[DSH_HOME_ENV] = resolved;
 	return resolved;
@@ -369,6 +430,6 @@ function dshHome() {
 	return resolveDshHome();
 }
 //#endregion
-export { DEFAULT_DSH_HOME_DISPLAY, DSH_HOME_ENV, OFFICIAL_CHANNEL_ID, PRODUCT_DSH_HOME_DIR, applyInstallDshHome, channelDshHomeDir, dshHome, dshHomePath, dshHomeSafe, expandHomePath, isSafeDshHome, isSafeDshHomeDirName, isSystemWorkingDirectory, resolveDshHome, resolveSkillsDir };
+export { DEFAULT_DSH_HOME_DISPLAY, DSH_HOME_ENV, LEGACY_PRODUCT_DSH_HOME_DIR, OFFICIAL_CHANNEL_ID, PRODUCT_DSH_HOME_DIR, applyInstallDshHome, channelDshHomeDir, dshHome, dshHomePath, dshHomeSafe, expandHomePath, isSafeDshHome, isSafeDshHomeDirName, isSystemWorkingDirectory, resolveDshHome, resolveSkillsDir };
 
 //# sourceMappingURL=index.js.map

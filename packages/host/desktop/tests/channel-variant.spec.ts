@@ -70,6 +70,7 @@ describe('功能模块摘除面是变体裁剪的唯一声明', () => {
       for (const id of surface.rows) expect(REQUIRED_DESKTOP_ROWS).toContain(id)
     }
     expect(REQUIRED_DESKTOP_ROWS).toContain('zeokeel-skill-telemetry')
+    expect(REQUIRED_DESKTOP_ROWS).toContain('zeokeel-skill-provisioning')
   })
 
   it('每个模块的包名都在 profile 的 bundle 层清单里（否则摘依赖只是"不加载"）', () => {
@@ -125,7 +126,7 @@ describe('功能模块摘除面是变体裁剪的唯一声明', () => {
     expect(all).toEqual([...REQUIRED_DESKTOP_ROWS])
     const closed = requiredDesktopRows({ skills: false, apps: true, connectors: true })
     expect(all.filter(id => !closed.includes(id)))
-      .toEqual(['zeokeel-capability-center', 'zeokeel-skill-telemetry'])
+      .toEqual(['zeokeel-capability-center', 'zeokeel-skill-telemetry', 'zeokeel-skill-provisioning'])
     expect(requiredDesktopRows({ skills: false })).toEqual(closed)
   })
 
@@ -136,7 +137,7 @@ describe('功能模块摘除面是变体裁剪的唯一声明', () => {
     expect(closedFeatureModules({ skills: false })).toEqual(['skills'])
     expect(prunedFeatureBundles({ skills: false })).toEqual(['@zeokeel/dsh-capability-center'])
     expect(prunedFeatureRows({ skills: false }))
-      .toEqual(['zeokeel-capability-center', 'zeokeel-skill-telemetry'])
+      .toEqual(['zeokeel-capability-center', 'zeokeel-skill-telemetry', 'zeokeel-skill-provisioning'])
     expect(prunedFeatureRows({ connectors: false })).toEqual(['zeokeel-connectors'])
     // 畸形取值方向必须是"开着"：把 `'false'` 当关会去加载一个不在包里的模块。
     expect(closedFeatureModules({ skills: 'false' as unknown as boolean })).toEqual([])
@@ -170,7 +171,7 @@ describe('变体清单（temp/channel-variant.json）', () => {
       modules: ['skills'],
       packages: ['@zeokeel/dsh-capability-center'],
       bundles: ['@zeokeel/dsh-capability-center'],
-      rows: ['zeokeel-capability-center', 'zeokeel-skill-telemetry'],
+      rows: ['zeokeel-capability-center', 'zeokeel-skill-telemetry', 'zeokeel-skill-provisioning'],
       directories: ['packages/host/capability-center'],
     })
     expect(readChannelVariantManifest(dir)).toEqual(manifest)
@@ -220,6 +221,7 @@ describe('今天裁剪不了的模块必须拒建，而不是"照常构建"', ()
     expect(manifest?.rows).toEqual([
       'zeokeel-capability-center',
       'zeokeel-skill-telemetry',
+      'zeokeel-skill-provisioning',
       'zeokeel-connectors',
     ])
   })

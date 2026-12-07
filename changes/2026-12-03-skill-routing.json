@@ -1,0 +1,68 @@
+{
+  "id": "2026-12-03-skill-routing",
+  "status": "implemented",
+  "intent": {
+    "zh": "现场会话里技能已安装、可按名加载，但整份日志没有一条技能目录消息：上游只在发现快照 complete 时发布目录，不完整时静默不发布，模型因此从不主动命中技能；工具回一句「不支持该格式」又被当成结论。新增宿主侧路由段（不以 complete 为门槛）与 MCP 错误纠正，并把工具报错的文案改成「这不是结论」。",
+    "en": "In the field session, skills were installed and loadable by name, yet the session log contained no skill catalog at all: upstream publishes the catalog only when discovery is complete and silently skips it otherwise, so the model never routed to a skill; a tool's 'format unsupported' reply then became the answer. Add a host-side routing section that does not gate on completeness plus an MCP error correction, and make the tool error text say it is not a conclusion."
+  },
+  "modules": [
+    "packages/host/desktop/src/skill-routing.ts",
+    "packages/host/desktop/tests/skill-routing-render.spec.ts",
+    "packages/host/desktop/tests/skill-routing-prompt.spec.ts",
+    "packages/host/desktop/tests/skill-routing-nudge.spec.ts",
+    "packages/host/desktop/cordis.patch.yml",
+    "packages/host/desktop/package.json",
+    "packages/host/desktop/tsdown.config.ts",
+    "docs/decisions/2026-12-03-skill-first-routing.md"
+  ],
+  "acceptance": [
+    {
+      "criterion": "定向用例全绿；把上游的 complete 门槛重新加回实现后，incomplete 回归用例必须变红。",
+      "evidence": "test",
+      "command": "corepack yarn workspace dsh-plugin-desktop vitest run tests/skill-routing-render.spec.ts tests/skill-routing-prompt.spec.ts tests/skill-routing-nudge.spec.ts"
+    },
+    {
+      "criterion": "桌面单包门禁通过（构建含 lib/skill-routing.js、全量测试、verify:profile 组合树）。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only dsh-plugin-desktop"
+    },
+    {
+      "criterion": "mcpdocsrv 全量 Go 测试通过，新用例钉住「不支持格式 ≠ 文档不可读」文案。",
+      "evidence": "test",
+      "command": "cd /data/workspace/work/rbac/mcpdocsrv && go test ./... -count=1"
+    },
+    {
+      "criterion": "主会话 10 条真实问法里 >=8 条首动作是 skill（发布后人工记录，不依赖子代理）。",
+      "evidence": "manual",
+      "command": "新会话依次问：今年的薪酬分析情况 / 25年和26年薪酬对比 / 我这三年工资涨了多少 / 他调薪合理吗 / 今年的报销情况分析 / 本月报销多少 / 报销排行前20 / 有没有出差住宿标准 / 固浮比合不合理 / 某子公司的补贴怎么算；记录首个工具调用"
+    }
+  ],
+  "risk": "技能摘要进入系统提示：只取 name + whenToUse/description，压平换行、转义尖括号、限 160 字、最多 30 条，interpolate:false，不新增执行面。发现不完整时列表可能少几个 provider 的技能；不影响按名加载，且日志留痕。agent/created 预热最多等 1.5s，超时走空表，不阻塞建会话。",
+  "rollback": "把 packages/host/desktop/cordis.patch.yml 的 desktop-skill-routing 行 disabled: true，或给该行配置 enabled: false；无数据/协议迁移。RBAC 文案与技能包各自独立回滚。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace dsh-plugin-desktop vitest run tests/skill-routing-render.spec.ts tests/skill-routing-prompt.spec.ts tests/skill-routing-nudge.spec.ts",
+      "result": "3 files / 23 tests passed"
+    },
+    {
+      "command": "在实现里临时加回 `if (!snapshot.complete) return` 后重跑 prompt 用例",
+      "result": "1 failed / 4 passed（complete:false 回归变红）；移除该行后 5/5 绿"
+    },
+    {
+      "command": "corepack yarn workspace dsh-plugin-desktop typecheck",
+      "result": "exit 0（含 tsconfig.tests.json）"
+    },
+    {
+      "command": "DISPLAY=:150 node scripts/check-workspaces.mjs --only dsh-plugin-desktop（本机未跟踪的 channel.json 临时移开）",
+      "result": "check-workspaces: VERDICT PASS planned=21 executed=21；dsh-plugin-desktop 109.9s 绿（含 build/typecheck/tests/verify:profile/verify:session/verify:renderer-capture）"
+    },
+    {
+      "command": "node scripts/check-no-real-domains.mjs（同一前提下）",
+      "result": "check-no-real-domains: 零命中 ✅"
+    },
+    {
+      "command": "cd /data/workspace/work/rbac/mcpdocsrv && go test ./... -count=1",
+      "result": "ok mcpdocsrv 1.893s"
+    }
+  ]
+}

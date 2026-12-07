@@ -94,6 +94,10 @@ export const REQUIRED_DESKTOP_ROWS = [
   // 变体化（P2）会让"某行不在组合里"成为常态，因此那条静默缺口必须先补上：
   // 要么纳入登记（本行），要么在豁免表里写明理由。这里选前者。
   'zeokeel-skill-telemetry',
+  // 登录后技能自动分发（2026-12）。它是"新员工登录后技能库不是空的"的唯一后台出口：
+  // 被渠道覆盖层禁用/漏装配时不会报错，只会表现为"技能永远只有手点装的那几个"，
+  // 因此同样按必需行登记。
+  'zeokeel-skill-provisioning',
   // 自研业务面
   'zeokeel-connectors',
   'zeokeel-browser',

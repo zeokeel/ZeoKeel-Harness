@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-desktop",
-  "version": "2.11.9",
+  "version": "2.11.10",
   "description": "ZeoKeel Harness: an Electron shell composed as a DeepSeek Harness Cordis plugin",
   "license": "MIT",
   "publishConfig": {
@@ -46,6 +46,10 @@
     "./asar-guidance": {
       "types": "./lib/types/asar-guidance.d.ts",
       "default": "./lib/asar-guidance.js"
+    },
+    "./skill-routing": {
+      "types": "./lib/types/skill-routing.d.ts",
+      "default": "./lib/skill-routing.js"
     },
     "./windows-agent-presets": {
       "types": "./lib/types/windows-agent-presets.d.ts",

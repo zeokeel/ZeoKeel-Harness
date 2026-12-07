@@ -1,0 +1,35 @@
+{
+  "id": "2026-12-07-skill-provisioning",
+  "status": "implemented",
+  "intent": {
+    "zh": "服务端下发的市场/组织/内置技能此前只能在能力中心逐台手点安装（内置技能也默认不自动安装），线上多数员工机器根本没有这些技能，模型自然无从命中。本版新增登录后的技能自动分发：按授权清单比对本地版本，缺失或过旧即下载、校验 sha256 并安装到 <DSH_HOME>/skills；不覆盖本机自制同名技能，单个失败不影响其它技能与登录。",
+    "en": "Server-published market/organization/builtin skills could only be installed by hand in the capability center (even builtins were not auto-installed), so most employee machines never had them and the model could not route to them. This change adds login-time skill provisioning: compare the authorized catalog with locally installed versions, download/verify/install missing or outdated skills into <DSH_HOME>/skills; never overwrite local custom skills, and isolate each failure from the others and from login."
+  },
+  "modules": [
+    "packages/host/capability-center/src/host/skill-provisioning.ts",
+    "packages/host/capability-center/tests/skill-provisioning.spec.ts",
+    "packages/host/capability-center/cordis.patch.yml",
+    "packages/host/capability-center/package.json",
+    "packages/host/capability-center/tsdown.config.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "版本比较（缺失安装/旧版本升级/同版本跳过）、校验和失败拒装且继续下一个、本机自制同名跳过、网络失败隔离、6h 节流与按 server+user 去重、enabled=false 不发请求，全部通过；去掉隔离或版本比较后对应用例必须变红。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-capability-center vitest run tests/skill-provisioning.spec.ts && corepack yarn workspace @zeokeel/dsh-capability-center typecheck"
+    },
+    {
+      "criterion": "能力中心单包门禁通过（构建含 lib/skill-provisioning.js、全量测试），profile 组合树包含 zeokeel-skill-provisioning 行。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-capability-center"
+    },
+    {
+      "criterion": "真机以全新 DSH_HOME 登录：已授权的市场/组织/内置技能自动出现在 <DSH_HOME>/skills 且版本与后台上架版本一致；二次登录不重复下载；本机自制的同名技能内容不变。",
+      "evidence": "manual",
+      "command": "rm -rf /tmp/dsh-provision-home && DSH_HOME=/tmp/dsh-provision-home 启动客户端登录后执行 ls /tmp/dsh-provision-home/skills 与 cat 各目录/.zeokeel/release.json，再重启登录对比 mtime"
+    }
+  ],
+  "risk": "自动安装会写用户技能目录：只安装服务端按 app_grants 过滤后的清单，复用现有安装器的 sha256 校验、per-name 文件锁、provenance 与 LOCAL_CONTENT 保护；单个技能失败只记日志。6h 节流避免每次启动都打服务端。关掉插件或 autoInstall:false 即停止。",
+  "rollback": "插件配置 enabled: false 或 autoInstall: false；已安装技能可由能力中心卸载；无服务端/数据库迁移。",
+  "verification": []
+}

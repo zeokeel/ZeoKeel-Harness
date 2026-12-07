@@ -19,6 +19,10 @@
       "types": "./lib/types/host/skill-telemetry.d.ts",
       "default": "./lib/skill-telemetry.js"
     },
+    "./skill-provisioning": {
+      "types": "./lib/types/host/skill-provisioning.d.ts",
+      "default": "./lib/skill-provisioning.js"
+    },
     "./package.json": "./package.json"
   },
   "dsh": {

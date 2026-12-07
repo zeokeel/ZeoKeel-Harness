@@ -1,0 +1,35 @@
+{
+  "id": "2026-12-07-legacy-picoaide-home",
+  "status": "implemented",
+  "intent": {
+    "zh": "改名前的公共客户把数据根放在 ~/.picoaide-harness，现行产品使用 ~/.zeokeel-harness；他们升级到最新客户端后如果只认新目录，登录态、会话、已装技能与连接器凭据都会「消失」（实际还在旧目录里）。本版在官方数据根不存在（或为空）时回落到 ~/.picoaide-harness：只回落、不迁移，升级即继续使用旧数据。",
+    "en": "Pre-rebrand public customers stored their data root at ~/.picoaide-harness while the current product uses ~/.zeokeel-harness; upgrading them to the latest client would make login state, sessions, installed skills and connector credentials appear lost (they would still be in the old directory). This change falls back to ~/.picoaide-harness when the official root is absent or empty: fallback only, no migration, so the upgrade keeps using the old data in place."
+  },
+  "modules": [
+    "packages/host/host-home/src/index.ts",
+    "packages/host/host-home/tests/desktop-home.spec.ts",
+    "packages/host/desktop/README.md",
+    "packages/host/host-home/lib/index.js",
+    "packages/host/host-home/lib/types/index.d.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "官方目录 present 用官方；官方 absent/empty 且旧目录 present 用旧目录；两者都有内容用官方；显式 DSH_HOME/configured 不回落；渠道 productDir 不回落；旧目录为文件/不可读按不存在；applyInstallDshHome 写回 DSH_HOME；以上全部通过，且删除回落分支后对应用例变红。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-host-home vitest run"
+    },
+    {
+      "criterion": "host-home 类型检查通过。",
+      "evidence": "guard",
+      "command": "corepack yarn workspace @zeokeel/dsh-host-home typecheck"
+    },
+    {
+      "criterion": "真机兼容矩阵：预置 ~/.picoaide-harness/session.json 与会话后启动新客户端（~/.zeokeel-harness 不存在）→ 进程 DSH_HOME 指向旧目录、登录态直接可用、会话列表非空、已装技能仍在；再创建空 ~/.zeokeel-harness 后重启 → 仍回落旧目录。",
+      "evidence": "manual",
+      "command": "HOME=/tmp/legacy-home XDG_CONFIG_HOME=/tmp/legacy-config 启动打包客户端，预置 /tmp/legacy-home/.picoaide-harness 后检查进程 DSH_HOME 与登录态"
+    }
+  ],
+  "risk": "只读探测 + 目录选择，不复制、不删除、不改写旧目录内容；回落结果仍经 isSafeDshHome。误判（新目录空、旧目录有内容）按旧目录处理并记日志；渠道专属目录不参与回落，避免跨渠道共用数据根。",
+  "rollback": "恢复为只认 ~/.zeokeel-harness（旧目录数据仍在，无迁移）；或设置显式 DSH_HOME。无数据库/服务端改动。",
+  "verification": []
+}

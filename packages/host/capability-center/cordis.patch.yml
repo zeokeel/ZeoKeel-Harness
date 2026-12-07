@@ -1,13 +1,16 @@
 # 能力中心（技能商店）的宿主行 —— **host + client 双面**（照 `packages/host/connectors`
 # 的标准形态；2026-10-13 P0-b 起 host 面也在这里，不再借 `@zeokeel/dsh-enterprise`）。
 #
-# 两行：
+# 三行：
 #   - `zeokeel-capability-center`：客户端 bundle（`dsh.client`：面板 + 内置技能区 +
 #     `capability.*` 字典 + 底部「更多」条目）+ 四条本机路由（`/api/zeokeel/skills`、
 #     `/api/zeokeel/agent-presets`、`/api/zeokeel/shared-skills`、`/api/zeokeel/capabilities`）；
 #   - `zeokeel-skill-telemetry`：技能被真正调用后的匿名计数上报（0040）。它原先是
 #     `@zeokeel/dsh-enterprise/cordis.patch.yml` 的一行，随技能面一起搬进来 ——
 #     留在必需包里的话，"关掉技能商店"仍会带着这段代码进产物。
+#   - `zeokeel-skill-provisioning`：登录后技能自动分发（2026-12）。会话可用时把服务端
+#     已按权限下发的技能清单与本地技能库对账（缺失装、旧版升、同版跳），6h 节流，
+#     只后台补货、绝不覆盖本机内容。同样是本包的独立入口，随技能面一起装配。
 #
 # **这一层就是"关掉技能商店"的开关**：把本包从 `dsh-plugin-desktop.dependencies`
 # 与 profile 的 bundle 层里去掉，界面、底部条目、`capability.*` 文案与四条本机路由
@@ -21,3 +24,5 @@
       name: '@zeokeel/dsh-capability-center'
     - id: zeokeel-skill-telemetry
       name: '@zeokeel/dsh-capability-center/skill-telemetry'
+    - id: zeokeel-skill-provisioning
+      name: '@zeokeel/dsh-capability-center/skill-provisioning'

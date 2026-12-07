@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-07-release-2.11.10",
+  "status": "implemented",
+  "intent": {
+    "zh": "发布 v2.11.10：把「技能必须优先」做成确定性行为（业务人格、命中自动加载、未加载先拦截一次）、登录后自动分发已授权技能、老客户数据根 ~/.picoaide-harness 兼容、发现不完整日志与目录截断放宽；一个版本收口，打 tag 前完成整体测试门禁。",
+    "en": "Release v2.11.10: make skill-first deterministic (business persona, automatic load on match, one denial when a matched skill is not loaded), provision authorized skills at login, fall back to the legacy ~/.picoaide-harness root for older public customers, and improve discovery diagnostics and catalog truncation. Everything ships in one version, gated by a full test pass before tagging."
+  },
+  "modules": [
+    "package.json",
+    "packages/host/desktop/package.json",
+    "docs/releases/v2.11.10.md",
+    "changes/2026-12-07-skill-first-enforcement.json",
+    "changes/2026-12-07-skill-provisioning.json",
+    "changes/2026-12-07-legacy-picoaide-home.json"
+  ],
+  "acceptance": [
+    {
+      "criterion": "两处 manifest 均为 2.11.10，发布说明与变更记录通过根守卫（含迁移清单锚点）。",
+      "evidence": "guard",
+      "command": "node scripts/version.mjs manifests && node scripts/check-change-intent.mjs && node scripts/check-release-notes-migrations.mjs"
+    },
+    {
+      "criterion": "全量门禁通过：37 个任务（桌面/企业/能力中心/主机包构建与测试、20 条根守卫、架构判据）全绿。",
+      "evidence": "guard",
+      "command": "corepack yarn check"
+    },
+    {
+      "criterion": "在已通过全量 CI 的合并提交上打 v2.11.10 tag 后，tag CI 完成三平台构建、渠道包、更新服务器发布与 GitHub Release。",
+      "evidence": "guard",
+      "command": "gh run list --workflow=ci.yml --limit 3 && gh release view v2.11.10"
+    }
+  ],
+  "risk": "本版同时改桌面宿主（persona/技能路由/数据根）、能力中心（技能分发）与发版资产；技能自动分发写用户目录但复用现有安装器校验与锁。已按计划先跑整体测试门禁（定向/全量/E2E/真机/OEM/RBAC），全绿才打 tag；任一红先修复重跑。",
+  "rollback": "回退 v2.11.9 客户端与上一版服务端镜像；功能级可用 autoLoad/enforce/autoInstall 配置关闭；数据根回落可恢复为只认官方目录（旧数据仍在）。",
+  "verification": []
+}

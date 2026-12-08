@@ -647,3 +647,28 @@ describe('Marketplace 商城页 · 权限门与文案（F-48 / F-21 / F-53）', 
     expect(dialog.queryByText(/Git 源/)).toBeNull()
   })
 })
+
+// AUDIT-2026-12-08 F-3：组织行（审批归并）读取失败此前被 `.catch(() => ({approvals: []}))`
+// 吞掉 —— 组织技能静默消失，管理员会以为"组织里没有共享技能"。
+describe('Marketplace 组织行读取失败（F-3）', () => {
+  beforeEach(() => {
+    mockOrgRows()
+    const base = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/server/admin/capabilities/approvals?status=approved&type=skill') throw new Error('审批读取超时')
+      return base(path, init)
+    })
+  })
+
+  it('市场行照常显示，同时给出"列表不完整"的横幅与重试', async () => {
+    render(<Marketplace />)
+    await screen.findByText('data-extract')
+    expect(screen.getByText(/组织技能读取失败.*审批读取超时/)).toBeInTheDocument()
+    expect(screen.queryByText('codeql')).toBeNull()
+
+    mockOrgRows()
+    fireEvent.click(screen.getByRole('button', { name: '重新读取组织技能' }))
+    await screen.findByText('codeql')
+    expect(screen.queryByText(/组织技能读取失败/)).toBeNull()
+  })
+})

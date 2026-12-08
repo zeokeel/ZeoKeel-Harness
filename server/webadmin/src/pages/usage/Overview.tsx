@@ -11,6 +11,7 @@ import { CircleDollarSign, Activity, Coins, Wallet, RefreshCw, Landmark } from '
 import { RangeFilter, defaultRange, sumRows, fmtY, type OverviewData, type ProviderInfo, type ProviderBalance } from './common'
 import { fmtTokens, fmtFull } from '../../lib/format'
 import { PERM_GATEWAY_READ, hasPermission } from '../../lib/rbac'
+import { isAbortError, useAbortScope } from '../../lib/use-abort-scope'
 
 // 总览(主页面):企业整体消耗——上游账户余额 + KPI + 近30天消耗趋势 + 模型 TOP10
 export default function UsageOverview() {
@@ -29,42 +30,50 @@ export default function UsageOverview() {
   // 显示"未配置上游渠道",把"没有权限"说成了"没有配置"(运维据此白排查)。
   const canReadGateway = hasPermission(PERM_GATEWAY_READ)
 
+  const aborts = useAbortScope()
+
   const loadBalance = useCallback(async (id: number) => {
     setBalances((prev) => ({ ...prev, [id]: 'loading' }))
     try {
-      const b = await request<ProviderBalance>(`${ADMIN_API}/providers/${id}/balance`)
+      const b = await request<ProviderBalance>(`${ADMIN_API}/providers/${id}/balance`, { signal: aborts.signal(`balance:${id}`) })
       setBalances((prev) => ({ ...prev, [id]: b }))
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return
       setBalances((prev) => ({ ...prev, [id]: 'error' }))
     }
-  }, [])
+  }, [aborts])
+
+  // F-6（AUDIT-2026-12-08）：余额是逐个上游的**实时外呼**（服务端无缓存），且与日期
+  // 区间无关。此前它挂在 load 里，每改一次区间就对每个上游各外呼一次；现在只在
+  // 挂载时拉一次，之后只由「刷新」按钮触发。
+  const loadProviders = useCallback(async () => {
+    if (!canReadGateway) return
+    try {
+      const pl = await request<{ providers: ProviderInfo[] }>(`${ADMIN_API}/providers`, { signal: aborts.signal('providers') })
+      const list = (pl.providers ?? []) as ProviderInfo[]
+      setProviders(list)
+      setBalances({})
+      list.forEach((p) => void loadBalance(p.id))
+    } catch { /* 上游账户余额失败不阻塞总览 */ }
+  }, [loadBalance, canReadGateway, aborts])
 
   const load = useCallback(async (f: string, t: string) => {
     const current = ++loadSeq.current
     setLoading(true)
     setError('')
     try {
-      const d = await request<OverviewData>(`${ADMIN_API}/usage/overview?from=${f}&to=${t}`)
+      const d = await request<OverviewData>(`${ADMIN_API}/usage/overview?from=${f}&to=${t}`, { signal: aborts.signal('overview') })
       if (current !== loadSeq.current) return // P2-46: 过期响应丢弃
       setData(d)
     } catch (e: any) {
-      if (current !== loadSeq.current) return // P2-46: 过期响应不写错误
+      if (current !== loadSeq.current || isAbortError(e)) return // P2-46: 过期响应不写错误
       setError(e.message || '查询失败')
     } finally {
       if (current === loadSeq.current) setLoading(false)
     }
-    if (!canReadGateway) return
-    try {
-      const pl = await request<{ providers: ProviderInfo[] }>(`${ADMIN_API}/providers`)
-      if (current !== loadSeq.current) return
-      const list = (pl.providers ?? []) as ProviderInfo[]
-      setProviders(list)
-      setBalances({})
-      list.forEach((p) => void loadBalance(p.id))
-    } catch { /* 上游账户余额失败不阻塞总览 */ }
-  }, [loadBalance, canReadGateway])
+  }, [aborts])
 
-  useEffect(() => { void load(from, to) }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void load(from, to); void loadProviders() }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const rangeSum = data ? sumRows(data.trend) : null
   const topSum = data ? sumRows(data.top_models) : null
@@ -113,7 +122,7 @@ export default function UsageOverview() {
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle className="text-base">上游账户余额</CardTitle>
-          <Button size="sm" variant="outline" onClick={() => providers.forEach((p) => void loadBalance(p.id))}>
+          <Button size="sm" variant="outline" onClick={() => void loadProviders()}>
             <RefreshCw className="h-3.5 w-3.5" /> 刷新
           </Button>
         </CardHeader>

@@ -219,6 +219,8 @@ export default function Departments() {
               <UserSearchSelect
                 ariaLabel="部门主管"
                 value={deptForm.leader_id}
+                // F-9：候选页（前 200 人）里可能没有现任主管，用列表接口已带回的用户名显示。
+                valueLabel={depts.find((d) => d.id === deptForm.id && String(d.leader_id) === deptForm.leader_id)?.leader_name}
                 onValueChange={(v) => setDeptForm({ ...deptForm, leader_id: v })}
                 placeholder="搜索并选择主管"
                 allowEmpty

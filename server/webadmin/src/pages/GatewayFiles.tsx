@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/ui/table'
 import { PageHeader } from '../components/page-header'
 import { PERM_GATEWAY_WRITE, hasPermission } from '../lib/rbac'
+import { isAbortError, useAbortScope } from '../lib/use-abort-scope'
 
 const DEFAULT_SIZE = 20
 /** 每页条数候选（服务端 `size` 上限 200，缺省 50；这里只给常用档）。 */
@@ -104,7 +105,9 @@ interface Totals {
 export default function GatewayFiles() {
   const [rows, setRows] = useState<FileRow[]>([])
   const [summary, setSummary] = useState<SummaryRow[]>([])
-  const [totals, setTotals] = useState<Totals | null>(null)
+  const [summaryTotals, setSummaryTotals] = useState<Totals | null>(null)
+  const [summaryError, setSummaryError] = useState('')
+  const [listTotals, setListTotals] = useState<Totals | null>(null)
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [size, setSize] = useState(DEFAULT_SIZE)
@@ -127,6 +130,8 @@ export default function GatewayFiles() {
   // 没有它时，"先发的慢响应后到"会把表格改回上一个条件的结果（用户看到的过滤
   // 条件与数据不一致）。
   const loadSeq = useRef(0)
+  const summarySeq = useRef(0)
+  const aborts = useAbortScope()
 
   const load = useCallback(async (p: number) => {
     const current = ++loadSeq.current
@@ -140,9 +145,9 @@ export default function GatewayFiles() {
       else if (user.trim()) qs.set('user', user.trim())
       if (q.trim()) qs.set('q', q.trim())
       if (state !== 'all') qs.set('state', state)
-      const d = await request<{ rows: FileRow[]; total: number; totals: Totals }>(`${ADMIN_API}/gateway/files?${qs}`)
-      const s = await request<{ rows: SummaryRow[]; totals: Totals }>(
-        `${ADMIN_API}/gateway/files/summary?sort=${summarySort}&order=desc`)
+      // 同 key 取消上一发：防抖后的新条件 / 翻页取代旧请求时，旧请求不再占服务端（F-10）。
+      const d = await request<{ rows: FileRow[]; total: number; totals: Totals }>(
+        `${ADMIN_API}/gateway/files?${qs}`, { signal: aborts.signal('list') })
       if (current !== loadSeq.current) return
       const totalRows = d.total ?? 0
       const lastPage = Math.max(1, Math.ceil(totalRows / size))
@@ -155,20 +160,51 @@ export default function GatewayFiles() {
       }
       setRows(d.rows ?? [])
       setTotal(totalRows)
-      setTotals(d.totals ?? s.totals ?? null)
-      setSummary(s.rows ?? [])
+      setListTotals(d.totals ?? null)
     } catch (e: any) {
-      if (current !== loadSeq.current) return
+      if (current !== loadSeq.current || isAbortError(e)) return
       // 失败时**清掉上一次成功的数据**：否则换了过滤条件后请求失败，屏幕上留着
       // 的仍是旧条件的行，管理员会把它当成新条件的结果（本仓记录过的假绿形态）。
       setRows([])
-      setSummary([])
       setTotal(0)
+      setListTotals(null)
       setError(e.message || '查询失败')
     } finally {
       if (current === loadSeq.current) setLoading(false)
     }
-  }, [user, userId, q, state, sort, order, summarySort, size])
+  }, [user, userId, q, state, sort, order, size, aborts])
+
+  // F-2（AUDIT-2026-12-08）：按员工汇总是服务端全表 GROUP BY，与明细的过滤/分页
+  // 条件无关。此前它和明细绑在同一个 load 里**串行**请求，每敲一个字、每翻一页都
+  // 重拉一次。现在独立成一路：只在挂载、汇总排序变化、刷新与删除/清理后拉，并与
+  // 明细并行。
+  const loadSummary = useCallback(async () => {
+    const current = ++summarySeq.current
+    setSummaryError('')
+    try {
+      const s = await request<{ rows: SummaryRow[]; totals: Totals }>(
+        `${ADMIN_API}/gateway/files/summary?sort=${summarySort}&order=desc`, { signal: aborts.signal('summary') })
+      if (current !== summarySeq.current) return
+      setSummary(s.rows ?? [])
+      setSummaryTotals(s.totals ?? null)
+    } catch (e: any) {
+      if (current !== summarySeq.current || isAbortError(e)) return
+      // 与明细同口径：失败不留旧汇总冒充当前结果。
+      setSummary([])
+      setSummaryTotals(null)
+      setSummaryError(e.message || '汇总读取失败')
+    }
+  }, [summarySort, aborts])
+
+  useEffect(() => { void loadSummary() }, [loadSummary])
+
+  /** 刷新 / 写操作之后：明细与汇总一起变了，两路并行重拉。 */
+  const reloadAll = useCallback(async (p: number) => {
+    await Promise.all([load(p), loadSummary()])
+  }, [load, loadSummary])
+
+  // 合计卡优先用明细响应带回的全局 totals（与明细同一时刻），缺省时用汇总的。
+  const totals = listTotals ?? summaryTotals
 
   // 首次挂载后：过滤/排序/分页条件变化即重新查询（文本输入 300ms 防抖）。
   // 没有这段的话，输入框只是改了 state、表格纹丝不动 —— 看起来"筛选生效了"，
@@ -203,7 +239,7 @@ export default function GatewayFiles() {
     try {
       await request(`${ADMIN_API}/gateway/files/${encodeURIComponent(fileID)}`, { method: 'DELETE' })
       setOkMsg(`已删除 ${fileID}`)
-      await load(page)
+      await reloadAll(page)
     } catch (e: any) {
       setError(e.message || '删除失败')
     } finally {
@@ -259,7 +295,7 @@ export default function GatewayFiles() {
       setOkMsg(`清理完成：命中 ${d.matched}，删除 ${d.deleted}，失败 ${d.failed}` +
         (skipped > 0 ? `，跳过 ${skipped}（正在被回收或已被重新登记，请刷新后重试）` : ''))
       setPage(1)
-      await load(1)
+      await reloadAll(1)
     } catch (e: any) {
       setError(e.message || '清理失败')
     } finally {
@@ -306,7 +342,7 @@ export default function GatewayFiles() {
         <CardContent>
           <div className="mb-2 flex items-center gap-2">
             <Label className="text-xs text-muted-foreground">排序</Label>
-            <Select value={summarySort} onValueChange={(v) => { setSummarySort(v); setPage(1) }}>
+            <Select value={summarySort} onValueChange={(v) => { setSummarySort(v) }}>
               <SelectTrigger className="w-[160px]" aria-label="员工占用排序"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="bytes">按占用字节</SelectItem>
@@ -343,7 +379,10 @@ export default function GatewayFiles() {
                   </TableCell>
                 </TableRow>
               ))}
-              {summary.length === 0 && !loading && !error && (
+              {summaryError && (
+                <TableRow><TableCell colSpan={6} className="text-center text-destructive">汇总读取失败：{summaryError}</TableCell></TableRow>
+              )}
+              {summary.length === 0 && !loading && !error && !summaryError && (
                 <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground">暂无文件</TableCell></TableRow>
               )}
             </TableBody>
@@ -393,7 +432,7 @@ export default function GatewayFiles() {
               </Select>
             </div>
             <div className="flex items-end gap-2">
-              <Button variant="outline" onClick={() => void load(page)} disabled={loading}>刷新</Button>
+              <Button variant="outline" onClick={() => void reloadAll(page)} disabled={loading}>刷新</Button>
               {canWrite && (
                 <Button variant="destructive" onClick={() => void purge()} disabled={busy === 'purge'}>
                   {busy === 'purge' ? '清理中…' : '按条件清理'}

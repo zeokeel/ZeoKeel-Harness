@@ -242,17 +242,60 @@ describe('网关文件台账页', () => {
     for (const c of summaryCalls(calls)) expect(c.path).toContain('order=desc')
   })
 
-  it('汇总排序变更同样回到第 1 页', async () => {
+  // AUDIT-2026-12-08 F-2：汇总是全表 GROUP BY、与明细过滤条件无关；此前它和明细绑在
+  // 同一个 load 里串行请求，每敲一个字/每翻一页都重拉一次。
+  it('汇总排序变更只重拉汇总：不重拉明细、不改明细页码', async () => {
     const calls = installMock({ total: 100 })
     render(<GatewayFiles />)
     await waitFor(() => expect(screen.getByText('file-api-aaa')).toBeTruthy())
     fireEvent.click(screen.getByRole('button', { name: '下一页' }))
     await waitFor(() => expect(screen.getByText(/第 2\/5 页/)).toBeTruthy())
+    const listBefore = listCalls(calls).length
 
     await pickSelect('员工占用排序', '按文件数')
     await waitFor(() => expect(lastSummary(calls).path).toContain('sort=files'))
-    await waitFor(() => expect(lastList(calls).path).toContain('page=1'))
-    expect(screen.getByText(/第 1\/5 页/)).toBeTruthy()
+    expect(listCalls(calls).length).toBe(listBefore)
+    expect(screen.getByText(/第 2\/5 页/)).toBeTruthy()
+  })
+
+  it('F-2 改明细过滤条件只重拉明细，不重拉汇总', async () => {
+    const calls = installMock()
+    render(<GatewayFiles />)
+    await waitFor(() => expect(screen.getByText('file-api-aaa')).toBeTruthy())
+    const summaryBefore = summaryCalls(calls).length
+    expect(summaryBefore).toBe(1)
+    fireEvent.change(screen.getByLabelText('员工（用户名）'), { target: { value: 'alice' } })
+    await waitFor(() => expect(lastList(calls).path).toContain('user=alice'))
+    expect(summaryCalls(calls).length).toBe(summaryBefore)
+  })
+
+  it('F-2 翻页不重拉汇总', async () => {
+    const calls = installMock({ total: 100 })
+    render(<GatewayFiles />)
+    await waitFor(() => expect(screen.getByText('file-api-aaa')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(lastList(calls).path).toContain('page=2'))
+    expect(summaryCalls(calls).length).toBe(1)
+  })
+
+  it('F-2 汇总与明细并行请求：明细未返回时汇总已经发出', async () => {
+    const paths: string[] = []
+    mockRequest.mockImplementation(async (path: string) => {
+      paths.push(String(path))
+      if (String(path).startsWith('/api/server/admin/gateway/files?')) return new Promise(() => {}) as any
+      return { rows: DEFAULT_SUMMARY, totals: TOTALS }
+    })
+    render(<GatewayFiles />)
+    await waitFor(() => expect(paths.some((p) => p.startsWith('/api/server/admin/gateway/files/summary?'))).toBe(true))
+  })
+
+  it('F-2 「刷新」同时重拉明细与汇总', async () => {
+    const calls = installMock()
+    render(<GatewayFiles />)
+    await waitFor(() => expect(screen.getByText('file-api-aaa')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(summaryCalls(calls).length).toBe(2))
+    expect(listCalls(calls).length).toBe(2)
   })
 
   it('每页条数进 size，且变更后 page 回到 1', async () => {

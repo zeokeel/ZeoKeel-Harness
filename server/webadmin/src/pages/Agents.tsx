@@ -102,6 +102,8 @@ export default function Agents() {
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  /** F-3:组织行(审批归并)读取失败 —— 市场行照常显示,但列表不完整必须明说。 */
+  const [orgError, setOrgError] = useState('')
   const [opError, setOpError] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
 
@@ -150,11 +152,17 @@ export default function Agents() {
     try {
       // 市场列表按行 channel 选命名空间(市场命名空间;组织行见 action 分支)。
       const listReq = agentRequest('list', { channel: 'market', name: '' })!
+      let orgFailure = ''
       // F-48:只请求角色真能读的那一侧,不发必然 403 的请求。
       const [d, approvals] = await Promise.all([
         canMarketRead ? request(listReq.url) : Promise.resolve({ agents: [] }),
         canCapRead
-          ? request(`${ADMIN_API}/capabilities/approvals?status=approved&type=agent`).catch(() => ({ approvals: [] }))
+          ? request(`${ADMIN_API}/capabilities/approvals?status=approved&type=agent`).catch((err: unknown) => {
+            // F-3（AUDIT-2026-12-08）：组织行读取失败此前被吞成空数组，组织条目静默消失，
+            // 管理员会读成"组织里没有"。市场行照常展示，但页面明示列表不完整。
+            orgFailure = err instanceof Error && err.message ? err.message : '读取失败'
+            return { approvals: [] }
+          })
           : Promise.resolve({ approvals: [] }),
       ])
       const merged: AgentRow[] = (d.agents ?? []).map(toMarketAgent)
@@ -183,7 +191,9 @@ export default function Agents() {
         return agentDisplayName(a).localeCompare(agentDisplayName(b), 'zh-CN') || a.name.localeCompare(b.name)
       })
       setAgents(merged)
+      setOrgError(orgFailure)
     } catch (err: any) {
+      setOrgError('')
       setError(err.message)
     } finally {
       setLoading(false)
@@ -390,6 +400,13 @@ export default function Agents() {
               {[0, 1, 2].map((i) => <Skeleton key={i} className="h-40 w-full" />)}
             </div>
           ) : (
+            <>
+            {orgError && (
+              <div className="mb-3 flex items-center justify-between rounded-md border border-destructive/40 p-3 text-sm text-destructive">
+                <span>组织智能体读取失败:{orgError}(下方只有市场智能体,列表不完整)</span>
+                <Button size="sm" variant="outline" onClick={() => void load()}>重新读取组织智能体</Button>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
               {visibleAgents.length === 0 && (
                 <div className="col-span-full">
@@ -513,6 +530,7 @@ export default function Agents() {
                 </div>
               )}
             </div>
+            </>
           )}
         </CardContent>
       </Card>

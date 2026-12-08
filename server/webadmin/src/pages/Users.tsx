@@ -88,6 +88,9 @@ export default function Users() {
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [q, setQ] = useState('')
+  // F-8（AUDIT-2026-12-08）：已应用的搜索词。翻页/动作后的重拉只认它 —— 此前直接读
+  // 输入框里未提交的 q，第 2 页是另一个搜索条件的结果。
+  const [appliedQ, setAppliedQ] = useState('')
   const [busy, setBusy] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [username, setUsername] = useState('')
@@ -135,6 +138,7 @@ export default function Users() {
 
   const load = useCallback(async (p: number, search: string) => {
     const current = ++loadSeq.current
+    setAppliedQ(search)
     try {
       const params = new URLSearchParams({ page: String(p), size: '20' })
       if (search) params.set('q', search)
@@ -153,6 +157,10 @@ export default function Users() {
       setLoaded(true)
     } catch (err: any) {
       if (current !== loadSeq.current) return // P1-8: 过期响应不写错误
+      // F-8：失败清空旧行。否则上一份成功的行仍可点「禁用/删除」，而它们已与当前
+      // 条件不符（与 Audit/Logs 的 R15C-W 系列同口径）。
+      setUsers([])
+      setTotal(0)
       setError(err.message)
       // 失败也解除闸门：否则页面永久停在“加载中”，连“确实没有数据”都看不到。
       setLoaded(true)
@@ -179,6 +187,8 @@ export default function Users() {
       setUsername('')
       setPassword('')
       setRole('user')
+      // 新建后回到无搜索的第 1 页（新用户可能不匹配当前搜索词）；输入框同步清空，避免与已应用条件不一致。
+      setQ('')
       load(1, "")
     } catch (err: any) {
       setCreateErr(err.message) // 错误显示在对话框内(中3),不再被遮罩盖住
@@ -197,7 +207,7 @@ export default function Users() {
         method: 'PUT',
         body: JSON.stringify({ status: u.status === 1 ? 0 : 1 }),
       })
-      load(page, q)
+      load(page, appliedQ)
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -216,7 +226,7 @@ export default function Users() {
       await request(`${ADMIN_API}/users/${u.id}`, { method: 'DELETE' })
       // L14:末页删除最后一条后回退页码,避免出现「第 2/1 页」空表
       const newPages = Math.max(1, Math.ceil((total - 1) / 20))
-      load(Math.min(page, newPages), q)
+      load(Math.min(page, newPages), appliedQ)
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -315,7 +325,7 @@ export default function Users() {
       })
       setDeptErr('')
       setDeptUser(null)
-      load(page, q)
+      load(page, appliedQ)
     } catch (err: any) {
       setDeptErr(err.message)
     } finally {
@@ -344,7 +354,7 @@ export default function Users() {
         body: JSON.stringify({ role: roleEditValue }),
       })
       setRoleEditUser(null)
-      load(1, q)
+      load(1, appliedQ)
     } catch (err: any) {
       setRoleEditErr(err.message)
     } finally {
@@ -373,7 +383,7 @@ export default function Users() {
       })
       setResetPwUser(null)
       setError(`已重置 ${name} 的密码:已吊销其全部会话,对方下次登录须先修改密码`)
-      load(page, q)
+      load(page, appliedQ)
     } catch (err: any) {
       setResetPwErr(err.message)
     } finally {
@@ -388,7 +398,7 @@ export default function Users() {
     try {
       await request(`${ADMIN_API}/users/${u.id}/mfa`, { method: 'PUT' })
       setError(`已重置 ${u.username} 的双重验证`)
-      load(page, q)
+      load(page, appliedQ)
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -551,9 +561,9 @@ export default function Users() {
       </Table>
       </Card>
       <div className="flex items-center gap-2">
-        <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => load(page - 1, q)}>上一页</Button>
+        <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => load(page - 1, appliedQ)}>上一页</Button>
         <span className="text-sm text-muted-foreground">{loaded ? `第 ${page}/${pages} 页 · 共 ${total} 人` : '加载中…'}</span>
-        <Button size="sm" variant="outline" disabled={page >= pages} onClick={() => load(page + 1, q)}>下一页</Button>
+        <Button size="sm" variant="outline" disabled={page >= pages} onClick={() => load(page + 1, appliedQ)}>下一页</Button>
       </div>
 
       <Dialog open={!!tokensUser} onOpenChange={(open) => { if (!open) setTokensUser(null) }}>

@@ -71,7 +71,7 @@ describe('Capabilities 能力中心(统一审批)', () => {
   it('默认请求 pending 全类型并渲染技能+智能体', async () => {
     render(<Capabilities />)
     await waitFor(() => {
-      expect(mockRequest).toHaveBeenCalledWith('/api/server/admin/capabilities/approvals?status=pending')
+      expect(mockRequest).toHaveBeenCalledWith('/api/server/admin/capabilities/approvals?status=pending', expect.anything())
     })
     expect(await screen.findByText('CodeQL 审计')).toBeInTheDocument()
     expect(screen.getByText('PPT 生成')).toBeInTheDocument()
@@ -82,7 +82,7 @@ describe('Capabilities 能力中心(统一审批)', () => {
     await screen.findByText('CodeQL 审计')
     fireEvent.click(screen.getByRole('button', { name: '智能体' }))
     await waitFor(() => {
-      expect(mockRequest).toHaveBeenCalledWith('/api/server/admin/capabilities/approvals?status=pending&type=agent')
+      expect(mockRequest).toHaveBeenCalledWith('/api/server/admin/capabilities/approvals?status=pending&type=agent', expect.anything())
     })
   })
 
@@ -677,5 +677,63 @@ describe('Capabilities 审批页 · 权限门/术语/归属（F-48 / F-21 / F-24
     render(<Capabilities />)
     await screen.findByText('CodeQL 审计')
     expect(screen.getByText(/市场渠道只并入待审版本/)).toBeInTheDocument()
+  })
+  // AUDIT-2026-12-08 F-1：tab 徽章计数此前每次都单独拉一份不分页的 status=all 全量，
+  // tab=all 时还与列表 load 重复请求同一个 URL。
+  describe('F-1 徽章计数不重复拉全量', () => {
+    const ALL_PLAIN = '/api/server/admin/capabilities/approvals?status=all'
+    const COUNTS_ONLY = '/api/server/admin/capabilities/approvals?status=all&counts_only=1'
+    const plainAllCalls = () => mockRequest.mock.calls.filter(([p]) => p === ALL_PLAIN).length
+
+    it('服务端支持 counts_only 时直接用 counts，不再拉全量', async () => {
+      const base = mockRequest.getMockImplementation()!
+      mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path === COUNTS_ONLY) return { counts: { all: 9, pending: 2, approved: 5, rejected: 2 } } as any
+        return base(path, init)
+      })
+      render(<Capabilities />)
+      await screen.findByText('CodeQL 审计')
+      await waitFor(() => expect(screen.getByRole('tab', { name: '已共享（5）' })).toBeInTheDocument())
+      expect(screen.getByRole('tab', { name: '全部（9）' })).toBeInTheDocument()
+      expect(plainAllCalls()).toBe(0)
+    })
+
+    it('老服务端忽略 counts_only、照常返回 approvals 时，从同一份响应计数（不补发）', async () => {
+      const base = mockRequest.getMockImplementation()!
+      mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path === COUNTS_ONLY) return { approvals: [...SKILL_ROWS, ...AGENT_ROWS] } as any
+        return base(path, init)
+      })
+      render(<Capabilities />)
+      await screen.findByText('CodeQL 审计')
+      await waitFor(() => expect(screen.getByRole('tab', { name: '审核中（2）' })).toBeInTheDocument())
+      expect(plainAllCalls()).toBe(0)
+    })
+
+    it('counts_only 请求失败时回退到全量计数（降级而不是徽章归零）', async () => {
+      const base = mockRequest.getMockImplementation()!
+      mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path === COUNTS_ONLY) throw new Error('400 unknown param')
+        return base(path, init)
+      })
+      render(<Capabilities />)
+      await screen.findByText('CodeQL 审计')
+      await waitFor(() => expect(screen.getByRole('tab', { name: '审核中（2）' })).toBeInTheDocument())
+      expect(plainAllCalls()).toBe(1)
+    })
+
+    it('tab=all 时计数复用列表 load 的结果：切类型只请求一次同一个 URL', async () => {
+      const u = userEvent.setup()
+      render(<Capabilities />)
+      await screen.findByText('CodeQL 审计')
+      await u.click(screen.getByRole('tab', { name: /全部/ }))
+      await waitFor(() => expect(screen.getByRole('tab', { name: '全部（2）' })).toBeInTheDocument())
+      const before = mockRequest.mock.calls.length
+      fireEvent.click(screen.getByRole('button', { name: '技能' }))
+      await waitFor(() => expect(screen.getByRole('tab', { name: '全部（1）' })).toBeInTheDocument())
+      const after = mockRequest.mock.calls.slice(before).map(([p]) => String(p))
+        .filter((p) => p.includes('/capabilities/approvals?'))
+      expect(after).toEqual(['/api/server/admin/capabilities/approvals?status=all&type=skill'])
+    })
   })
 })

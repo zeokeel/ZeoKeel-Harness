@@ -365,3 +365,23 @@ describe('Agents 智能体市场页 · 权限门与文案（F-48 / F-21 / F-49 /
     expect(orgCardEl.queryByText('员工上传')).toBeNull()
   })
 })
+
+// AUDIT-2026-12-08 F-3：组织行读取失败不得静默吞掉（组织智能体会凭空消失）。
+describe('Agents 组织行读取失败（F-3）', () => {
+  it('市场行照常显示，同时给出"列表不完整"的横幅与重试', async () => {
+    mockRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/server/admin/capabilities/approvals?status=approved&type=agent') throw new Error('审批读取超时')
+      if (path === '/api/server/admin/agents') return { agents: MARKET_AGENTS }
+      return {}
+    })
+    render(<Agents />)
+    await screen.findByText('PPT 生成')
+    expect(screen.getByText(/组织智能体读取失败.*审批读取超时/)).toBeInTheDocument()
+    expect(screen.queryByText('代码评审')).toBeNull()
+
+    mockRows()
+    fireEvent.click(screen.getByRole('button', { name: '重新读取组织智能体' }))
+    await screen.findByText('代码评审')
+    expect(screen.queryByText(/组织智能体读取失败/)).toBeNull()
+  })
+})

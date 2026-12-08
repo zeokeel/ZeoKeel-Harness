@@ -52,6 +52,41 @@ import (
 type uploadState struct {
 	once  sync.Once
 	store *upload.Store
+
+	// chunkMu / chunkInFlight 是分片 PUT 的每用户并发闸（AUDIT-2026-12-08 W-3）：
+	// 请求体现在流式写盘、不再整片驻留内存，但每个在途 PUT 仍占一个连接、一个文件
+	// 描述符与一份临时文件；没有上限时任一登录用户都能并发灌满它们。
+	chunkMu       sync.Mutex
+	chunkInFlight map[string]int
+}
+
+// uploadChunkPutsPerUser 是每用户同时在途的分片 PUT 上限（W-3）。取与会话数上限同值：
+// 客户端按会话顺序传片，正常用法每会话至多 1 个在途 PUT。
+const uploadChunkPutsPerUser = limits.UploadSessionsPerUser
+
+// acquireChunkSlot 占一个本用户的分片 PUT 名额；返回的释放函数必须调用。
+func (h *Handlers) acquireChunkSlot(user string) (func(), *apperr.Error) {
+	st := &h.up
+	st.chunkMu.Lock()
+	defer st.chunkMu.Unlock()
+	if st.chunkInFlight == nil {
+		st.chunkInFlight = map[string]int{}
+	}
+	if st.chunkInFlight[user] >= uploadChunkPutsPerUser {
+		return nil, apperr.New(apperr.CodeRateLimited, "同时上传的分片过多").
+			WithDetail("limit", uploadChunkPutsPerUser).
+			WithHint("请等前面的分片传完再发下一片（同一序号重传是覆盖语义，可以安全重试）")
+	}
+	st.chunkInFlight[user]++
+	return func() {
+		st.chunkMu.Lock()
+		defer st.chunkMu.Unlock()
+		if st.chunkInFlight[user] <= 1 {
+			delete(st.chunkInFlight, user)
+			return
+		}
+		st.chunkInFlight[user]--
+	}, nil
 }
 
 // uploads 返回进程内唯一的分片上传会话存储。
@@ -171,14 +206,22 @@ func (h *Handlers) uploadChunk(c *gin.Context) {
 		writeErr(c, upload.IndexParamError(rawIndex))
 		return
 	}
-	body, berr := readChunkBody(c)
-	if berr != nil {
-		writeErr(c, berr)
+	size, herr := chunkContentLength(c)
+	if herr != nil {
+		writeErr(c, herr)
 		return
 	}
-	// 片序号越界 + 单片尺寸 + 增量累计三道闸门都在存储层（唯一归属），
-	// 且全部发生在**写文件之前**（§4.2：单片超限 413 且不落盘）。
-	sess, serr := h.uploads().Put(u.Username, id, index, body)
+	releaseSlot, gerr := h.acquireChunkSlot(u.Username)
+	if gerr != nil {
+		writeErr(c, gerr)
+		return
+	}
+	defer releaseSlot()
+	// 归属/序号/单片尺寸/增量累计全部在存储层、且在**读第一个字节之前**按声明尺寸判定
+	// （§4.2：超限拒绝且不落盘；W-3：不存在/别人的会话不读体）。
+	sess, serr := h.uploads().PutFrom(u.Username, id, index, size, func(dst io.Writer) *apperr.Error {
+		return copyChunkBody(c, dst, size)
+	})
 	if serr != nil {
 		writeErr(c, serr)
 		return
@@ -189,47 +232,48 @@ func (h *Handlers) uploadChunk(c *gin.Context) {
 	})
 }
 
-// readChunkBody 读单片请求体（§4.2「先查头再读体」）。
+// chunkContentLength 是单片请求的**头部**闸门（§4.2「先查头再读体」）：
 //
-// 三道，缺一不可：
 //  1. **Content-Length 必须存在**（§4.2：每片必须带）—— 否则 411：服务端要靠它
 //     在"读一个字节之前"决定收不收（chunked 上传没有这个信息）；
 //  2. Content-Length 超限直接 413（不读体）；
-//  3. 再套 `http.MaxBytesReader`：路由在 largeBodyRoutes 里被豁免了 1 MiB 中间件
-//     （§4.2「白名单只是豁免」），这里是**唯一**的上限；chunked 路径也靠它兜底。
-//
-// 为什么先在内存里读满再交给存储层：§4.2 明写"超限且**不落盘**（不能先写后判）"。
-// 代价是单片最多占 8 MiB 内存（有界、且远小于既有 base64 路径的 ≈118 MB 峰值）。
-func readChunkBody(c *gin.Context) ([]byte, *apperr.Error) {
+//  3. 请求体为空 ⇒ 400。
+func chunkContentLength(c *gin.Context) (int64, *apperr.Error) {
 	cl := c.Request.ContentLength
 	if cl < 0 {
-		return nil, lengthRequiredErr()
+		return 0, lengthRequiredErr()
 	}
 	if cl > limits.UploadChunkMaxBytes {
-		return nil, upload.ChunkTooLargeError(cl, limits.UploadChunkMaxBytes)
+		return 0, upload.ChunkTooLargeError(cl, limits.UploadChunkMaxBytes)
 	}
 	if c.Request.Body == nil {
-		return nil, apperr.New(apperr.CodeValidation, "请求体为空").
+		return 0, apperr.New(apperr.CodeValidation, "请求体为空").
 			WithHint("分片请求体就是该片的字节（Content-Type: application/octet-stream）")
 	}
+	return cl, nil
+}
+
+// copyChunkBody 把请求体流式拷进存储层给的临时文件。
+//
+// 再套 `http.MaxBytesReader`：路由在 largeBodyRoutes 里被豁免了 1 MiB 中间件
+// （§4.2「白名单只是豁免」），这里是**唯一**的读上限。多读 1 字节用来识别
+// "实际比声明长"（存储层再核对实际 == 声明）。
+func copyChunkBody(c *gin.Context, dst io.Writer, size int64) *apperr.Error {
 	limited := http.MaxBytesReader(c.Writer, c.Request.Body, limits.UploadChunkMaxBytes)
-	data, rerr := io.ReadAll(io.LimitReader(limited, limits.UploadChunkMaxBytes+1))
+	n, rerr := io.Copy(dst, io.LimitReader(limited, size+1))
 	if rerr != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(rerr, &mbe) {
-			return nil, upload.ChunkTooLargeError(int64(len(data)), limits.UploadChunkMaxBytes)
+			return upload.ChunkTooLargeError(n, limits.UploadChunkMaxBytes)
 		}
 		// 读体失败 = 客户端中断（超时/断网）：这是**可恢复**的，而且重传的语义正好
 		// 是"覆盖这一片"，所以 400 + 明确的重试指引，不报 500。
-		return nil, apperr.New(apperr.CodeValidation, "读取分片请求体失败（上传被中断）").
+		return apperr.New(apperr.CodeValidation, "读取分片请求体失败（上传被中断）").
 			WithCause(rerr).
 			WithHint("直接重传该片即可：同一序号是覆盖语义，重传不会产生重复片").
 			WithHint("若反复中断，请减小 chunk_bytes（单片上限 " + humanBytes(limits.UploadChunkMaxBytes) + "）")
 	}
-	if int64(len(data)) > limits.UploadChunkMaxBytes {
-		return nil, upload.ChunkTooLargeError(int64(len(data)), limits.UploadChunkMaxBytes)
-	}
-	return data, nil
+	return nil
 }
 
 // lengthRequiredErr 是"分片没带 Content-Length"（411 Length Required）。

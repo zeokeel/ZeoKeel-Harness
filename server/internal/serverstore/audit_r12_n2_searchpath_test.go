@@ -406,6 +406,7 @@ var r13geSearchPathInventory = map[string]r13gePinMode{
 	"UserMonthlyUsage":                     r13gePinned,    // usage.go
 	"UserMonthlyUsageBatch":                r13gePinned,    // usage.go
 	"UserTotalUsageCost":                   r13gePinned,    // usage.go
+	"userUsageSummaryAt":                   r13gePinned,    // usage.go（S-9：一条 FILTER 查询）
 	"gatewayFileReapClaimActive":           r13gePinned,    // gateway_files.go
 	"GrantMonthlyBalance":                  r13gePinned,    // balance.go —— 事务内 pinUsageSearchPath
 	"GetGrantStatus":                       r13gePinned,    // balance.go —— withUsageSearchPathRead

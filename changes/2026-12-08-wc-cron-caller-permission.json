@@ -1,0 +1,40 @@
+{
+  "id": "2026-12-08-wc-cron-caller-permission",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 P1-2 / C-1：cron_create 的 permission 只校验“在 roster 里”，跑在需审批预设下的会话（或被提示注入的内容）能建一个以完全访问、免审批无人值守执行的定时任务；按所有者口径（agent=员工分身）模型可以建任务，但任务权限不得高于调用方会话此刻的预设，未指定时继承该预设而不是部署默认。",
+    "en": "AUDIT-2026-12-08 P1-2 / C-1: cron_create only checked that `permission` was in the roster, so a session under an approval preset (or injected content) could schedule an unattended full-access, approval-free run; per the owner decision the agent may schedule jobs, but never above its caller session's current preset, and an omitted permission inherits that preset instead of the deployment default."
+  },
+  "modules": [
+    "packages/host/cron/src/tools.ts",
+    "packages/host/cron/src/host-executor.ts",
+    "packages/host/cron/src/host-copy.ts",
+    "packages/host/cron/src/index.ts",
+    "packages/host/cron/tests/audit-1208-cron-caller-permission.spec.ts",
+    "packages/host/cron/tests/helpers/presets.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "需审批会话指定完全访问预设被拒且不落任务；不高于当前的预设按指定钉住；未指定继承调用方当前预设；旋钮偏序（沙箱×审批，两者都不更宽才算不高于）；调用方预设不可确定（无 agent 会话 / custom）fail-closed；服务无 resolve 时只认同名；auto 只与自身相等。回退 tools.ts 后 8/9 条变红。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-cron vitest run tests/audit-1208-cron-caller-permission.spec.ts"
+    },
+    {
+      "criterion": "cron 单包门禁通过（构建 + 全量测试）。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-cron"
+    }
+  ],
+  "risk": "比较依据是上游 PermissionPresetService 公开的 current(session) 与 resolve(name)（预设 = sandbox 模式 × 审批策略两个旋钮）；预设名由部署配置、本身无序，所以不按名字比。旧行为下模型建任务不需要调用方会话；现在没有 agent 会话或会话处于 custom 旋钮时 cron_create 会拒绝（GUI 面板的 /api/cron/action 不受影响）。cron_set_enabled / cron_run 按所有者口径不加审批。",
+  "rollback": "回退 packages/host/cron/src/tools.ts 与 index.ts 的本次改动即可；账本格式未变。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-cron vitest run tests/audit-1208-cron-caller-permission.spec.ts",
+      "result": "Tests 9 passed (9)；回退 src/ 到 HEAD 后同一 spec 8 failed | 1 passed（剩下的 1 条是“未组合预设服务”的不变量守卫）"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-cron",
+      "result": "✓ @zeokeel/dsh-cron 45.5s（构建 + 全量 30 个测试文件）；同一轮里根守卫中唯一的失败是 check:change-intent，原因是本记录当时还没有 verification，以及别的泳道的 connectors 记录"
+    }
+  ]
+}

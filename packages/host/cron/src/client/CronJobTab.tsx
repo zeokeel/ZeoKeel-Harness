@@ -22,7 +22,7 @@ import {
   icons,
 } from '@zeokeel/dsh-panel-surface/client'
 import type { JobRecord } from '../jobs.ts'
-import { jobIsRunning } from '../jobs.ts'
+import { executionPromptView, jobIsRunning } from '../jobs.ts'
 import type { CronController, CronViewSnapshot } from './controller.ts'
 import { styles } from './styles.ts'
 import { JobEditor } from './JobEditor.tsx'
@@ -307,7 +307,7 @@ function JobCard({ job, pending, controller, onEdit, openSession, now, zone }: {
   zone: string
 }): JSX.Element {
   const [open, setOpen] = useState(false)
-  /** 当前展开查看全文的 prompt（行内展示；null=收起）。 */
+  /** 当前展开查看 prompt 的执行记录 id（行内展示；null=收起）。 */
   const [shownPrompt, setShownPrompt] = useState<string | null>(null)
   const recent = job.executions.slice(-5).reverse()
   const latest = recent[0]
@@ -393,6 +393,8 @@ function JobCard({ job, pending, controller, onEdit, openSession, now, zone }: {
           {recent.length === 0 && <div style={{ ...styles.historyRow, opacity: 0.75 }}><span>{t('job.never')}</span></div>}
           {recent.map(execution => {
             const label = executionLabel(execution)
+            // C-2: the run keeps a digest, the full text comes from the job.
+            const promptView = executionPromptView(job, execution)
             return (
               <div key={execution.id} style={{ display: 'flex', flexDirection: 'column', gap: 3, padding: '4px 0' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -418,20 +420,23 @@ function JobCard({ job, pending, controller, onEdit, openSession, now, zone }: {
                     {execution.error.slice(0, 160)}
                   </span>
                 )}
-                {execution.prompt !== undefined && (
+                {promptView !== undefined && (
                   <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
                     <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <span style={{ ...styles.historyTime, flex: 'none' }}>{t('job.execution.prompt')}</span>
                       <PanelButton
                         size="sm"
                         variant="ghost"
-                        onClick={() => { setShownPrompt(shownPrompt === execution.prompt ? null : (execution.prompt ?? null)) }}
+                        onClick={() => { setShownPrompt(shownPrompt === execution.id ? null : execution.id) }}
                       >
-                        {shownPrompt === execution.prompt ? t('job.hideHistory') : t('job.showHistory')}
+                        {shownPrompt === execution.id ? t('job.hideHistory') : t('job.showHistory')}
                       </PanelButton>
                     </span>
-                    {shownPrompt === execution.prompt && (
-                      <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', opacity: 0.9 }}>{execution.prompt}</span>
+                    {shownPrompt === execution.id && (
+                      <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', opacity: 0.9 }}>
+                        {promptView.text}
+                        {promptView.excerptOnly && <span style={styles.historyTime}>{` ${t('job.execution.promptExcerpt')}`}</span>}
+                      </span>
                     )}
                   </span>
                 )}

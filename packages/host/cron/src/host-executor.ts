@@ -40,6 +40,12 @@ export interface CronPermissionPresets {
   set(session: CronSessionHandle, name: string): void
   /** Effective preset of a session; used to confirm the write took effect. */
   current?(session: CronSessionHandle): string
+  /**
+   * A preset's knob bundle (upstream `PermissionPresetService.resolve`, throws
+   * on an unknown name). `cron_create` compares bundles to keep a model-created
+   * job at or below its caller session (AUDIT-2026-12-08 P1-2).
+   */
+  resolve?(name: string): { readonly sandbox: string, readonly approval: string }
 }
 
 /** Host collaborators the executor drives to launch one agent run. */

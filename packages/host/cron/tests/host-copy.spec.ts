@@ -21,6 +21,7 @@ import { HostCronService } from '../src/host-service.ts'
 import { cronGuidance, hostLocaleOf, hostT } from '../src/host-copy.ts'
 import { CRON_GUIDANCE } from '../src/index.ts'
 import { registerCronTools } from '../src/tools.ts'
+import { CALLER_EXEC, fakePresets } from './helpers/presets.ts'
 import { zh as clientZh, en as clientEn } from '../src/client/locales.ts'
 
 /** Real tool registration over a fake cordis context with a MUTABLE host locale. */
@@ -50,7 +51,7 @@ function toolHarness(): {
     ledger: new HostCronLedger({ dshHomeDir: home }),
     now: () => 1_800_000_000_000,
   })
-  registerCronTools(ctx, service, { permissions: () => ['read', 'write'] })
+  registerCronTools(ctx, service, { permissionPresets: () => fakePresets(['read', 'write']) })
   return {
     tools,
     setLocale: (next) => { locale = next },
@@ -62,7 +63,7 @@ function toolHarness(): {
   }
 }
 
-const EXEC = {} as never
+const EXEC = CALLER_EXEC
 
 function render(tools: Map<string, ToolDefinition>, name: string, args: unknown, value: unknown): string {
   const tool = tools.get(name)

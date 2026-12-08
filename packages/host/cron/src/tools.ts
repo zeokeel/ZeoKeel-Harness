@@ -14,17 +14,58 @@ import type { HostCronService } from './host-service.ts'
 import { isValidCron, nextRunAtMs } from './cron.ts'
 import { isUsableJobName, jobIsRunning } from './jobs.ts'
 import { hostLocaleOf, hostT, type CronHostCopyKey } from './host-copy.ts'
+import type { CronPermissionPresets } from './host-executor.ts'
 
 /** Host-side collaborators of the tools. */
 export interface CronToolOptions {
-  /** Composed permission-preset roster, used to validate `cron_create.permission` (FIX-17). */
-  permissions?: () => readonly string[]
+  /**
+   * Composed permission-preset service: its roster validates
+   * `cron_create.permission` (FIX-17), and its `current`/`resolve` bound the
+   * job to the caller session's preset (AUDIT-2026-12-08 P1-2).
+   */
+  permissionPresets?: () => CronPermissionPresets | undefined
+}
+
+/** Upstream `SANDBOX_MODES` order: each step widens what a run may touch. */
+const SANDBOX_RANK: Readonly<Record<string, number>> = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
+/** Upstream `APPROVAL_POLICIES`: `never` drops the human from the loop. */
+const APPROVAL_RANK: Readonly<Record<string, number>> = { ask: 0, never: 1 }
+/** Upstream reserved names: derived not-a-preset state and the Auto reviewer preset. */
+const CUSTOM_PRESET = 'custom'
+const AUTO_PRESET = 'auto'
+
+/**
+ * Whether preset `requested` grants no more than preset `caller`.
+ *
+ * Judged on the two knobs a preset bundles (sandbox mode × approval policy),
+ * which is exactly what `PermissionPresetService.set()` writes onto a session;
+ * the preset *names* are deployment-configurable and carry no order. A bundle
+ * is "not higher" only when BOTH knobs are not wider. `auto` adds a reviewer
+ * that is not expressed in the knobs, so it only matches itself. Without a
+ * `resolve` (older service shape) the only provable answer is identity.
+ */
+export function presetWithinCaller(presets: CronPermissionPresets, requested: string, caller: string): boolean {
+  if (requested === caller) return true
+  if (requested === AUTO_PRESET || caller === AUTO_PRESET || presets.resolve === undefined) return false
+  let wanted: { readonly sandbox: string, readonly approval: string }
+  let held: { readonly sandbox: string, readonly approval: string }
+  try {
+    wanted = presets.resolve(requested)
+    held = presets.resolve(caller)
+  } catch {
+    return false
+  }
+  const ws = SANDBOX_RANK[wanted.sandbox]
+  const hs = SANDBOX_RANK[held.sandbox]
+  const wa = APPROVAL_RANK[wanted.approval]
+  const ha = APPROVAL_RANK[held.approval]
+  if (ws === undefined || hs === undefined || wa === undefined || ha === undefined) return false
+  return ws <= hs && wa <= ha
 }
 
 /** Cron tools host entry: registers the tools on the tools registry. */
 export function registerCronTools(ctx: Context, service: HostCronService, options: CronToolOptions = {}): () => void {
   const disposers: Array<() => void> = []
-  const permissionNames = (): readonly string[] => options.permissions?.() ?? []
   /**
    * Host copy of THIS message (render payload or thrown error).
    *
@@ -35,6 +76,42 @@ export function registerCronTools(ctx: Context, service: HostCronService, option
    */
   const copy = (key: CronHostCopyKey, params?: Record<string, string>): string => hostT(hostLocaleOf(ctx), key, params)
 
+  /**
+   * The permission a model-created job is pinned to.
+   *
+   * AUDIT-2026-12-08 P1-2: a job runs unattended in a fresh session, so a
+   * `permission` wider than the CALLER's session was a privilege escalation
+   * (a session under an approval preset could schedule a full-access,
+   * approval-free run). Owner decision: the agent stands in for the employee
+   * and may schedule jobs, but never above the preset its own session holds
+   * right now. Omitted ⇒ inherit the caller's preset (not the deployment
+   * default, which may be wider). A caller whose preset cannot be read — no
+   * agent session, `custom` knobs, a service without `current` — fails closed.
+   * Without a composed preset service there is no preset to escalate to and
+   * none can be pinned (FIX-17).
+   */
+  const callerBoundPermission = (requested: string | undefined, session: { readonly id: string } | undefined): string | undefined => {
+    const presets = options.permissionPresets?.()
+    const roster = presets?.names ?? []
+    if (presets === undefined || roster.length === 0) {
+      if (requested !== undefined) throw new Error(copy('tool.permissionUnavailable'))
+      return undefined
+    }
+    // FIX-17: an unknown name is rejected at creation time, not dropped by the executor.
+    if (requested !== undefined && !roster.includes(requested)) {
+      throw new Error(copy('tool.unknownPermission', { permission: requested, available: roster.join(', ') }))
+    }
+    const caller = session === undefined || presets.current === undefined ? undefined : presets.current(session)
+    if (caller === undefined || caller === CUSTOM_PRESET || !roster.includes(caller)) {
+      throw new Error(copy('tool.callerPermissionUnknown', { current: caller ?? '-' }))
+    }
+    const pinned = requested ?? caller
+    if (!presetWithinCaller(presets, pinned, caller)) {
+      throw new Error(copy('tool.permissionExceedsCaller', { permission: pinned, current: caller }))
+    }
+    return pinned
+  }
+
   disposers.push(ctx.tools.register(defineTool({
     name: 'cron_create',
     description: '创建定时任务（cron 表达式，5 段：分 时 日 月 周，支持 */n 步进、a-b 范围、逗号列表，日/周 OR 语义）。到点由 Host 进程执行——关闭窗口或浏览器页面后仍会执行。每次执行新建一个智能体会话并发送提示词（可指定工作区、智能体预设和权限）。',
@@ -44,14 +121,14 @@ export function registerCronTools(ctx: Context, service: HostCronService, option
       prompt: { type: 'string', required: true, description: '执行时发送给智能体会话的提示词内容（必填，非空）' },
       workspaceId: { type: 'string', description: '要钉住的工作区 id（缺省=当前工作区）' },
       agentPreset: { type: 'string', description: '要使用的智能体预设 id（缺省=部署默认）' },
-      permission: { type: 'string', description: '可选权限预设名称；以本机部署配置的 roster 为准（未知名称会被拒绝）' },
+      permission: { type: 'string', description: '可选权限预设名称；以本机部署配置的 roster 为准（未知名称会被拒绝）。不得高于当前会话的权限预设（高于则拒绝）；缺省=继承当前会话的权限预设' },
       enabled: { type: 'boolean', description: '是否立即启用（默认 false）' },
     },
     output: {
       schema: { type: 'json' },
       render: (_args, value) => [{ type: 'text', text: copy('tool.created', { id: (value as { id: string }).id }) }],
     },
-    async execute(args) {
+    async execute(args, exec) {
       // Hand-check cross-field constraints the DSL does not express.
       if (!isValidCron(args.cron)) throw new Error(copy('tool.invalidCron', { cron: args.cron }))
       if (nextRunAtMs(args.cron, Date.now()) === undefined) throw new Error(copy('tool.cronNoMatch', { cron: args.cron }))
@@ -62,16 +139,7 @@ export function registerCronTools(ctx: Context, service: HostCronService, option
       // predicate in jobs.ts instead of each deciding what "empty" means.
       if (!isUsableJobName(args.name)) throw new Error(copy('tool.nameRequired'))
       if (args.prompt === undefined || args.prompt.trim() === '') throw new Error(copy('tool.promptRequired'))
-      // FIX-17: `permission` names a preset of the composed permission service.
-      // Free text used to be accepted here and dropped by the executor; now an
-      // unknown name is rejected at creation time.
-      if (args.permission !== undefined) {
-        const roster = permissionNames()
-        if (roster.length === 0) throw new Error(copy('tool.permissionUnavailable'))
-        if (!roster.includes(args.permission)) {
-          throw new Error(copy('tool.unknownPermission', { permission: args.permission, available: roster.join(', ') }))
-        }
-      }
+      const permission = callerBoundPermission(args.permission, exec.agent?.session)
 
       const id = `job-${crypto.randomUUID()}`
       service.registerJob({
@@ -83,7 +151,7 @@ export function registerCronTools(ctx: Context, service: HostCronService, option
           prompt: args.prompt.trim(),
           ...(args.workspaceId === undefined ? {} : { workspaceId: args.workspaceId }),
           ...(args.agentPreset === undefined ? {} : { agentPreset: args.agentPreset }),
-          ...(args.permission === undefined ? {} : { permission: args.permission }),
+          ...(permission === undefined ? {} : { permission }),
         },
         enabled: args.enabled ?? false,
       })

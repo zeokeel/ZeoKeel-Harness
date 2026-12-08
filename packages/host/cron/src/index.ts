@@ -165,7 +165,7 @@ export function apply(ctx: Context, config: Config): void {
         lifecycle: streams.signal,
         warn: (message: string) => { ctx.logger?.warn?.(message) },
       })) disposers.push(ctx.webServer.register(route))
-      disposers.push(registerCronTools(ctx, host, { permissions: permissionNames }))
+      disposers.push(registerCronTools(ctx, host, { permissionPresets: permissionRoster }))
     } catch (error) {
       streams.abort()
       for (const dispose of disposers) dispose()

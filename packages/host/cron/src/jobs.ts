@@ -31,8 +31,16 @@ export interface ExecutionRecord {
   triggeredAt: number
   /** The agent session created for this run (attached after launch). */
   sessionId?: string
-  /** The full prompt sent to the session (task prompt, never a shell line). */
-  prompt?: string
+  /**
+   * Digest of the prompt sent to the session ({@link promptDigest}). The run
+   * record no longer copies the prompt itself (AUDIT-2026-12-08 C-2: up to 100
+   * rows per job, each a full copy of an unbounded prompt, rewritten on every
+   * ledger write); the panel shows the job's own prompt when the digest still
+   * matches it, the excerpt otherwise.
+   */
+  promptDigest?: string
+  /** The first {@link PROMPT_EXCERPT_CHARS} characters of that prompt. */
+  promptExcerpt?: string
   startedAt?: number
   endedAt?: number
   result?: ExecutionResult
@@ -281,4 +289,55 @@ export function rollNextRun(job: JobRecord, fromMs: number): number | undefined 
 export function rollNextRunWithGaps(job: JobRecord, fromMs: number): NextRunRoll {
   const base = job.nextRunAt === undefined ? fromMs : Math.max(job.nextRunAt, fromMs)
   return nextRunAtMsWithGaps(job.cron, base)
+}
+
+/** How much of a run's prompt its execution record keeps (AUDIT-2026-12-08 C-2). */
+export const PROMPT_EXCERPT_CHARS = 200
+
+/**
+ * Identity of one prompt text: its UTF-16 length plus a 32-bit FNV-1a hash.
+ *
+ * Not a security digest — it only answers "is the job's current prompt the one
+ * this run was sent", synchronously and identically in the Host and the panel
+ * (the browser's SubtleCrypto is async-only). A collision can at worst show the
+ * job's current prompt for a run that was sent a different one of the very
+ * same length.
+ * @param prompt - the prompt text.
+ * @returns `fnv1a32:<length>:<hex>`.
+ */
+export function promptDigest(prompt: string): string {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < prompt.length; index += 1) {
+    hash ^= prompt.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return `fnv1a32:${String(prompt.length)}:${hash.toString(16).padStart(8, '0')}`
+}
+
+/**
+ * The execution-record fields describing one sent prompt.
+ * @param prompt - the prompt text sent to the run's session.
+ * @returns digest + bounded excerpt.
+ */
+export function promptFieldsOf(prompt: string): Pick<ExecutionRecord, 'promptDigest' | 'promptExcerpt'> {
+  return { promptDigest: promptDigest(prompt), promptExcerpt: prompt.slice(0, PROMPT_EXCERPT_CHARS) }
+}
+
+/**
+ * What the panel shows as one run's prompt (AUDIT-2026-12-08 C-2): the job's
+ * own prompt while it is still the one the run was sent (digest match), else
+ * the excerpt the run kept, flagged as such.
+ * @param job - the job the run belongs to.
+ * @param execution - the run's record.
+ * @returns the text to show, or undefined when the run recorded no prompt.
+ */
+export function executionPromptView(
+  job: Pick<JobRecord, 'action'>,
+  execution: Pick<ExecutionRecord, 'promptDigest' | 'promptExcerpt'>,
+): { text: string, excerptOnly: boolean } | undefined {
+  if (execution.promptDigest === undefined) return undefined
+  if (job.action.kind === 'agent' && promptDigest(job.action.prompt) === execution.promptDigest) {
+    return { text: job.action.prompt, excerptOnly: false }
+  }
+  return { text: execution.promptExcerpt ?? '', excerptOnly: true }
 }

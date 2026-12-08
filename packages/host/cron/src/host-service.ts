@@ -28,6 +28,8 @@ export class HostCronService implements ZeoKeelCronService {
   private readonly now: () => number
   /** Current account (gateway username); set by the plugin on session change. */
   private username: string | null = null
+  /** Account-switch counter carried by every SSE frame ({@link CronEventPayload.scope}). */
+  private scope = 0
 
   constructor(executorDeps: CronExecutorDeps, options: HostCronServiceOptions = {}) {
     // The ledger stamps new jobs with and enforces target actions against the
@@ -45,6 +47,7 @@ export class HostCronService implements ZeoKeelCronService {
 
   /** Set the current account (gateway username); null when logged out. */
   setUsername(username: string | null): void {
+    if (username !== this.username) this.scope += 1
     this.username = username
     this.emit()
   }
@@ -92,7 +95,7 @@ export class HostCronService implements ZeoKeelCronService {
   /** SSE frame payload; deliberately skips the jobs deep-clone of {@link snapshot}. */
   eventPayload(): CronEventPayload {
     const { revision, scheduler } = this.ledger.summary()
-    return { revision, scheduler: this.visibleScheduler(scheduler) }
+    return { revision, scope: this.scope, scheduler: this.visibleScheduler(scheduler) }
   }
 
   /**

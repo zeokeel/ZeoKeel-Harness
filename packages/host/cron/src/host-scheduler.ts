@@ -193,14 +193,13 @@ export class HostCronScheduler {
    * Execute one job action and settle its execution record (also used for
    * manual run/rerun actions). Resolves when the execution is settled; a
    * settlement failure is contained (never rejects into the tick loop).
-   * When the executor reports the spawned session id / prompt, they are
-   * attached to the execution record before settling (execution detail).
+   * When the executor reports the spawned session id / prompt, they land on
+   * the execution record in the settling write (execution detail).
    */
   fire(job: JobRecord, execution: { id: string }): Promise<void> {
     return this.executor.execute(job).then(({ result, error, sessionId, prompt }) => {
-      if (sessionId !== undefined) this.ledger.attachSession(job.id, execution.id, sessionId)
-      if (prompt !== undefined) this.ledger.attachPrompt(job.id, execution.id, prompt)
-      this.ledger.settle(job.id, execution.id, result, error)
+      // One ledger write per settled run (AUDIT-2026-12-08 C-2), launch facts included.
+      this.ledger.settle(job.id, execution.id, result, error, { sessionId, prompt })
     }).catch(error => {
       try {
         this.ledger.settle(job.id, execution.id, 'failed', error instanceof Error ? error.message : String(error))

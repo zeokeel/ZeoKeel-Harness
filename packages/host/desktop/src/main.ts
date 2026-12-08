@@ -78,6 +78,7 @@ import { LogFileSink } from './log-files.ts'
 import { maskSecrets } from './mask-secrets.ts'
 import { reclaimOrphanedDocumentLocks, documentLockRecoveryLogLines } from './document-lock-recovery.ts'
 import { resolveDesktopShellEnvironment } from './shell-environment.ts'
+import { installRunTempDir } from './run-temp-dir.ts'
 import { installProfilePackageResolver } from './module-resolution.ts'
 import { bundledRuntimesLogLine, installBundledRuntimes } from './bundled-runtimes.ts'
 import { installAsarSpawnRewrite } from './asar-spawn.ts'
@@ -560,6 +561,16 @@ async function start(): Promise<void> {
     event.preventDefault()
     if (url.startsWith(`${DEEP_LINK_SCHEME}://`)) runtime.receiveDeepLink(url)
   })
+  // AUDIT-2026-12-08 D-6：登录 shell 环境捕获（0.3–1.5 s 的 `zsh -ilc`）提前到 whenReady
+  // **之前**发起，与 Electron 就绪并行；结果仍在 HOME/数据根推导之前落进 process.env。
+  // `app.getPath('home')` 在 ready 之前可用；捕获本身不读 cwd（显式 `cwd: home`），
+  // 所以下面的 chdir 晚于发起不影响它。函数自身不 reject（失败回落为继承环境）。
+  const shellEnvironmentPending = resolveDesktopShellEnvironment({
+    environment: process.env,
+    home: app.getPath('home'),
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+  })
   await app.whenReady()
   // Protocol registration: deep links open (or focus) the app.
   // Best-effort — Linux needs a packaged .desktop entry, dev builds hint only.
@@ -591,12 +602,7 @@ async function start(): Promise<void> {
   // the POSIX root, so `C:\`, `C:\Windows` and Program Files slipped through
   // and relative product files landed there.
   if (app.isPackaged && isSystemWorkingDirectory(process.cwd())) process.chdir(app.getPath('home'))
-  const shellEnvironmentResolution = await resolveDesktopShellEnvironment({
-    environment: process.env,
-    home: app.getPath('home'),
-    isPackaged: app.isPackaged,
-    platform: process.platform,
-  })
+  const shellEnvironmentResolution = await shellEnvironmentPending
   for (const [name, value] of Object.entries(shellEnvironmentResolution.updates)) process.env[name] = value
   // Product-owned home — 官方 `~/.zeokeel-harness`，渠道客户端用**自己的**
   // 目录（渠道包 `desktop.home_dir`，见 desktop-home.ts 的 channelDshHomeDir）；
@@ -607,6 +613,18 @@ async function start(): Promise<void> {
   // exits 1) instead of silently writing user data there. This is the same
   // `isSafeDshHome` check the enterprise installers enforce.
   const homeDir = applyInstallDshHome({ productDir: CHANNEL_PROFILE?.homeDir })
+  // AUDIT-2026-12-08 D-1：本进程（及其子进程，经 process.env 继承）的临时目录收进
+  // `<homeDir>/tmp/run-<pid>`，并后台回收属主已死的 run-* —— 上游插件在系统临时目录按会话
+  // mkdtemp、只在 dispose 时删，强退/崩溃会把 /tmp 撑满。必须早于任何子进程与 boot。
+  // 失败只上报：拿不到私有临时目录就继续用系统的，不阻断启动。
+  try {
+    const runTemp = installRunTempDir({ home: homeDir })
+    void runTemp.reclaimed.then((names) => {
+      if (names.length > 0) electronLogger.error(`${BIN_NAME}: reclaimed ${String(names.length)} stale run temp dir(s): ${names.join(', ')}`)
+    })
+  } catch (cause) {
+    electronLogger.error(`${BIN_NAME}: run temp dir unavailable: ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
   // 随包 agent 运行时（2026-10-08）：node + pnpm + python 随客户端分发，agent 的
   // shell / MCP stdio 子进程直接可用，`plugin_manager` 的 `install_bundle` 也因此
   // 有了真正的包管理器（此前客户端不带 pnpm ⇒ 那条作者化路径必然 ENOENT）。

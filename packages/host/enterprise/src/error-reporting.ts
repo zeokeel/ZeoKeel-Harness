@@ -5,9 +5,6 @@ import { createSessionEpoch } from './session-epoch.ts'
 import { getBootstrap } from './server-connector/bootstrap.ts'
 import { fetchJSON } from './server-connector/auth.ts'
 import type { Session } from './server-connector/config.ts'
-// 静态 import @sentry/node(external,运行时加载节点模块;动态 import 会被
-// tsdown 拆 chunk 导致运行时解析挂起——已加日志确认 dsn 拿到后 init 卡住)。
-import * as SentryNode from '@sentry/node'
 
 /**
  * 客户端错误监控(feat/error-monitoring 2026-08):
@@ -47,6 +44,28 @@ const DESKTOP_VERSION: string = (() => {
 })()
 
 /** Active Sentry instance (only one at a time; null = not initialized). */
+/**
+ * `@sentry/node` 按需加载(AUDIT-2026-12-08 D-5):顶层静态 import 要拉起约 205 个模块
+ * (~130 ms),没启用上报的用户每次启动也在付。用 `createRequire` 同步加载而不是动态
+ * `import()`:后者会被 tsdown 拆 chunk,运行时解析挂起(历史上已加日志确认 DSN 拿到后
+ * init 卡住);`@sentry/node` 在 tsdown 里是 external,`require` 直接走 node_modules。
+ * 只在 DSN 通过形状预检、真要 init 时才加载。
+ */
+let sentryNode: Record<string, unknown> | undefined
+let loadSentryNode = (): Record<string, unknown> =>
+  DESKTOP_PACKAGE_REQUIRE('@sentry/node') as Record<string, unknown>
+
+function sentryNodeModule(): Record<string, unknown> {
+  sentryNode ??= loadSentryNode()
+  return sentryNode
+}
+
+/** 测试替身口:`require` 不经过 vitest 的模块 mock,替身只能从这里注入。 */
+export function setSentryNodeLoaderForTest(loader: () => Record<string, unknown>): void {
+  loadSentryNode = loader
+  sentryNode = undefined
+}
+
 type SentryModule = {
   close: (timeout: number) => Promise<boolean>
   captureException?: (error: unknown, hint?: Record<string, unknown>) => string
@@ -170,7 +189,8 @@ export function unsupportedDsnReason(dsn: string): string | undefined {
  */
 export function probeSdkDsnAcceptance(): 'accepted' | 'rejected' | 'unknown' {
   try {
-    const mod = SentryNode as unknown as {
+    if (sentryNode === undefined) return 'unknown'
+    const mod = sentryNode as unknown as {
       getClient?: () => unknown
       getCurrentHub?: () => { getClient?: () => unknown } | undefined
     }
@@ -253,6 +273,7 @@ export async function initSentry(
     return { ok: false, reason: unsupported }
   }
   try {
+    const SentryNode = sentryNodeModule()
     const mod = SentryNode as unknown as {
       init: (o: Record<string, unknown>) => void
       captureMessage: (m: string, l?: unknown) => void
@@ -327,7 +348,7 @@ export async function initSentry(
  */
 export function captureRendererError(payload: RendererErrorPayload): boolean {
   if (sentry === null) return false
-  const mod = SentryNode as unknown as {
+  const mod = sentryNodeModule() as unknown as {
     captureException?: (e: unknown, hint?: Record<string, unknown>) => string
     captureMessage?: (m: string, l?: unknown) => string
   }
@@ -383,7 +404,7 @@ export function captureRendererGone(details: {
   url?: string
 }): boolean {
   if (sentry === null) return false
-  const mod = SentryNode as unknown as {
+  const mod = sentryNodeModule() as unknown as {
     captureMessage?: (m: string, context?: unknown) => string
     captureException?: (e: unknown, hint?: Record<string, unknown>) => string
   }

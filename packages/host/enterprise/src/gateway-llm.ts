@@ -38,7 +38,7 @@ import z from '@deepseek-ai/schemastery'
 import { catalogModelInfo, deepSeekConfigFields, DeepSeekAdapter, plainOptions, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
 import type { Config as DeepSeekConfig } from '@deepseek-ai/dsh-llm-deepseek'
 import { GATEWAY_LLM_ROW_ID, TOKEN_ENV } from './gateway-contract.ts'
-import { GatewayAdapter, gatewayModelProtocol, type GatewayProtocol } from './gateway-adapter.ts'
+import { GATEWAY_MODEL_NOT_FOUND_EVENT, GatewayAdapter, gatewayModelProtocol, type GatewayProtocol } from './gateway-adapter.ts'
 import { createGatewayOpenAiAdapter } from './gateway-openai.ts'
 
 export { GATEWAY_LLM_ROW_ID, TOKEN_ENV }
@@ -251,7 +251,10 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
   const openai = createGatewayOpenAiAdapter(ctx, PROVIDER, options, resolveToken)
-  const adapter = new GatewayAdapter(anthropic, openai, () => options().modelProtocols)
+  // M-3：网关回 404 ⇒ 通知 bootstrap 立即重新同步目录（它自己节流、按代际守卫落地）。
+  const adapter = new GatewayAdapter(anthropic, openai, () => options().modelProtocols, (model) => {
+    ctx.emit(GATEWAY_MODEL_NOT_FOUND_EVENT, model)
+  })
   const registration = ctx.llm.registerAdapter([PROVIDER], adapter)
   let registeredPolicy = options().retryPolicy
   ctx.on('loader/volatile-update', () => {

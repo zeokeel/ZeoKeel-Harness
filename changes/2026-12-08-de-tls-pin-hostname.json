@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-08-de-tls-pin-hostname",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 D-4：TLS pin 按 host:port 查库，但 Electron setCertificateVerifyProc 的 Request 没有 port 字段，按文档配置的 ZEOKEEL_TLS_PINS（host:port=hex）永远匹配不上，原用例手动注入 port:443 是假绿；且每次握手都同步读盘解析指纹库。",
+    "en": "AUDIT-2026-12-08 D-4: TLS pins were looked up by host:port while Electron's certificate-verify Request carries no port, so documented host:port pins never matched (the old spec injected port: 443 and passed falsely), and every handshake re-read and parsed the fingerprint store synchronously."
+  },
+  "modules": [
+    "packages/host/enterprise/src/server-connector/tls.ts",
+    "packages/host/enterprise/tests/tls.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "按真实 Request 形状（无 port）构造请求：host:port 形态的 env pin 与存量库旧键（含 [v6]:port）都按 hostname 命中；saveFingerprint 写入后缓存失效、握手路径不再每次读盘。回退到旧实现后 D-4 三条用例变红。",
+      "evidence": "test",
+      "command": "cd packages/host/enterprise && node_modules/.bin/vitest run tests/tls.spec.ts src/server-connector/connector.test.ts"
+    },
+    {
+      "criterion": "enterprise 单包门禁通过。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-enterprise"
+    }
+  ],
+  "risk": "同一主机不同端口现在共用一份 pin（Electron 拿不到端口，无法区分）；同一 hostname 的多个旧键各自的指纹都算可信，saveFingerprint 会把它们收敛成一个新键。进程外直接改指纹库文件要重启才生效（缓存只由本模块写入失效）。",
+  "rollback": "回退 tls.ts；指纹库文件格式未变（仍是 {fingerprints:{key:hex}}），旧键继续可读。",
+  "verification": [
+    {
+      "command": "cd packages/host/enterprise && node_modules/.bin/vitest run tests/tls.spec.ts src/server-connector/connector.test.ts",
+      "result": "Tests 17 passed (17)；以 HEAD 版 tls.ts 替换后 D-4 三条用例 3 failed"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-enterprise",
+      "result": "VERDICT PASS planned=21 executed=21（本机无 Electron 二进制且不能联网下载，运行时带 ELECTRON_OVERRIDE_DIST_PATH=/nonexistent 以免 electron/index.js 挂在下载上）"
+    }
+  ]
+}

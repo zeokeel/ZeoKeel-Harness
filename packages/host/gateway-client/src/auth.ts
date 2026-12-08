@@ -322,6 +322,82 @@ export async function changePassword(
   }
 }
 
+/**
+ * 网关 JSON 响应体的上限（AUDIT-2026-12-08 D-9）。bootstrap/目录是这里最大的响应，
+ * 现网在百 KB 量级；16 MiB 只用来挡住异常/恶意的无界 body。
+ */
+export const MAX_GATEWAY_JSON_BYTES = 16 * 1024 * 1024
+
+/** 响应体超过 {@link MAX_GATEWAY_JSON_BYTES}。 */
+class ResponseTooLarge extends Error {}
+
+/**
+ * 带上限、受取消信号约束地读完响应体。
+ *
+ * 显式与 `signal` 赛跑而不是只依赖 fetch 自己把 abort 传进 body 流：替身/某些实现的
+ * body 流并不感知请求的 signal，那样慢 body 仍会无限挂起。
+ */
+async function readBoundedJSON(
+  res: Response,
+  signal: AbortSignal,
+  maxBytes: number,
+): Promise<{ readonly data: any, readonly parseFailed: boolean }> {
+  const declared = Number(res.headers?.get?.('content-length') ?? '')
+  if (Number.isFinite(declared) && declared > maxBytes) throw new ResponseTooLarge()
+  let onAbort: (() => void) | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => { reject(signal.reason ?? new Error('aborted')) }
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  })
+  aborted.catch(() => undefined)
+  try {
+    const body = res.body as ReadableStream<Uint8Array> | null | undefined
+    // 不带可读流的 Response 形态（部分 fetch 实现/替身只给 json()）：仍受同一超时约束。
+    if (body === null || body === undefined || typeof body.getReader !== 'function') {
+      try {
+        return { data: await Promise.race([res.json(), aborted]), parseFailed: false }
+      } catch (cause) {
+        if (signal.aborted) throw cause
+        return { data: null, parseFailed: true }
+      }
+    }
+    const text = await readStream(body, aborted, maxBytes)
+    try {
+      return { data: JSON.parse(text), parseFailed: false }
+    } catch {
+      return { data: null, parseFailed: true }
+    }
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+async function readStream(body: ReadableStream<Uint8Array>, aborted: Promise<never>, maxBytes: number): Promise<string> {
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await Promise.race([reader.read(), aborted])
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) throw new ResponseTooLarge()
+      chunks.push(value)
+    }
+  } catch (cause) {
+    await reader.cancel().catch(() => undefined)
+    throw cause
+  }
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(bytes)
+}
+
 export async function fetchJSON(
   serverURL: string,
   path: string,
@@ -343,19 +419,26 @@ export async function fetchJSON(
       signal: controller.signal,
     })
   } catch (e) {
+    clearTimeout(timer)
     if (e instanceof AuthError) throw e
+    if (controller.signal.aborted) throw new AuthError('network', 'timeout')
+    throw new AuthError('network', e instanceof Error ? e.message : 'network error')
+  }
+
+  // D-9：读 body 也在同一个超时预算里（此前头一到就 clearTimeout，慢 body 无限挂起），
+  // 并且有大小上限。
+  let data: any = null
+  let parseFailed = false
+  try {
+    ({ data, parseFailed } = await readBoundedJSON(res, controller.signal, MAX_GATEWAY_JSON_BYTES))
+  } catch (e) {
+    if (e instanceof ResponseTooLarge) {
+      throw new ApiError('RESPONSE_TOO_LARGE', `response exceeds ${String(MAX_GATEWAY_JSON_BYTES)} bytes`, res.status)
+    }
     if (controller.signal.aborted) throw new AuthError('network', 'timeout')
     throw new AuthError('network', e instanceof Error ? e.message : 'network error')
   } finally {
     clearTimeout(timer)
-  }
-
-  let data: any = null
-  let parseFailed = false
-  try {
-    data = await res.json()
-  } catch {
-    parseFailed = true
   }
 
   if (!res.ok) {

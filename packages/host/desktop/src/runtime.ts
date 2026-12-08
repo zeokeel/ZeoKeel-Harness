@@ -381,6 +381,14 @@ export interface DesktopRuntime {
 
   /** Whether the native window currently holds keyboard focus (headless stubs may omit). */
   isFocused?(): boolean
+
+  /**
+   * 主窗口获得焦点时回调（AUDIT-2026-12-08 M-3：企业端在用户回到应用时重拉一次目录）。
+   * 宿主插件不得 import Electron，所以焦点事件经 runtime 转出；无头替身可以不提供。
+   * @param listener - 焦点回调（抛错被吞掉，不影响其它监听者）。
+   * @returns 取消注册。
+   */
+  onWindowFocus?(listener: () => void): () => void
 }
 
 declare module '@deepseek-ai/cordis' {

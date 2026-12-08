@@ -1,0 +1,40 @@
+{
+  "id": "2026-12-08-de-catalog-refresh",
+  "status": "implemented",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 M-3：客户端只在会话事件时拉一次模型目录，新增模型要重登才可见；管理员改了上游协议后，已运行的客户端继续按旧 modelProtocols 请求，网关回 NOT_FOUND（模型不存在或不可用）。",
+    "en": "AUDIT-2026-12-08 M-3: the client pulled the model catalog only on session events, so new models needed a re-login and a protocol change left running clients requesting with stale modelProtocols until the gateway answered NOT_FOUND."
+  },
+  "modules": [
+    "packages/host/enterprise/src/bootstrap.ts",
+    "packages/host/enterprise/src/gateway-adapter.ts",
+    "packages/host/enterprise/src/gateway-llm.ts",
+    "packages/host/enterprise/tests/bootstrap-refresh.spec.ts",
+    "packages/host/desktop/src/runtime.ts",
+    "packages/host/desktop/src/electron-runtime.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "登录态下每 5 分钟重拉目录、窗口获得焦点与网关 404（GatewayAdapter 观察错误收尾分片与抛出的 LlmError，经 zeokeel/gateway-model-not-found 事件）触发立即重拉且受 30s 节流；登出不拉；插件销毁后定时器停止；重拉复用会话代际守卫且不重复触发客户端插件分发。",
+      "evidence": "test",
+      "command": "cd packages/host/enterprise && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/bootstrap-refresh.spec.ts tests/bootstrap.spec.ts"
+    },
+    {
+      "criterion": "enterprise 与 desktop 单包门禁通过。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-enterprise && node scripts/check-workspaces.mjs --only dsh-plugin-desktop"
+    }
+  ],
+  "risk": "跨包契约新增：DesktopRuntime.onWindowFocus?（可选，无头替身可不实现）与 cordis 事件 zeokeel/gateway-model-not-found。重拉每 5 分钟一次 bootstrap 请求；上游自身的 404 也会触发一次（节流后）重拉，代价小。",
+  "rollback": "回退 bootstrap.ts 的 refresh 段与 GatewayAdapter 的观察回调；runtime 的可选方法可保留无害。",
+  "verification": [
+    {
+      "command": "cd packages/host/enterprise && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/bootstrap-refresh.spec.ts tests/bootstrap.spec.ts",
+      "result": "Tests 22 passed (22)"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-enterprise && node scripts/check-workspaces.mjs --only dsh-plugin-desktop",
+      "result": "enterprise：VERDICT PASS。desktop：VERDICT FAIL，失败只有 (a) 依赖真 Electron 二进制的 6 条（debug-switches / packaged-inspect-fuse / verify-packaged-runtime；本机没装 Electron 二进制）和 (b) wait-budget-contract 指向 wasm-apps-host 包（其它泳道）的 2 条；本条改动相关的 spec 全绿"
+    }
+  ]
+}

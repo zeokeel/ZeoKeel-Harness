@@ -495,6 +495,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   const tables = new Map<string, RoutingTable>()
   const states = new Map<string, AgentSkillState>()
   const warned = new Set<string>()
+  // AUDIT-2026-12-08 D-8：已销毁的 agent。异步 refresh 落地前查它，免得把已销毁 agent
+  // 的表（连同整个 Agent 对象）插回去；WeakSet 不延长 Agent 的生命周期。
+  const disposed = new WeakSet<Agent>()
 
   /** `ctx.skills` is optional: disabling the capability hub removes the service. */
   const registryOf = (): SkillRegistry | undefined => ctx.get('skills') as SkillRegistry | undefined
@@ -507,7 +510,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     const current = states.get(agent.id)
     if (current !== undefined) return current
     const created: AgentSkillState = { lastUserMessageId: undefined, lastUserText: '', loaded: new Set(), denyCount: 0 }
-    states.set(agent.id, created)
+    // 销毁之后迟到的事件（tools/result 等）只拿一份临时 state，不再登记。
+    if (!disposed.has(agent)) states.set(agent.id, created)
     return created
   }
 
@@ -535,6 +539,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     // An incomplete empty observation must not erase a previously good table.
     if (!snapshot.complete && skills.length === 0) return
+    if (disposed.has(agent)) return
     tables.set(agent.id, { agent, skills })
   }
 
@@ -672,7 +677,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     await warmUp(agent)
   })
   ctx.on('agent/disposed', ({ agent }) => {
-    if (tables.get(agent.id)?.agent !== agent) return
+    disposed.add(agent)
+    // 唯一的例外是同 id 的**另一个** agent 已经占了这张表（前任的销毁事件迟到）；
+    // 其余情况一律清 —— 此前"没有表就不清"让没有表的 agent 的 state 永远留着（D-8）。
+    const table = tables.get(agent.id)
+    if (table !== undefined && table.agent !== agent) return
     tables.delete(agent.id)
     states.delete(agent.id)
     warned.delete(agent.id)

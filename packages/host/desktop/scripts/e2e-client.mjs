@@ -102,6 +102,11 @@ if (workDir === '') throw new Error('cannot create a writable e2e work directory
     schemaVersion: 2, revision: 1, jobs, scheduler: { timeZone: 'Asia/Shanghai' },
   }))
 }
+// AUDIT-2026-12-08 D-1：应用（及上游插件按会话 mkdtemp 的 git 对象库）的临时文件落在
+// 工作目录里，cleanup 时删掉。此前没有重定向、清理又直接 SIGKILL，每跑一次在系统 /tmp
+// 漏约 540 MB。新版产品自己会把 TMPDIR 指到 `$DSH_HOME/tmp/run-<pid>`，两处都清。
+const TEMP_DIR = join(workDir, 'tmp')
+mkdirSync(TEMP_DIR, { recursive: true })
 console.log(`[e2e] workDir=${workDir} home=${HOME_DIR} port=${cdpPort}`)
 
 const DISPLAY = process.env.DISPLAY ?? ':99'
@@ -380,6 +385,9 @@ async function main() {
         DSH_HOME: HOME_DIR,
         XDG_CONFIG_HOME: join(workDir, 'cfg'),
         XDG_CACHE_HOME: join(workDir, 'cache'),
+        TMPDIR: TEMP_DIR,
+        TEMP: TEMP_DIR,
+        TMP: TEMP_DIR,
         DISPLAY,
       },
       stdio: 'ignore',
@@ -1164,9 +1172,18 @@ async function main() {
 }
 
 async function cleanup() {
-  try { if (child) { child.kill('SIGKILL') } } catch { /* ignore */ }
+  // 应用以 detached 起在自己的进程组里：杀整组（含渲染/GPU/agent 子进程），否则
+  // 子进程还握着临时目录，下面的删除会和它们赛跑。
+  try {
+    if (child?.pid !== undefined) process.kill(-child.pid, 'SIGKILL')
+  } catch {
+    try { child?.kill('SIGKILL') } catch { /* ignore */ }
+  }
   try { if (gateway) gateway.kill('SIGKILL') } catch { /* ignore */ }
   try { if (reportShots) await wait(200) } catch { /* ignore */ }
+  for (const dir of [TEMP_DIR, join(HOME_DIR, 'tmp')]) {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }) } catch { /* ignore */ }
+  }
 }
 
 async function run() {

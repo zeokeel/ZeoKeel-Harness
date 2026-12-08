@@ -21,6 +21,7 @@ import {
   shell,
   systemPreferences,
   Tray,
+  webFrameMain,
 } from 'electron'
 import { spawn } from 'node:child_process'
 import { chmod } from 'node:fs/promises'
@@ -200,6 +201,21 @@ export function refuseForeignNavigation(origin: string): (event: NavigationAttem
  * 只做扫码，所以子 frame 加载完成后把官方页的「QR Code」Tab 选中；只点击官方
  * 页自己的 Tab，不读取/改写任何数据，也不替用户点授权同意。
  */
+const DINGTALK_QR_FRAME = /^https:\/\/login\.dingtalk\.com\/oauth2\//u
+
+/**
+ * 子 frame 加载完成时是否值得启动 {@link preferDingTalkQrTab}（AUDIT-2026-12-08 D-10）。
+ *
+ * 此前**每个**子 frame 加载完成都会起一轮 250 ms × 20 的轮询（找不到目标 frame 时跑满
+ * 5–6 s），页面里的广告/监控 iframe 频繁重载时会叠加。先按刚加载完的那个 frame 的 URL
+ * 过滤：只有登录页 origin 的 frame 才启动。
+ * @param frameUrl - 刚完成加载的子 frame 的 URL（拿不到时为 undefined）。
+ * @returns 是否启动。
+ */
+export function isDingTalkQrFrame(frameUrl: string | undefined): boolean {
+  return frameUrl !== undefined && DINGTALK_QR_FRAME.test(frameUrl)
+}
+
 export function preferDingTalkQrTab(webContents: Electron.WebContents): void {
   const inject = `(() => {
     const pick = () => {
@@ -224,7 +240,7 @@ export function preferDingTalkQrTab(webContents: Electron.WebContents): void {
     } catch {
       return false
     }
-    const frame = frames.find((candidate) => /^https:\/\/login\.dingtalk\.com\/oauth2\//u.test(candidate.url))
+    const frame = frames.find((candidate) => DINGTALK_QR_FRAME.test(candidate.url))
     if (frame === undefined) return false
     void frame.executeJavaScript(inject, true).catch(() => {})
     return true
@@ -441,6 +457,24 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
     // 'Maximize' 与任何未知取值：切换"缩放"状态（不是全屏）。
     if (window.isMaximized()) window.unmaximize()
     else window.maximize()
+  }
+
+  /** @inheritdoc */
+  onWindowFocus(listener: () => void): () => void {
+    this.focusListeners.add(listener)
+    return () => { this.focusListeners.delete(listener) }
+  }
+
+  private readonly focusListeners = new Set<() => void>()
+
+  private readonly notifyWindowFocus = (): void => {
+    for (const listener of [...this.focusListeners]) {
+      try {
+        listener()
+      } catch (cause) {
+        this.logError(`dsh-plugin-desktop: window focus listener failed: ${cause instanceof Error ? cause.message : String(cause)}`)
+      }
+    }
   }
 
   /** Whether the mounted native window currently holds keyboard focus. */
@@ -1056,27 +1090,32 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
       : outcome?.kind === 'applied'
         ? outcome.backupPath
         : undefined
-    if (bundlePath !== undefined) {
-      clearMacosUpdateLeftovers(
-        bundlePath,
-        paths.mountPoint,
-        runMacosCommand,
-        message => this.logError(`dsh-plugin-desktop: macos update: ${message}`),
-        {
-          ...(keptBackup === undefined || keptBackup === '' ? {} : { keep: keptBackup }),
-          scriptDirectory: dirname(paths.scriptPath),
-        },
-      )
+    const log = (message: string): void => this.logError(`dsh-plugin-desktop: macos update: ${message}`)
+    // AUDIT-2026-12-08 D-3：清理要跑 `hdiutil detach` / `pgrep`，命令边界已改成异步 + 超时，
+    // 这里放到后台串行执行，不再卡住启动路径；顺序（先清残留、再删已生效的备份）保持不变。
+    let cleanup: Promise<void> = bundlePath === undefined
+      ? Promise.resolve()
+      : clearMacosUpdateLeftovers(
+          bundlePath,
+          paths.mountPoint,
+          runMacosCommand,
+          log,
+          {
+            ...(keptBackup === undefined || keptBackup === '' ? {} : { keep: keptBackup }),
+            scriptDirectory: dirname(paths.scriptPath),
+          },
+        )
+    if (outcome?.kind === 'applied') {
+      const backupPath = outcome.backupPath
+      cleanup = cleanup.then(() => removeMacosUpdateBackup(backupPath, log, runMacosCommand))
     }
+    void cleanup.catch((cause: unknown) => {
+      log(`cleanup failed: ${cause instanceof Error ? cause.message : String(cause)}`)
+    })
     if (outcome === undefined) return undefined
     clearMacosUpdateRecord(userDataPath)
     if (outcome.kind === 'applied') {
       clearMacosUpdateFailures(userDataPath, outcome.toVersion)
-      removeMacosUpdateBackup(
-        outcome.backupPath,
-        message => this.logError(`dsh-plugin-desktop: macos update: ${message}`),
-        runMacosCommand,
-      )
       return undefined
     }
     // 审计 A15：把失败记进账本，准备阶段据此停止对同一版本的自动重试（回落成打开磁盘映像）。
@@ -1372,14 +1411,22 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
 
     app.on('activate', show)
     window.on('close', close)
+    window.on('focus', this.notifyWindowFocus)
     window.on('page-title-updated', preserveBlankTitle)
     window.webContents.on('before-input-event', handleZoomShortcut)
     window.webContents.on('will-navigate', refuseNavigation)
     window.webContents.on('will-frame-navigate', refuseNavigation)
     window.webContents.on('will-redirect', refuseNavigation)
     // 钉钉官方授权页是跨域 iframe，登录卡只能通过宿主在子 frame 里选中扫码 Tab。
-    window.webContents.on('did-frame-finish-load', (_event, isMainFrame) => {
-      if (isMainFrame === false) preferDingTalkQrTab(window.webContents)
+    window.webContents.on('did-frame-finish-load', (_event, isMainFrame, frameProcessId, frameRoutingId) => {
+      if (isMainFrame !== false) return
+      let frameUrl: string | undefined
+      try {
+        frameUrl = webFrameMain.fromId(frameProcessId, frameRoutingId)?.url
+      } catch {
+        frameUrl = undefined
+      }
+      if (isDingTalkQrFrame(frameUrl)) preferDingTalkQrTab(window.webContents)
     })
     window.webContents.on('render-process-gone', (_event, details) => {
       this.logError(`dsh-plugin-desktop: renderer process gone (reason: ${details.reason}, exitCode: ${formatDesktopExitCode(details.exitCode)})`)
@@ -1529,6 +1576,7 @@ export class ElectronDesktopRuntime implements DesktopRuntime {
       released = true
       app.off('activate', show)
       window.off('close', close)
+      window.off('focus', this.notifyWindowFocus)
       window.off('page-title-updated', preserveBlankTitle)
       window.webContents.off('before-input-event', handleZoomShortcut)
       window.webContents.off('did-navigate', reportFailedNavigation)

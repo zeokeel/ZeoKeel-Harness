@@ -1,0 +1,34 @@
+{
+  "id": "2026-12-08-au-approvals-counts-paging",
+  "status": "implemented",
+  "intent": {
+    "zh": "管理端能力中心为了 tab 徽章上的 4 个数字，每次都拉 status=all 的全部历史版本（服务端不分页），tab=all 时还与列表重复请求（AUDIT-2026-12-08 F-1）；服务端需要提供计数接口与可选分页，旧调用保持兼容，供 webadmin 对接。",
+    "en": "The admin capability center fetched every historical version (status=all, unpaged) just to render four tab badge numbers (AUDIT-2026-12-08 F-1); the server now offers a counts-only mode and optional paging while keeping the legacy call shape for webadmin to adopt."
+  },
+  "modules": [
+    "server/internal/capabilities/capabilities.go",
+    "server/internal/capabilities/f1_approvals_counts_test.go",
+    "server/internal/serverauth/admin.go",
+    "server/docs/03-api-reference.md"
+  ],
+  "acceptance": [
+    {
+      "criterion": "计数口径：approvalCounts 恒返回 all/pending/approved/rejected 四个键且按状态计数正确；capabilities 包测试全绿。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/capabilities/ -run TestF1ApprovalCountsKeysAlwaysPresent -count=1 -v"
+    },
+    {
+      "criterion": "端到端（需 PG）：counts_only=1 只返回 counts 且与 status=all 全量计数一致、不下发 approvals；type=skill 过滤生效；page=2&size=3 返回 1 行且 total=4/page=2/size=3；越界页为空；不带分页参数时返回全量行（旧形态只多 total）。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://postgres:postgres@127.0.0.1:5432/zeokeel_test?sslmode=disable go test ./internal/capabilities/ -run TestF1ApprovalsCountsOnlyAndPaging -count=1 -v"
+    }
+  ],
+  "risk": "只读接口的可选参数；不带新参数时响应仅多一个 total 字段。counts_only 仍会把各状态行从库里读出来再计数（跳过了三张展示映射查询与响应体），没有改成 SQL COUNT —— 队列查询属于 serverstore（另一泳道所有）。",
+  "rollback": "回退本提交即可；无迁移、无配置。webadmin 未对接前行为不变。",
+  "verification": [
+    {
+      "command": "cd server && go test ./internal/capabilities/ -count=1",
+      "result": "ok（TestF1ApprovalCountsKeysAlwaysPresent PASS；TestF1ApprovalsCountsOnlyAndPaging 因本机无 PostgreSQL 跳过，待 CI 的 PG_DSN_TEST 环境验证）"
+    }
+  ]
+}

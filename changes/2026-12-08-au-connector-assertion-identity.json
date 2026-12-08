@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-08-au-connector-assertion-identity",
+  "status": "implemented",
+  "intent": {
+    "zh": "连接器断言端点对企微身份每次签发都读全部设置并同步外呼身份解析端点，没有缓存与节流；端点故障时被报告成 409「身份不符」，误导排障（AUDIT-2026-12-08 A-6）。",
+    "en": "The connector assertion endpoint re-read all settings and synchronously called the identity resolve endpoint on every issuance with no caching, and reported endpoint outages as 409 'identity mismatch' (AUDIT-2026-12-08 A-6)."
+  },
+  "modules": [
+    "server/internal/connectors/assertion.go",
+    "server/internal/connectors/assertion_identity_cache_test.go",
+    "server/internal/connectors/assertion_test.go",
+    "server/internal/serverauth/identity.go",
+    "server/internal/serverauth/identity_test.go",
+    "server/docs/03-api-reference.md"
+  ],
+  "acceptance": [
+    {
+      "criterion": "TTL 内 20 次签发只外呼 1 次、过期后重新外呼；故障结果只缓存 5s；故障/未知错误分类为 errIdentityResolveUnavailable、明确没有绑定或已停用分类为 errNotRBACIdentity。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/connectors/ -run TestA6 -count=1 -v"
+    },
+    {
+      "criterion": "端到端（需 PG）：企微用户在解析服务明确答复没有绑定时 409 CONFLICT、解析服务故障时 503 UPSTREAM；LookupExternalIdentity 对 404 返回 ErrExternalIdentityNotBound。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://postgres:postgres@127.0.0.1:5432/zeokeel_test?sslmode=disable go test ./internal/connectors/ ./internal/serverauth/ -run 'TestAssertionOnDemandWecomIdentity|TestLookupExternalIdentityUnavailableAndNotFound' -count=1 -v"
+    }
+  ],
+  "risk": "错误码变化只影响诊断：桌面客户端（packages/host/connectors/src/silent-auth.ts）对断言端点的任何非 2xx 都一视同仁地回退交互式授权。缓存最多让一个刚被解绑/停用的 RBAC 身份在 60s 内仍能签出断言（断言 TTL 本身 60s，RBAC 侧交换时仍会校验）。",
+  "rollback": "回退本提交；无迁移、无配置。",
+  "verification": [
+    {
+      "command": "cd server && go test ./internal/connectors/ -count=1 -race",
+      "result": "ok（TestA6* 全部 PASS；DB 用例在本机无 PostgreSQL 时跳过）"
+    }
+  ]
+}

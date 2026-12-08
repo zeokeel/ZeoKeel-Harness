@@ -4,7 +4,7 @@
  * 这一层刻意不 import electron —— 上面的 import 本身就在证明"插件主体可在纯
  * Node 下加载"（profile 冒烟与单测都走这条路）。
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -2075,6 +2075,10 @@ describe('接线缺口回归（B1 surface / B2 窗口几何 / B3 内容缓存）
     const first = await handler!(new Request('acme-app://demo/app.js', { headers: { accept: '*/*' } }))
     expect(await first.text()).toBe('payload-1')
     expect(requestCalls).toBe(1)
+    // AUDIT-2026-12-08 H-2：落盘不阻塞响应 ⇒ 等这条记录的 meta（提交点）落地再取第二次。
+    await until(() => existsSync(join(userDataDir, 'wasm-apps-cache'))
+      && readdirSync(join(userDataDir, 'wasm-apps-cache'), { recursive: true })
+        .some(name => String(name).endsWith('.json')))
 
     const second = await handler!(new Request('acme-app://demo/app.js', { headers: { accept: '*/*' } }))
     expect(await second.text()).toBe('payload-1')

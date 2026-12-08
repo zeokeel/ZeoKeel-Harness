@@ -298,7 +298,7 @@ vi.mock('@zeokeel/dsh-browser/guard', () => ({
 }))
 
 const { DEFAULT_APP_SCHEME } = await import('./app-protocol.ts')
-const { createRealElectronAdapter, createRealElectronWindowAdapter, registerAppScheme } = await import('./electron-adapter.ts')
+const { PLATFORM_FETCH_MAX_RESPONSE_BYTES, createRealElectronAdapter, createRealElectronWindowAdapter, registerAppScheme } = await import('./electron-adapter.ts')
 // 动态 import（不是静态）：静态 import 会在上面的替身声明**之前**求值 mock 工厂。
 const { session } = await import('electron')
 
@@ -582,6 +582,26 @@ describe('createRealElectronAdapter', () => {
       method: 'POST',
       body: new ReadableStream() as unknown as BodyInit,
     })).rejects.toThrow(/unsupported request body/)
+  })
+
+  /**
+   * AUDIT-2026-12-08 H-6：本地响应上限。修前 `createPlatformFetch` 把任意大的响应整体
+   * 缓冲进主进程内存（平台的上限只在服务端一侧）；超限 ⇒ 立刻 abort 并 reject，
+   * 不再继续累积字节。
+   */
+  it('超过本地响应上限 ⇒ abort 请求并拒绝（不在主进程里无限缓冲）', async () => {
+    const adapter = createRealElectronAdapter()
+    const chunk = Buffer.alloc(1 << 20, 0x61)
+    netScript = { chunks: Array.from({ length: Math.ceil(PLATFORM_FETCH_MAX_RESPONSE_BYTES / chunk.byteLength) + 1 }, () => chunk) }
+    await expect(adapter.fetch!('https://harness.example.com/x', { method: 'GET' })).rejects.toThrow(/response exceeds/)
+    expect(netRequests[0]?.aborted).toBe(true)
+  })
+
+  it('上限之内的多块响应完整拼接（H-5：去掉逐块复制后字节不变）', async () => {
+    const adapter = createRealElectronAdapter()
+    netScript = { chunks: [Buffer.from('{"a":'), Buffer.from('"bc"'), Buffer.from('}')] }
+    const response = await adapter.fetch!('https://harness.example.com/x', { method: 'GET' })
+    expect(await response.json()).toEqual({ a: 'bc' })
   })
 })
 

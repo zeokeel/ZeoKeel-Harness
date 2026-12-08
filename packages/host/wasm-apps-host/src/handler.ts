@@ -42,6 +42,7 @@ import { securityHeaders } from './cache.ts'
 import { hostCopy, type HostLocale } from './locale.ts'
 import { AI_CHAT_BODY_MAX_BYTES, AI_CHAT_PATH, AI_CHAT_SSE_HEADERS, type AiChatOutcome } from './ai-chat.ts'
 import { APP_PROOF_HEADER } from './app-proof.ts'
+import { abortable } from './deadline.ts'
 import { APP_VERSION_HEADER } from './open-gate.ts'
 import { isReservedHostPath } from './host-request.ts'
 // `normalizeServerURL` 2026-09-23 起只有一份实现（`server-url.ts`）：本文件原先那份与
@@ -300,19 +301,18 @@ export function createAppSchemeHandler(
           headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
         })
       }
-      let aiBody: Uint8Array
-      try {
-        aiBody = new Uint8Array(await request.arrayBuffer())
-      } catch {
+      // AI 桥的体量判据用**AI 自己的**上限（`AI_CHAT_BODY_MAX_BYTES` = 64 条 × 16 KiB
+      // + 64 KiB 信封余量），不是通用应用请求的 1 MiB：后者恰好等于 contract 上限的
+      // content 字节数，满额合法请求会被这里 413（反证审计 R-09）。
+      // AUDIT-2026-12-08 H-4：先查声明长度、再流式计数读取（修前先读满整个体再判）。
+      const aiBody = await readRequestBodyCapped(request, AI_CHAT_BODY_MAX_BYTES)
+      if (aiBody === 'unreadable') {
         return new Response(JSON.stringify({ error: { code: 'app_ai_invalid', message: 'the request body is unreadable' } }), {
           status: 400,
           headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
         })
       }
-      // AI 桥的体量判据用**AI 自己的**上限（`AI_CHAT_BODY_MAX_BYTES` = 64 条 × 16 KiB
-      // + 64 KiB 信封余量），不是通用应用请求的 1 MiB：后者恰好等于 contract 上限的
-      // content 字节数，满额合法请求会被这里 413（反证审计 R-09）。
-      if (aiBody.byteLength > AI_CHAT_BODY_MAX_BYTES) {
+      if (aiBody === 'too-large') {
         return new Response(JSON.stringify({ error: { code: 'app_ai_invalid', message: 'the AI request body is too large' } }), {
           status: 413,
           headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
@@ -370,12 +370,15 @@ export function createAppSchemeHandler(
       }
     }
 
-    let body: Uint8Array
-    try {
-      body = new Uint8Array(await request.arrayBuffer())
-    } catch (cause) {
-      warn(`zeokeel-wasm-apps-host: reading the app request body failed (${cause instanceof Error ? cause.message : String(cause)})`)
+    // H-4 同口径：未声明长度的体也边读边计数，超限即停（不先读满再交给信封判据）。
+    const body = await readRequestBodyCapped(request, APP_REQUEST_BODY_MAX_BYTES)
+    if (body === 'unreadable') {
+      warn('zeokeel-wasm-apps-host: reading the app request body failed')
       return htmlResponse(400, invalidRequestPage(locale, 'request body unreadable'))
+    }
+    if (body === 'too-large') {
+      warn(`zeokeel-wasm-apps-host: refused an oversized app request body (> ${String(APP_REQUEST_BODY_MAX_BYTES)})`)
+      return htmlResponse(413, invalidRequestPage(locale, `body-too-large: > ${String(APP_REQUEST_BODY_MAX_BYTES)}`))
     }
     const built = buildRequestEnvelope({ scheme: deps.appOriginScheme, url, method, headers: request.headers, body })
     if (!built.ok) {
@@ -391,12 +394,18 @@ export function createAppSchemeHandler(
      * 但那是实现细节）：与一个到点即 reject 的 promise 竞速，到点一定返回可读
      * 错误，而不是让应用页面永久转圈。
      */
+    const budgetExceeded = `app request budget exceeded (${String(timeoutMs)}ms)`
     const budget = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         controller.abort()
-        reject(new Error(`app request budget exceeded (${String(timeoutMs)}ms)`))
+        reject(new Error(budgetExceeded))
       }, timeoutMs)
     })
+    // AUDIT-2026-12-08 P1-3：budget 一建立就开始计时，而它被 race 消费之前可能已经
+    // reject（proof 签发挂住、或响应路径在计时器清除前走完）。无处理器的 rejection 会被
+    // 桌面壳 installFailLoud 当致命错误 ⇒ 整个客户端 exit(1)。这里立刻挂一个空处理器，
+    // 结论仍由 race 里的那一份交付。
+    budget.catch(() => {})
 
     /**
      * 一次出站尝试：带 `X-ZeoKeel-App-Proof`（§20.1/§23.1：`request` 与 `open` 都带）。
@@ -411,7 +420,10 @@ export function createAppSchemeHandler(
         Origin: appOrigin(deps.appOriginScheme, url.appId),
         Authorization: `Bearer ${session.token}`,
       }
-      const proof = await deps.appProof?.get(url.appId, forceProof)
+      // P1-3：proof 签发也在出站预算之内（修前它在 race 之外，签发挂住 = 页面永久转圈）。
+      const proof = deps.appProof === undefined
+        ? undefined
+        : await Promise.race([abortable(deps.appProof.get(url.appId, forceProof), controller.signal, budgetExceeded), budget])
       if (typeof proof === 'string' && proof !== '') headers[APP_PROOF_HEADER] = proof
       const pending = deps.fetch(endpoint, {
         method: 'POST',
@@ -619,6 +631,11 @@ export function createAppSchemeHandler(
       }))
     }
     const bodyAllowed = method !== 'HEAD' && status !== 204 && status !== 304
+    // 拷进**一份**独立的 ArrayBuffer，缓存写入与 Response 共用它（AUDIT-2026-12-08 H-5：
+    // 修前两处各拷一次）：`decodeBase64Body` 返回的是 Node Buffer 池上的视图
+    // （`payload.buffer` 比视图大，且类型上是 `ArrayBufferLike`），直接交给 `Response`
+    // 既会带上别的字节、也过不了 `BodyInit` 的类型面。两边都只读这份字节。
+    const owned = new Uint8Array(payload)
     // ---- 本机内容缓存（§7.5 / F11）：**写路径** ----
     //
     // 写判据与读判据**必须同源**，但用**响应头**判形态：路径像 `.json` 而响应是
@@ -629,13 +646,17 @@ export function createAppSchemeHandler(
     for (const [name, value] of headers) responseHeaders[name] = value
     if (cacheable && bodyAllowed && !locallyTruncated && status >= 200 && status < 300
       && deps.cache!.isStaticSubresource(cachePath, responseHeaders)) {
-      await deps.cache!.put(cacheScope!, {
+      // AUDIT-2026-12-08 H-2：写缓存不阻塞响应（修前 handler 等落盘 + 淘汰完才返回）。
+      // `put` 自己吞掉 IO 错误；这里的 catch 只兜住"实现违约抛出"，绝不留未处理的 rejection。
+      void deps.cache!.put(cacheScope!, {
         appId: url.appId,
         version: cacheVersion!,
         path: cachePath,
-        body: new Uint8Array(payload),
+        body: owned,
         headers: responseHeaders,
         status,
+      }).catch((cause: unknown) => {
+        warn(`zeokeel-wasm-apps-host: caching a response for ${url.appId} failed (${cause instanceof Error ? cause.message : String(cause)})`)
       })
     }
     // 版本头（§5.1 / DAT-12）：即使平台没在信封头里给（旧服务端），只要宿主知道
@@ -643,11 +664,50 @@ export function createAppSchemeHandler(
     if (status >= 200 && status < 300 && typeof cacheVersion === 'string' && cacheVersion !== '') {
       headers.set(APP_VERSION_HEADER, cacheVersion)
     }
-    // 拷进一个独立的 ArrayBuffer：`decodeBase64Body` 返回的是 Node Buffer 池上的
-    // 视图（`payload.buffer` 比视图大，且类型上是 `ArrayBufferLike`），直接交给
-    // `Response` 既会带上别的字节、也过不了 `BodyInit` 的类型面。
-    return new Response(bodyAllowed ? new Uint8Array(payload) : null, { status, headers })
+    return new Response(bodyAllowed ? owned : null, { status, headers })
   }
+}
+
+/**
+ * 读请求体并在读的过程中计数（AUDIT-2026-12-08 H-4）。
+ *
+ * 声明的 `content-length` 超限 ⇒ 一个字节都不读；未声明/声明不实 ⇒ 读到超限的那一块
+ * 立即取消流。修前 `arrayBuffer()` 先把整个体读进内存再判体积。
+ * @param request - 协议请求。
+ * @param limit - 字节上限。
+ * @returns 完整字节，或 `'too-large'` / `'unreadable'`。
+ */
+async function readRequestBodyCapped(request: Request, limit: number): Promise<Uint8Array | 'too-large' | 'unreadable'> {
+  const declared = Number(request.headers.get('content-length') ?? '')
+  if (Number.isFinite(declared) && declared > limit) {
+    await request.body?.cancel().catch(() => {})
+    return 'too-large'
+  }
+  if (request.body === null) return new Uint8Array(0)
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => {})
+        return 'too-large'
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return 'unreadable'
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 /** 尽力把字节解析成 JSON（失败给 undefined）。 */

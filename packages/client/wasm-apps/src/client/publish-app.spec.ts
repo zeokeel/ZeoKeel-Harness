@@ -26,13 +26,14 @@
  *   - `initialFormState` 给出 `dataSensitivity` 默认值 ⇒ 「没有平台默认值」红；
  *   - `changesAccess` 恒 false ⇒ 「改动访问范围被识别」红。
  */
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildPublishBody,
   changesAccess,
   checkAppIdAvailability,
   compareVersions,
   encodeBase64,
+  encodeBase64Async,
   initialFormState,
   isVersionAfter,
   newestVersion,
@@ -286,6 +287,46 @@ describe('base64 编码：真实字节逐字对拍', () => {
     expect(() => { encoded = encodeBase64(bytes) }).not.toThrow()
     expect(encoded.length).toBe(Math.ceil(bytes.length / 3) * 4)
     expect(decodeBase64(encoded)).toEqual(bytes)
+  })
+})
+
+/**
+ * AUDIT-2026-12-08 H-8：发布时的 base64 不得在渲染主线程上逐块拼字符串（32 MiB 卡顿数百 ms）。
+ * 优先原生 `Uint8Array.prototype.toBase64`（Electron 44 的 Chromium 已有），否则分批让出主线程。
+ */
+describe('H-8 异步 base64：原生 / 分批回退', () => {
+  const proto = Uint8Array.prototype as unknown as { toBase64?: () => string }
+  const original = proto.toBase64
+  afterEach(() => {
+    if (original === undefined) delete proto.toBase64
+    else proto.toBase64 = original
+  })
+
+  const sample = (size: number): Uint8Array => {
+    const bytes = new Uint8Array(size)
+    for (let i = 0; i < size; i += 1) bytes[i] = (i * 13) % 256
+    return bytes
+  }
+
+  it('有原生 toBase64 ⇒ submitPublish 用它（不走主线程拼串）', async () => {
+    const native = vi.fn(function (this: Uint8Array) { return encodeBase64(this) })
+    proto.toBase64 = native
+    let sent = ''
+    await submitPublish(DRAFT, { name: 'demo.wasm', bytes: sample(10) }, {
+      fetch: (async (_url: unknown, init?: RequestInit) => {
+        sent = (JSON.parse(String(init?.body)) as { wasm_base64: string }).wasm_base64
+        return new Response('{}', { status: 500 })
+      }) as unknown as typeof fetch,
+    })
+    expect(native).toHaveBeenCalledTimes(1)
+    expect(sent).toBe(encodeBase64(sample(10)))
+  })
+
+  it('没有原生 toBase64 ⇒ 分批让出的回退，结果逐字一致（含跨段）', async () => {
+    delete proto.toBase64
+    for (const size of [0, 1, 2, 3, 4, 1023, 3 * 0x8000 + 1, 1024 * 1024 + 7]) {
+      expect(await encodeBase64Async(sample(size)), `size=${String(size)}`).toBe(encodeBase64(sample(size)))
+    }
   })
 })
 

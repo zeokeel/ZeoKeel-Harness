@@ -652,6 +652,24 @@ describe('本机内容缓存接线（§7.5 / F11）', () => {
     expect(response.headers.get('x-zeokeel-app-version')).toBe('1.2.3')
   })
 
+  /** AUDIT-2026-12-08 H-2：落盘 + 淘汰不阻塞响应（修前 handler 等 put 完成才返回）。 */
+  it('回源成功 ⇒ 响应不等 put 完成（put 永不 settle 也照常返回）', async () => {
+    const spy = spyCache(null)
+    let putCalls = 0
+    const h = harness(async () => staticResponse('body-bytes'), undefined, {
+      cache: { ...spy.cache!, put: () => { putCalls += 1; return new Promise<void>(() => {}) } },
+      cacheScope: () => SCOPE,
+      cacheVersion: () => VERSION,
+    })
+    const response = await Promise.race([
+      h.handler(appRequest('/assets/app.js')),
+      new Promise<'hung'>(resolve => setTimeout(() => resolve('hung'), 500)),
+    ])
+    expect(response).not.toBe('hung')
+    expect(await (response as Response).text()).toBe('body-bytes')
+    expect(putCalls).toBe(1)
+  })
+
   it('文档导航与 /api/* 一律不读不写（本地缓存不得成为绕过准入的第二入口）', async () => {
     // 缓存里放一条**静态资源**记录：只有真正"像静态子资源"的请求才允许命中它。
     const spy = spyCache({ status: 200, headers: { 'Content-Type': 'application/javascript' }, body: new TextEncoder().encode('cached-js') })
@@ -722,6 +740,11 @@ describe('本机内容缓存接线（§7.5 / F11）', () => {
       })
       const first = await h.handler(appRequest('/assets/app.js'))
       expect(await first.text()).toBe('payload-1')
+      // H-2：落盘不阻塞响应 ⇒ 等这次后台写入落地，再发第二次请求；预算按跨包口径 10s
+      // （真实临时目录上的 mkdir + 两次原子替换，机器忙时远超 vi.waitFor 缺省的 1s）。
+      await vi.waitFor(async () => {
+        expect(await cache.get(SCOPE, 'demo', VERSION, '/assets/app.js')).not.toBeNull()
+      }, { timeout: 10_000 })
       const second = await h.handler(appRequest('/assets/app.js'))
       expect(await second.text()).toBe('payload-1')
       expect(calls).toBe(1)

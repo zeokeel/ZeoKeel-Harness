@@ -428,10 +428,17 @@ export function parseResponseEnvelope(value: unknown): EnvelopeParseResult {
  * @returns 字节；畸形输入返回 null。
  */
 export function decodeBase64Body(text: string): Uint8Array | null {
-  const normalized = text.replace(/\s+/gu, '')
+  // AUDIT-2026-12-08 H-5：修前先用一条全串正则校验字母表（8 MiB 约 26–40 ms），现在
+  // **先解码再校验**：`Buffer.from` 会跳过非字母表字符、在 `=` 处停止，所以"解码出的
+  // 字节数 == 由长度与填充算出的字节数"就等价于字母表 + 填充位置合法；唯独它额外接受
+  // URL 安全字母 `-`/`_`，单独拒掉。与旧判据的等价性由 app-protocol.spec 的对拍用例钉住。
+  const normalized = /\s/u.test(text) ? text.replace(/\s+/gu, '') : text
   if (normalized === '') return new Uint8Array(0)
-  if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(normalized) || normalized.length % 4 !== 0) return null
+  if (normalized.length % 4 !== 0) return null
+  if (normalized.includes('-') || normalized.includes('_')) return null
+  const padding = normalized.endsWith('==') ? 2 : normalized.endsWith('=') ? 1 : 0
   const bytes = Buffer.from(normalized, 'base64')
+  if (bytes.byteLength !== (normalized.length / 4) * 3 - padding) return null
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 

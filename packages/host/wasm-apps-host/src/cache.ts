@@ -39,7 +39,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 
 /** 缓存容量缺省上限：256 MiB（§7.5）。 */
 export const CACHE_DEFAULT_MAX_BYTES = 256 * 1024 * 1024
@@ -291,13 +291,6 @@ async function collectFiles(directory: string, out: CacheFile[]): Promise<void> 
   }
 }
 
-/** 同名的另一半（`.json` ⇄ `.bin`）。 */
-function siblingPath(path: string): string {
-  return path.endsWith('.json')
-    ? `${path.slice(0, -'.json'.length)}.bin`
-    : `${path.slice(0, -'.bin'.length)}.json`
-}
-
 /** 文件名是否属于成对的一条记录。 */
 function isPairFile(name: string): boolean {
   return name.endsWith('.json') || name.endsWith('.bin')
@@ -332,6 +325,22 @@ export class WasmAppsCache {
   readonly #maxBytes: number
   readonly #now: () => number
   readonly #warn: (message: string) => void
+  /**
+   * 内存里的占用/LRU 索引（AUDIT-2026-12-08 H-2）：键 = 记录标识（成对文件去掉扩展名，
+   * 其它文件 = 自身路径）。修前每次 `put` 都递归扫描整棵缓存树（串行 stat）求总量，
+   * 1000 条时单次 put ~82 ms；现在只在首次需要时扫一遍盘，之后增量维护。
+   * `null` = 尚未从盘上建立。
+   */
+  #index: Map<string, IndexRecord> | null = null
+  #total = 0
+  #indexing: Promise<void> | null = null
+  /**
+   * 清理代际（AUDIT-2026-12-08 H-9）：`clearAll`/`clearApp` **同步**递增它，在途 `put`
+   * 在每个落盘步骤之后比对；变了 ⇒ 撤销自己写下的文件。修前登出清缓存时，卡在
+   * `ensureDir` 上的 put 会在清空之后重建目录并落盘上一用户的内容。
+   * 粒度是全局的：清一个应用也会作废别的应用的在途写入 —— 代价只是一次 miss。
+   */
+  #generation = 0
 
   constructor(options: WasmAppsCacheOptions) {
     this.#root = options.root
@@ -359,7 +368,7 @@ export class WasmAppsCache {
     const entry = await this.#read(scope, appId, version, path)
     if (entry === null) return null
     // 命中即「最近使用」（best-effort：刷新失败不影响返回内容）。
-    await utimes(entry.bodyPath, new Date(this.#now()), new Date(this.#now())).catch(() => undefined)
+    await this.#touch(entry.bodyPath)
     return {
       status: entry.meta.status,
       headers: { ...securityHeaders(), ...entry.meta.headers },
@@ -387,13 +396,39 @@ export class WasmAppsCache {
       this.#warn(`wasm-apps-cache: 键形态非法，拒绝落盘（${describe(scope, entry.appId, entry.version, entry.path)}）`)
       return
     }
+    const generation = this.#generation
+    const voided = (): boolean => generation !== this.#generation
     try {
+      await this.#ensureIndex()
       await ensureDir(files.dir)
+      if (voided()) return
       // 先 body 后 meta：meta 的 rename 是这一条记录的提交点，读路径看不到半条。
       await replaceFile(files.body, body)
-      await replaceFile(files.meta, JSON.stringify(metaOf(entry)))
-      await utimes(files.meta, new Date(this.#now()), new Date(this.#now())).catch(() => undefined)
-      await this.#evict(files.meta)
+      if (voided()) {
+        await rm(files.body, { force: true }).catch(() => undefined)
+        return
+      }
+      const metaText = JSON.stringify(metaOf(entry))
+      await replaceFile(files.meta, metaText)
+      // 提交之后再比一次：清理若在提交前递增了代际，它的 rm 可能早于我们的 rename，
+      // 由这里撤销；若在这次比对之后才递增，它自己的 rm 会删掉这条记录。
+      if (voided()) {
+        await rm(files.meta, { force: true }).catch(() => undefined)
+        await rm(files.body, { force: true }).catch(() => undefined)
+        return
+      }
+      const stamp = new Date(this.#now())
+      // meta 与 body 都钉到同一时钟：重启后从盘上重建索引时按 mtime 判新旧，
+      // body 留着 writeFile 的墙钟会让刚写的与很久前写的同序。
+      await utimes(files.meta, stamp, stamp).catch(() => undefined)
+      await utimes(files.body, stamp, stamp).catch(() => undefined)
+      const key = recordKey(files.meta)
+      this.#record(key, {
+        files: [files.meta, files.body],
+        bytes: body.byteLength + Buffer.byteLength(metaText),
+        mtimeMs: stamp.getTime(),
+      })
+      await this.#evict(key)
     } catch (error) {
       // 缓存写失败不是应用的错：记 warning 并放行（下一次读就是 miss）。
       this.#warn(`wasm-apps-cache: 写入失败（${String(error)}）`)
@@ -416,12 +451,17 @@ export class WasmAppsCache {
   ): Promise<CacheConditionalResult> {
     if (ifNoneMatch === undefined) return 'miss'
     if (!this.isStaticSubresource(path, {})) return 'miss'
-    const entry = await this.#read(scope, appId, version, path)
-    if (entry === null) return 'miss'
-    const etag = headerValue(entry.meta.headers, 'etag')
+    const files = this.#files(scope, appId, version, path)
+    if (files === null) return 'miss'
+    // AUDIT-2026-12-08 H-7：比较 ETag 只需要 meta；body 只确认存在（stat），不读进内存。
+    const meta = await this.#readMeta(files.meta)
+    if (meta === null) return 'miss'
+    const etag = headerValue(meta.headers, 'etag')
     if (etag === undefined) return 'miss'
     if (normalizeETag(etag) !== normalizeETag(ifNoneMatch)) return 'miss'
-    await utimes(entry.bodyPath, new Date(this.#now()), new Date(this.#now())).catch(() => undefined)
+    const present = await stat(files.body).then(info => info.isFile(), () => false)
+    if (!present) return 'miss'
+    await this.#touch(files.body)
     return { status: 304 }
   }
 
@@ -436,14 +476,27 @@ export class WasmAppsCache {
     const user = safeSegment(scope.userHash)
     const app = safeSegment(appId)
     if (server === null || user === null || app === null) return
-    await rm(join(this.#root, segmentHash(server), segmentHash(user), segmentHash(app)), {
+    this.#generation += 1
+    const dir = join(this.#root, segmentHash(server), segmentHash(user), segmentHash(app))
+    await rm(dir, {
       recursive: true,
       force: true,
     }).catch((error: unknown) => this.#warn(`wasm-apps-cache: 清理应用缓存失败（${String(error)}）`))
+    if (this.#index !== null) {
+      const prefix = `${dir}${sep}`
+      for (const [key, record] of this.#index) {
+        if (!key.startsWith(prefix)) continue
+        this.#index.delete(key)
+        this.#total -= record.bytes
+      }
+    }
   }
 
   /** 登出/切账号/切渠道 ⇒ 清空整个缓存根（并保证根目录仍以 0700 存在）。 */
   async clearAll(): Promise<void> {
+    this.#generation += 1
+    this.#index = new Map()
+    this.#total = 0
     try {
       await rm(this.#root, { recursive: true, force: true })
       await ensureDir(this.#root)
@@ -527,25 +580,8 @@ export class WasmAppsCache {
   ): Promise<{ meta: CacheMeta, body: Uint8Array, bodyPath: string } | null> {
     const files = this.#files(scope, appId, version, path)
     if (files === null) return null
-    let raw: string
-    try {
-      raw = await readFile(files.meta, 'utf8')
-    } catch {
-      // 未命中（ENOENT）是最常见路径，不打 warning。
-      return null
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(raw)
-    } catch (error) {
-      this.#warn(`wasm-apps-cache: 元数据不是合法 JSON，按 miss 处理（${files.meta}，${String(error)}）`)
-      return null
-    }
-    const meta = readMeta(parsed)
-    if (meta === null) {
-      this.#warn(`wasm-apps-cache: 元数据缺字段，按 miss 处理（${files.meta}）`)
-      return null
-    }
+    const meta = await this.#readMeta(files.meta)
+    if (meta === null) return null
     let body: Uint8Array
     try {
       body = await readFile(files.body)
@@ -556,50 +592,125 @@ export class WasmAppsCache {
     return { meta, body, bodyPath: files.body }
   }
 
+  /** 读一份元数据（缺失 ⇒ `null`；损坏 ⇒ `null` + warn）。 */
+  async #readMeta(path: string): Promise<CacheMeta | null> {
+    let raw: string
+    try {
+      raw = await readFile(path, 'utf8')
+    } catch {
+      // 未命中（ENOENT）是最常见路径，不打 warning。
+      return null
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch (error) {
+      this.#warn(`wasm-apps-cache: 元数据不是合法 JSON，按 miss 处理（${path}，${String(error)}）`)
+      return null
+    }
+    const meta = readMeta(parsed)
+    if (meta === null) {
+      this.#warn(`wasm-apps-cache: 元数据缺字段，按 miss 处理（${path}）`)
+      return null
+    }
+    return meta
+  }
+
+  /** 命中 ⇒ 刷新 body 的 mtime（跨重启的 LRU 依据）与内存索引里的新旧。 */
+  async #touch(bodyPath: string): Promise<void> {
+    const stamp = new Date(this.#now())
+    const record = this.#index?.get(recordKey(bodyPath))
+    if (record !== undefined) record.mtimeMs = stamp.getTime()
+    await utimes(bodyPath, stamp, stamp).catch(() => undefined)
+  }
+
+  /** 写入/覆盖索引里的一条记录（覆盖时先扣掉旧占用）。 */
+  #record(key: string, record: IndexRecord): void {
+    if (this.#index === null) return
+    const previous = this.#index.get(key)
+    if (previous !== undefined) this.#total -= previous.bytes
+    this.#index.set(key, record)
+    this.#total += record.bytes
+  }
+
+  /**
+   * 首次需要时从盘上建立索引（跨实例/重启后已有的记录照样计入容量）。
+   *
+   * 扫描期间若发生清理（代际变了），扫描结果作废并重扫 —— 否则会把刚被删掉的文件
+   * 记进索引，之后的总量永远偏大。`clearAll` 直接把索引置为空表，循环随之结束。
+   */
+  async #ensureIndex(): Promise<void> {
+    while (this.#index === null) {
+      if (this.#indexing === null) {
+        const generation = this.#generation
+        this.#indexing = (async () => {
+          const files: CacheFile[] = []
+          await collectFiles(this.#root, files)
+          if (generation !== this.#generation || this.#index !== null) return
+          const index = new Map<string, IndexRecord>()
+          let total = 0
+          for (const file of files) {
+            const key = isPairFile(file.name) ? recordKey(file.path) : file.path
+            const record = index.get(key)
+            if (record === undefined) {
+              index.set(key, { files: [file.path], bytes: file.bytes, mtimeMs: file.mtimeMs })
+            } else {
+              record.files.push(file.path)
+              record.bytes += file.bytes
+              // 判新旧用 meta/body 的较新 mtime（写入与命中都会刷新 body）。
+              record.mtimeMs = Math.max(record.mtimeMs, file.mtimeMs)
+            }
+            total += file.bytes
+          }
+          this.#index = index
+          this.#total = total
+        })().finally(() => { this.#indexing = null })
+      }
+      await this.#indexing
+    }
+  }
+
   /**
    * 超容量 ⇒ 按 mtime 从最旧开始淘汰，直到放得下（或只剩刚写的那一条）。
    *
    * 淘汰单位是**一条记录**：只删 meta 会把 `.bin` 留成看不见的永久占用，只删 body
-   * 会留下一条读不出来的 meta（两者都踩过）。同一条记录内的文件一起收集、一起删、
-   * 一起计费 —— 判新旧用 meta/body 的较新 mtime（写入与命中都会刷新 body）。
+   * 会留下一条读不出来的 meta（两者都踩过）。同一条记录内的文件一起删、一起计费。
+   * 新旧来自内存索引（H-2），不再每次扫盘。
    */
   async #evict(keep: string): Promise<void> {
-    const files: CacheFile[] = []
-    await collectFiles(this.#root, files)
-    let total = files.reduce((sum, file) => sum + file.bytes, 0)
-    if (total <= this.#maxBytes) return
-
-    // 分组：成对文件归到同一组（键 = 记录标识），其它文件各自成组。
-    const groups = new Map<string, CacheFile[]>()
-    for (const file of files) {
-      const key = isPairFile(file.name) ? siblingPath(file.path) : file.path
-      const group = groups.get(key)
-      if (group === undefined) groups.set(key, [file])
-      else group.push(file)
+    const index = this.#index
+    if (index === null || this.#total <= this.#maxBytes) return
+    const ordered = [...index.entries()]
+      .sort(([leftKey, left], [rightKey, right]) => left.mtimeMs - right.mtimeMs || (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0))
+    for (const [key, record] of ordered) {
+      if (this.#total <= this.#maxBytes) break
+      // 刚写的那一条永不淘汰（否则超限的单条响应会先把缓存清空、再因为超限不落盘，
+      // 等于白白丢光别人的缓存）。
+      if (key === keep) continue
+      // 先摘索引再删盘：并发的另一次淘汰不会把同一条记录扣两次。
+      if (index.get(key) !== record) continue
+      index.delete(key)
+      this.#total -= record.bytes
+      for (const path of record.files) await rm(path, { force: true }).catch(() => undefined)
     }
-    const ordered = [...groups.entries()]
-      .map(([key, group]) => ({
-        key,
-        group,
-        bytes: group.reduce((sum, file) => sum + file.bytes, 0),
-        mtimeMs: Math.max(...group.map((file) => file.mtimeMs)),
-      }))
-      .sort((left, right) => left.mtimeMs - right.mtimeMs || left.key.localeCompare(right.key))
-
-    for (const candidate of ordered) {
-      if (total <= this.#maxBytes) break
-      // 刚写的那一条永不淘汰：它的 body 是 `keep` 的兄弟文件（否则超限的单条响应
-      // 会先把缓存清空、再因为超限不落盘，等于白白丢光别人的缓存）。
-      if (candidate.group.some((file) => file.path === keep || file.path === siblingPath(keep))) continue
-      for (const file of candidate.group) {
-        const removed = await rm(file.path, { force: true }).then(() => true, () => false)
-        if (removed) total -= file.bytes
-      }
-    }
-    if (total > this.#maxBytes) {
-      this.#warn(`wasm-apps-cache: 淘汰后仍超容量（${total} > ${this.#maxBytes}）`)
+    if (this.#total > this.#maxBytes) {
+      this.#warn(`wasm-apps-cache: 淘汰后仍超容量（${this.#total} > ${this.#maxBytes}）`)
     }
   }
+}
+
+/** 内存索引里的一条记录。 */
+interface IndexRecord {
+  files: string[]
+  bytes: number
+  mtimeMs: number
+}
+
+/** 成对文件的记录标识（去掉 `.json`/`.bin` 扩展名）。 */
+function recordKey(path: string): string {
+  if (path.endsWith('.json')) return path.slice(0, -'.json'.length)
+  if (path.endsWith('.bin')) return path.slice(0, -'.bin'.length)
+  return path
 }
 
 /** 落盘元数据（响应体在旁边的 `.bin` 里）。 */

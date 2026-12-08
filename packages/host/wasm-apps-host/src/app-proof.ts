@@ -57,12 +57,21 @@ import { join } from 'node:path'
 // 原子替换走上游 `@deepseek-ai/dsh-atomic-write`（2026-09-20 W6/W7 切换，见设计总纲 §16.1）：
 // 包内不再有本地助手；权限位由调用点逐处声明（上游 API 的 mode 必填就是这个用意）。
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { abortable } from './deadline.ts'
 
 /** 平台签发端点（§23.1 冻结路径）。 */
 export const APP_PROOF_PATH = '/api/client/v2/apps/wasm/proof'
 
 /** 携带 proof 的请求头（§20.1/§23.1 冻结；`open` 与 `request` 都带）。 */
 export const APP_PROOF_HEADER = 'X-ZeoKeel-App-Proof'
+
+/**
+ * 单次签发的截止期限（AUDIT-2026-12-08 P1-3）。
+ *
+ * 签发挂住（网络黑洞/网关不回包）时，单飞 `inFlight` 会让该应用后续所有请求一起等；
+ * 必须明显小于请求面预算（75 s），否则 proof 一挂就把整次请求耗光。
+ */
+export const APP_PROOF_ISSUE_TIMEOUT_MS = 15_000
 
 /** 安装密钥文件的默认文件名（落在 userData 下，**不是** proof）。 */
 export const INSTALL_KEY_FILE = 'wasm-apps-install-key.json'
@@ -353,6 +362,8 @@ export interface AppProofProviderDeps {
   now?: (() => number) | undefined
   /** 可注入随机源（测试用）。 */
   randomNonce?: (() => string) | undefined
+  /** 单次签发的截止期限（毫秒）；缺省 {@link APP_PROOF_ISSUE_TIMEOUT_MS}。 */
+  issueTimeoutMs?: number | undefined
 }
 
 /** proof 提供者：惰性签发 + 内存缓存 + 失效重签。 */
@@ -411,6 +422,7 @@ export function createAppProofProvider(deps: AppProofProviderDeps): AppProofProv
   const now = deps.now ?? ((): number => Date.now())
   const warn = deps.warn ?? ((): void => {})
   const nonce = deps.randomNonce ?? ((): string => randomBytes(32).toString('hex'))
+  const issueTimeoutMs = deps.issueTimeoutMs ?? APP_PROOF_ISSUE_TIMEOUT_MS
   /**
    * 内存里的 current proof，**按 app_id 分格**（**只有内存**，§20.1：不落盘）。
    *
@@ -485,9 +497,13 @@ export function createAppProofProvider(deps: AppProofProviderDeps): AppProofProv
       signature,
       app_id: appId,
     }
+    // P1-3：签发有自己的截止期限，覆盖到响应体读完；不依赖适配器是否尊重 signal。
+    const deadline = AbortSignal.timeout(issueTimeoutMs)
+    const deadlineMessage = `app proof issuance timed out (${String(issueTimeoutMs)}ms)`
     let response: Response
+    let decoded: unknown
     try {
-      response = await deps.fetch(`${session.serverURL.replace(/\/+$/u, '')}${APP_PROOF_PATH}`, {
+      response = await abortable(deps.fetch(`${session.serverURL.replace(/\/+$/u, '')}${APP_PROOF_PATH}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -495,19 +511,21 @@ export function createAppProofProvider(deps: AppProofProviderDeps): AppProofProv
           Authorization: `Bearer ${session.token}`,
         },
         body: JSON.stringify(request),
-      })
+        signal: deadline,
+      }), deadline, deadlineMessage)
+      if (!response.ok) {
+        // 只记状态码：响应体可能带服务端诊断，但这里**不记录**任何 token/proof。
+        // 400 是最常见的一种（body 形状与 `appProofIssue` 的解码结构体不一致）——
+        // 这条 warn 是那次漂移唯一的现场，别把它降级成 debug。
+        warn(`zeokeel-wasm-apps-host: the platform refused to issue an app proof (${String(response.status)})`)
+        return null
+      }
+      decoded = await abortable(response.json().catch(() => undefined) as Promise<unknown>, deadline, deadlineMessage)
     } catch (cause) {
       warn(`zeokeel-wasm-apps-host: requesting an app proof failed (${cause instanceof Error ? cause.message : String(cause)})`)
       return null
     }
-    if (!response.ok) {
-      // 只记状态码：响应体可能带服务端诊断，但这里**不记录**任何 token/proof。
-      // 400 是最常见的一种（body 形状与 `appProofIssue` 的解码结构体不一致）——
-      // 这条 warn 是那次漂移唯一的现场，别把它降级成 debug。
-      warn(`zeokeel-wasm-apps-host: the platform refused to issue an app proof (${String(response.status)})`)
-      return null
-    }
-    const parsed = parseProofResponse(await response.json().catch(() => undefined), instant)
+    const parsed = parseProofResponse(decoded, instant)
     if (parsed === null) {
       warn('zeokeel-wasm-apps-host: the app proof response was malformed')
       return null

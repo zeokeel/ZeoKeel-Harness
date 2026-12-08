@@ -172,6 +172,11 @@ export const AI_ROWS_CONSENT_BODY_MAX_BYTES = 4 * 1024
 export const CLIENT_UPLOAD_TIMEOUT_MS = 90_000
 /** 服务端 `http.Server.ReadTimeout`（§4.2）：60 s。仅用于断言序关系，客户端不消费。 */
 export const SERVER_READ_TIMEOUT_MS = 60_000
+/**
+ * 网关 JSON 响应的本地上限（AUDIT-2026-12-08 H-3）：目录/自省/上传会话等都是小 JSON，
+ * 16 MiB 远在其上；超限按传输失败处理（不把无限流式的体缓冲进主进程）。
+ */
+export const GATEWAY_RESPONSE_MAX_BYTES = 16 * 1024 * 1024
 /** 分片上传的单片上限（§4.2）：8 MiB；同时是"超过它就切分"的阈值。 */
 export const UPLOAD_CHUNK_MAX_BYTES = 8 * 1024 * 1024
 /**
@@ -589,7 +594,7 @@ async function gatewayRequest(
   const forward = (): void => { controller.abort() }
   signal?.addEventListener('abort', forward, { once: true })
   try {
-    return await gatewayFetch(`${normalizeServerURL(session.serverURL)}${path}`, {
+    const upstream = await gatewayFetch(`${normalizeServerURL(session.serverURL)}${path}`, {
       method: init.method ?? 'GET',
       headers: {
         ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
@@ -599,10 +604,78 @@ async function gatewayRequest(
       ...(init.body === undefined ? {} : { body: init.body }),
       signal: controller.signal,
     })
+    // AUDIT-2026-12-08 H-3：预算与取消延续到**响应体读完**，且有上限。修前计时器在
+    // 响应头到达时就被清掉，之后调用方的 `text()`/`json()` 不受约束也不可取消：上游回完
+    // 头就挂住时工具调用永远等下去，无限流式的体会被整个缓冲进主进程。这里在预算内把体
+    // 读成字节，交回一个已缓冲的 Response（调用方的读取面不变）。
+    const bytes = await readBodyCapped(upstream, controller.signal, GATEWAY_RESPONSE_MAX_BYTES)
+    const empty = bytes.byteLength === 0 || upstream.status === 204 || upstream.status === 304
+    return new Response(empty ? null : bytes, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: upstream.headers,
+    })
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', forward)
   }
+}
+
+/**
+ * 在 signal 约束下把响应体读成字节；超过 `limit` ⇒ 取消流并抛错。
+ *
+ * 不依赖 fetch 实现是否把 signal 传到体流上：abort 时主动 `cancel()` 读取器，
+ * 让挂起的 `read()` 立刻结束。
+ * @param response - 上游响应。
+ * @param signal - 预算/取消信号。
+ * @param limit - 字节上限。
+ * @returns 完整响应体。
+ */
+async function readBodyCapped(response: Response, signal: AbortSignal, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+  if (response.body === null) return new Uint8Array(0)
+  const reader = response.body.getReader()
+  const abortError = (): Error => {
+    const error = new Error('the gateway response body read was aborted (budget exceeded or cancelled)')
+    error.name = 'AbortError'
+    return error
+  }
+  let aborted = signal.aborted
+  const onAbort = (): void => {
+    aborted = true
+    reader.cancel(abortError()).catch(() => {})
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    if (aborted) {
+      await reader.cancel(abortError()).catch(() => {})
+      throw abortError()
+    }
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (aborted) throw abortError()
+      if (done) break
+      total += value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`the gateway response exceeds ${String(limit)} bytes`)
+      }
+      chunks.push(value)
+    }
+  } catch (cause) {
+    if (aborted) throw abortError()
+    throw cause
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 /**

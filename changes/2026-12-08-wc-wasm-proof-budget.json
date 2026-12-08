@@ -1,0 +1,39 @@
+{
+  "id": "2026-12-08-wc-wasm-proof-budget",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 P1-3/H-1：wasm 应用请求的 proof 签发不在出站预算之内——签发挂住时 handler 永不返回，而已开始计时的 budget promise 到点 reject 无人处理，触发桌面壳 installFailLoud 让整个客户端 exit(1)；签发 fetch 无超时还会让单飞 inFlight 永久挂住该应用的所有子资源请求，open-gate 同样如此。",
+    "en": "AUDIT-2026-12-08 P1-3/H-1: wasm app proof issuance sat outside the outbound budget, so a hung issuance made the handler never answer while the already-armed budget promise rejected unhandled, letting the desktop shell's installFailLoud exit the whole client; the unbounded issuance fetch also wedged the single-flight map for every later request of that app, and the open gate had the same gap."
+  },
+  "modules": [
+    "packages/host/wasm-apps-host/src/handler.ts",
+    "packages/host/wasm-apps-host/src/app-proof.ts",
+    "packages/host/wasm-apps-host/src/open-gate.ts",
+    "packages/host/wasm-apps-host/src/deadline.ts",
+    "packages/host/wasm-apps-host/src/proof-budget.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "proof 永不返回时：handler 在预算内给出 502 budget exceeded 且不出站、open-gate 在预算内给出 unreachable、issue() 的 fetch 带 AbortSignal 且在 issueTimeoutMs 内返回 null 并释放单飞；全程 unhandledRejection 计数为 0。回退修复（git stash 三个源文件）后同一 spec 3/4 变红。",
+      "evidence": "test",
+      "command": "cd packages/host/wasm-apps-host && node_modules/.bin/vitest run src/proof-budget.spec.ts"
+    },
+    {
+      "criterion": "wasm-apps-host 单包门禁（build + 全量 vitest）通过。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-wasm-apps-host"
+    }
+  ],
+  "risk": "只影响 proof 签发与打开校验的超时路径：签发超过 15 s 视为失败（返回 null，平台会拒并给出可读错误页），正常签发路径不变。",
+  "rollback": "回退 handler.ts / app-proof.ts / open-gate.ts 并删除 deadline.ts；无数据迁移。",
+  "verification": [
+    {
+      "command": "cd packages/host/wasm-apps-host && node_modules/.bin/vitest run src/proof-budget.spec.ts",
+      "result": "修复前（git stash handler.ts/app-proof.ts/open-gate.ts）：Tests 3 failed | 1 passed (4)，handler/open-gate/issue() 均为 'hung'；修复后：Tests 4 passed (4)，unhandledRejection 计数 0。同组 app-proof/open-gate/handler spec 一并跑：Tests 78 passed (78)。"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-wasm-apps-host",
+      "result": "check-workspaces: VERDICT PASS planned=21 executed=21（✓ @zeokeel/dsh-wasm-apps-host；21 通过、0 失败、0 跳过）"
+    }
+  ]
+}

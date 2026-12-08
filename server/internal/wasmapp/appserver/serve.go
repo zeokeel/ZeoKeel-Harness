@@ -160,9 +160,15 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// "资源加载失败"属于平台故障，必须 fail-loud 500 —— 绝不能因为读不到配置就按匿名放行
 	// （那会把要求登录的应用意外开放）。
 	key := moduleKey{AppID: appID, Version: rel.Version, ReleaseID: rel.ID}
+	// coldFull 是本请求冷加载资源集时读到的整份制品（命中缓存则为 nil）。
+	// 同一次冷启动接着要编译模块时直接复用它（AUDIT-2026-12-08 W-6：修前编译 loader
+	// 再从 PG 读一遍 ≤32 MiB 的 archive，而且两次读都在容量为 1 的 compileSem 内串行）。
+	var coldFull *serverstore.WasmRelease
 	entry, releaseEntry, aerr := s.modules.acquireSet(r.Context(), key,
 		func(cctx context.Context) (*assets.Set, *apperr.Error) {
-			return s.loadReleaseAssets(cctx, appID, rel)
+			set, full, lerr := s.loadReleaseAssets(cctx, appID, rel)
+			coldFull = full
+			return set, lerr
 		})
 	if aerr != nil {
 		s.logf("appserver: 随包资源加载失败 app=%s release=%d: %v", appID, rel.ID, aerr)
@@ -242,7 +248,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	}
 
 	// ===== ⑧ 交给 wasm（§6.1 ⑤）=====
-	s.serveWasm(w, r, appID, rel, cfg, entry.set, user, sessionKey)
+	s.serveWasm(w, r, appID, rel, coldFull, cfg, entry.set, user, sessionKey)
 }
 
 // loadReleaseAssets 冷加载一个版本的随包资源集（读制品字节 → 抽自定义段 → 构造）。
@@ -254,27 +260,29 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 // 落盘只是把同一份内容抄一份到宿主盘上，代价是"两份权威 + 两处实现 + 一条磁盘攻击面"。
 // 配置从**库内** `config_json` 注入（保留资源名 `zeokeel.app.json`，仍然永不直出），
 // 因此宿主判准入与应用 `assets.read` 读到的是同一份。
+//
+// 第二个返回值是读到的整份制品（带字节），供同一请求随后的冷编译复用（W-6）。
 func (s *Server) loadReleaseAssets(ctx context.Context, appID string,
-	rel *serverstore.WasmRelease) (*assets.Set, *apperr.Error) {
+	rel *serverstore.WasmRelease) (*assets.Set, *serverstore.WasmRelease, *apperr.Error) {
 
 	full, aerr := s.loadReleaseWasm(ctx, rel)
 	if aerr != nil {
-		return nil, aerr
+		return nil, nil, aerr
 	}
 	sections, err := wasmmod.ExtractCustomSections(full.Wasm)
 	if err != nil {
 		// 发布期已校验过模块结构；这里失败属于平台状态异常（字节被换/被截断）。
 		s.logf("appserver: 解析随包资源失败 app=%s release=%d: %v", appID, full.ID, err)
-		return nil, apperr.New(apperr.CodeInternal, "随包资源解析失败（平台故障）").
+		return nil, nil, apperr.New(apperr.CodeInternal, "随包资源解析失败（平台故障）").
 			WithCause(err).
 			WithHint("随包资源来自 wasm 的自定义段；这里解析失败说明制品字节异常，请联系平台管理员")
 	}
 	set, aerr := assets.Build(appID, strconv.FormatInt(full.ID, 10), sections, []byte(full.ConfigJSON))
 	if aerr != nil {
 		s.logf("appserver: 随包资源集构造失败 app=%s release=%d: %v", appID, full.ID, aerr)
-		return nil, aerr
+		return nil, nil, aerr
 	}
-	return set, nil
+	return set, full, nil
 }
 
 // loadAppConfig 解析 `zeokeel.app.json`（§4.2 / R25）。
@@ -339,8 +347,9 @@ func (s *Server) requestBudgets() runtime.InstanceLimits {
 	}
 }
 
+// coldFull 非 nil = 本请求刚冷加载过资源集、手里已有整份制品，编译时直接用它（W-6）。
 func (s *Server) serveWasm(w http.ResponseWriter, r *http.Request, appID string,
-	rel *serverstore.WasmRelease, cfg appcfg.Config, set *assets.Set, user *abi.User, sessionKey string) {
+	rel, coldFull *serverstore.WasmRelease, cfg appcfg.Config, set *assets.Set, user *abi.User, sessionKey string) {
 
 	// ===== 应用日志（§5.1）=====
 	// 每请求一个 logbuf（它的限额语义唯一实现在那个包），请求结束后由 flushAppLogs
@@ -394,7 +403,11 @@ func (s *Server) serveWasm(w http.ResponseWriter, r *http.Request, appID string,
 	//（P0-3）。命中时既不查 archive，也不碰 loadReleaseWasm。
 	key := moduleKey{AppID: appID, Version: rel.Version, ReleaseID: rel.ID}
 	mod, release, aerr := s.modules.acquire(ctx, key, func(cctx context.Context) (compiledResult, *apperr.Error) {
-		full, lerr := s.loadReleaseWasm(cctx, rel)
+		src := rel
+		if coldFull != nil {
+			src = coldFull // loadReleaseWasm 见到已带字节的版本对象即直接返回，不再查库
+		}
+		full, lerr := s.loadReleaseWasm(cctx, src)
 		if lerr != nil {
 			return compiledResult{}, lerr
 		}

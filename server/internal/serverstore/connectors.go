@@ -159,11 +159,6 @@ var (
 		"cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
 		"python", "perl", "ruby", "node", "nodejs", "php", "lua", "tclsh", "osascript",
 	}
-	// connectorMetadataHosts: 按名字指向云元数据服务的常见主机名。
-	connectorMetadataHosts = map[string]bool{
-		"metadata": true, "metadata.google.internal": true, "metadata.goog": true,
-		"instance-data": true, "instance-data.ec2.internal": true,
-	}
 )
 
 // connectorEnvKeyAllowed: 与客户端 isDeniedEnvKey 同规则(Windows 环境变量名
@@ -381,96 +376,6 @@ func validateConnectorCredentialFields(probe map[string]any) error {
 	return nil
 }
 
-// connectorBlockedNetworks / connectorLoopbackNetworks 是客户端唯一策略源
-// packages/host/connectors/src/outbound.ts 的 buildBlockedList() /
-// buildLoopbackList() 的**逐条镜像**(顺序保持一致,便于人工对拍)。
-//
-// 2026-09-13 N5(第三轮独立复核 §3.3,P2):此前 Go 侧用 net.IP 的
-// IsPrivate/IsLinkLocal*/IsMulticast/IsUnspecified 拼规则,覆盖面比客户端窄
-// 一大截 —— CGNAT 100.64/10、0.0.0.0/8、192.0.0.0/24、192.0.2.0/24(文档段)、
-// 198.18/15(基准测试)、198.51.100/24、203.0.113/24、240/4、NAT64
-// 64:ff9b::/96、100::/64、2001:db8::/32 全部漏判。服务端比客户端宽 ⇒ 管理端
-// 能保存、客户端静默丢弃(「保存成功但连接器消失」)。
-//
-// 现在改为镜像表 + 语义判据(见 connectorBlockedIP);防漂移守卫
-// TestConnectorBlockedNetworksMatchClientOutbound 直接解析 outbound.ts 的
-// 段清单逐条比对,任一侧增删段而不同步即失败。
-var (
-	connectorBlockedNetworks = []string{
-		"0.0.0.0/8",      // 未指定/本网
-		"10.0.0.0/8",     // 私网
-		"100.64.0.0/10",  // CGNAT(RFC 6598)
-		"169.254.0.0/16", // 链路本地/云元数据
-		"172.16.0.0/12",  // 私网
-		"192.0.0.0/24",   // IETF 协议分配
-		"192.0.2.0/24",   // 文档段 TEST-NET-1
-		"192.168.0.0/16", // 私网
-		"198.18.0.0/15",  // 基准测试
-		"198.51.100.0/24",
-		"203.0.113.0/24", // 文档段 TEST-NET-3
-		"224.0.0.0/4",    // 组播
-		"240.0.0.0/4",    // 保留/广播
-		"::/128",         // IPv6 未指定
-		"2001::/32",      // Teredo(RFC 4380,内嵌服务端/客户端 IPv4)
-		"2002::/16",      // 6to4(RFC 3056,内嵌网关 IPv4;RFC 7526 弃用)
-		"64:ff9b::/96",   // NAT64
-		"64:ff9b:1::/48", // local-use NAT64(RFC 8215),上面 64:ff9b::/96 的私有兄弟
-		"100::/64",       // 丢弃前缀
-		"2001:db8::/32",  // 文档段
-		"fc00::/7",       // 唯一本地
-		"fe80::/10",      // 链路本地
-		"fec0::/10",      // 站点本地(RFC 3879 弃用),fc00::/7 的定址祖先
-		"ff00::/8",       // 组播
-	}
-	connectorLoopbackNetworks = []string{
-		"127.0.0.0/8",
-		"::1/128",
-	}
-	connectorBlockedIPNets  = connectorMustParseCIDRs(connectorBlockedNetworks)
-	connectorLoopbackIPNets = connectorMustParseCIDRs(connectorLoopbackNetworks)
-)
-
-// connectorMustParseCIDRs 解析镜像表(常量,解析失败即编程错误 → panic)。
-func connectorMustParseCIDRs(cidrs []string) []*net.IPNet {
-	out := make([]*net.IPNet, 0, len(cidrs))
-	for _, c := range cidrs {
-		_, n, err := net.ParseCIDR(c)
-		if err != nil {
-			panic("serverstore: 非法出站策略镜像网段 " + c + ": " + err.Error())
-		}
-		out = append(out, n)
-	}
-	return out
-}
-
-// connectorIPInAny 判定 IP 是否落在任一网段。net.IPNet.Contains 会先用
-// To4() 归一(v4-mapped `::ffff:10.0.0.1` 因此按 10/8 命中,与客户端显式
-// 重查 IPv4-mapped 的语义一致)。
-func connectorIPInAny(ip net.IP, nets []*net.IPNet) bool {
-	for _, n := range nets {
-		if n.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
-
-// connectorIPIsLoopback:回环单独一张表(策略允许「回环 http」,见
-// connectorURLAllowed),与客户端 LOOPBACK_ADDRESSES 同口径。
-func connectorIPIsLoopback(ip net.IP) bool {
-	return connectorIPInAny(ip, connectorLoopbackIPNets)
-}
-
-// connectorBlockedIP: 非公网字面地址(私网/链路本地/元数据/多播/保留)。
-// 回环单独处理:策略允许"回环 http"(本地开发),故这里不拦回环。
-// 段清单与客户端 buildBlockedList() 逐条一致(见上)。
-func connectorBlockedIP(ip net.IP) bool {
-	if connectorIPIsLoopback(ip) {
-		return false
-	}
-	return connectorIPInAny(ip, connectorBlockedIPNets)
-}
-
 // connectorURLPreprocess 抹平"WHATWG 解析器与 Go url.Parse 的输入预处理差异"
 // (P2,审计 r5 §3)。客户端用 `new URL()`,它在解析前做三件事,Go 都不做:
 //
@@ -481,7 +386,7 @@ func connectorBlockedIP(ip net.IP) bool {
 //  3. http/https 属 **special scheme**:`\` 一律按 `/` 解析 ⇒
 //     `https://example.com\@10.0.0.1/mcp` 客户端看到的主机是 example.com
 //     (路径是 /@10.0.0.1/mcp),Go 的 url.Parse 会把 `\@` 当 userinfo 分隔,
-//     得到主机 10.0.0.1 → 判定为内网拒绝(方向安全,但与客户端行为不一致)。
+//     得到主机 10.0.0.1(与客户端看到的主机不一致)。
 //
 // 三步都只是**输入归一**,不改变判定强度:归一后 Go 与客户端看到同一个主机。
 func connectorURLPreprocess(raw string) string {
@@ -500,7 +405,7 @@ func connectorURLPreprocess(raw string) string {
 // 集合是**实测**出来的(对真客户端 `new URL()` 逐码位验证):
 //
 //	剥掉(U+00AD/U+180E/U+200B/U+2060-2064/U+206A-206F/U+FEFF)
-//	  → `https://10.0.0.1\u200B/mcp` 客户端主机 = 10.0.0.1(内网 ⇒ 拒)
+//	  → `https://10.0.0.1\u200B/mcp` 客户端主机 = 10.0.0.1
 //	**不剥**(U+200C/U+200D/U+200E/U+200F/U+202A-202E/U+2066-2069)
 //	  → 客户端 `new URL()` 直接抛错(Invalid URL)
 //
@@ -582,19 +487,38 @@ func isASCIIHost(s string) bool {
 // 只用于**域名形态**(IPv6 字面量含 ':',单独走 net.ParseIP)。
 const connectorForbiddenHostChars = "\x00 #/:<>?@[\\]^|"
 
-// connectorURLAllowed: 出站策略的 Go 侧镜像(https,或回环 http;
-// 拒绝私网/链路本地/元数据/保留段)。与客户端 assertOutboundUrlAllowed 同规则。
+// connectorURLAllowed: 客户端出站策略 assertOutboundUrlAllowed
+// (packages/host/connectors/src/outbound.ts)的 Go 侧镜像。
+//
+// 策略(2026-12-08 负责人决定):"agent 是员工的分身,员工能访问的网络,连接器
+// 就能访问"。连接器常部署在内网 IP / 回环 / 单标签内网名、且常是明文 http 的 MCP
+// 服务与身份提供方上;此前的地址分类策略(https-only 但回环 http 例外、拒私网/
+// 回环/链路本地/CGNAT/保留段/元数据主机名)恰好挡住了这些部署,客户端已删除,
+// 服务端镜像同步删除。连接器端点的访问控制由**目录本身**承担(管理员决定存在
+// 哪些定义),不是 URL 地址分类。服务端从不连接这些 URL,本函数只校验格式。
+//
+// 仍然拒绝的(与客户端同口径):
+//   - 解析失败 / 空主机;非 http(s) scheme;
+//   - userinfo(`user:pass@`):URL 会被回显进错误行/日志,且 Node 会把它变成
+//     `Authorization: Basic` 头;凭据只走凭据存储与 headers;
+//
+// 仍然拒绝的(**客户端无法表达**的形态:服务端放行只会造成"管理端保存成功、
+// 客户端静默丢弃"):WHATWG 预处理后的 forbidden host code point、UTS-46 子集之外
+// 的非 ASCII 主机、zone-id / 主机里的裸 '%'、"以数字结尾但不是合法 IPv4"的主机、
+// 括号里不是合法 IPv6 的字面量。
+//
+// 已登记的「服务端更严」:端口 0(见下)、IDN、主机百分号编码、`https:///x`
+// (语料见 audit_r4_url_parity_test.go / audit_r5_host_parity_test.go)。
+// 不变量:服务端可以比客户端严,永远不得比客户端宽。
 func connectorURLAllowed(raw string) bool {
 	parsed, err := url.Parse(connectorURLPreprocess(raw))
 	if err != nil || parsed.Host == "" {
 		return false
 	}
-	if parsed.User != nil || parsed.Scheme == "" {
+	if parsed.User != nil {
 		return false
 	}
-	isHTTPS := parsed.Scheme == "https"
-	isHTTP := parsed.Scheme == "http"
-	if !isHTTPS && !isHTTP {
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
 		return false
 	}
 	// 端口范围(P2,审计 r5 §3):WHATWG 对 >65535 的端口直接抛错(客户端静默
@@ -611,89 +535,49 @@ func connectorURLAllowed(raw string) bool {
 	if host == "" {
 		return false
 	}
-	// IPv6 字面量(`[::1]`、`[::ffff:10.0.0.1]`)由 net.ParseIP 校验,不做
-	// UTS-46 归一(它含 ':',而 ':' 是域名形态的 forbidden code point)。
-	if !strings.HasPrefix(parsed.Host, "[") {
-		normalized, ok := connectorHostNormalize(host)
-		if !ok {
-			return false
-		}
-		host = normalized
-		if strings.ContainsAny(host, connectorForbiddenHostChars) {
-			return false
-		}
-	}
-	// zone-id(IPv6 scope id)与主机名里的裸 '%' 一律拒绝(2026-09-13 N5):
-	//   - **真绕过**:`https://[fe80::1%25eth0]/mcp` —— net.ParseIP 遇到 `%zone`
-	//     返回 nil,不处理就会退化成"域名"被放行(链路本地地址直接可达);
-	//   - 剥掉 %zone 后它能被正确分类(链路本地/保留段 ⇒ 必拦),但**即便剥完
-	//     是公网地址也不能放行**:WHATWG URL 不支持 zone-id(客户端
-	//     `new URL()` 直接抛错,实测 `[2606:4700::1111%25eth0]` = false),
-	//     服务端放行只会造成"管理端保存成功、客户端静默丢弃"。
-	// 所以 zone-id 形态整体拒绝 —— 比"剥完放行公网"更严,且零可用性损失
-	// (客户端本来就无法表达)。
+	// zone-id(IPv6 scope id)与主机名里的裸 '%' 一律拒绝:WHATWG URL 不支持
+	// zone-id(客户端 `new URL("https://[fe80::1%25eth0]/")` 直接抛错),也不会
+	// 在主机里留下 '%'(百分号编码主机先解码;Go 侧不做解码,按"服务端更严"
+	// 拒绝 `exa%6dple.com`,已登记)。
 	if strings.ContainsRune(host, '%') {
 		return false
 	}
-	// FQDN 根点归一(2026-09-13 审计 R3):`metadata.google.internal.` / `localhost.`
-	// 与不带点的写法解析到同一目标,不归一就能绕过下面的名单;与客户端
-	// classifyHost 的 `.replace(/\.$/,'')` 同口径。
+	// IPv6 字面量(`[::1]`、`[::ffff:10.0.0.1]`):必须是合法 IPv6。不做 UTS-46
+	// 归一(它含 ':',而 ':' 是域名形态的 forbidden code point),也不剥根点 ——
+	// `[fe80::1.]` 客户端抛错,剥点后 net.ParseIP 却会接受。`[1.2.3.4]` 这类
+	// 括号里的 IPv4 WHATWG 同样拒绝(IPv6 解析器要求冒号)。
+	if strings.HasPrefix(parsed.Host, "[") {
+		return strings.ContainsRune(host, ':') && net.ParseIP(host) != nil
+	}
+	normalized, ok := connectorHostNormalize(host)
+	if !ok {
+		return false
+	}
+	host = normalized
+	if strings.ContainsAny(host, connectorForbiddenHostChars) {
+		return false
+	}
+	// FQDN 根点:WHATWG 的"以数字结尾"判定与 IPv4 解析器都先去掉**一个**尾随
+	// 空标签(`0x7f.1.` 仍按 IPv4 解析),同口径只剥一个点。
 	host = strings.TrimSuffix(host, ".")
 	if host == "" {
 		return false
 	}
-	if connectorMetadataHosts[strings.ToLower(host)] {
-		return false
-	}
-	loopback := false
-	if ip := net.ParseIP(host); ip != nil {
-		loopback = connectorIPIsLoopback(ip)
-		if connectorBlockedIP(ip) {
-			return false
-		}
-	} else if isObfuscatedIPv4(host) {
-		// url.Parse 不会把 0x7f.1 / 2130706433 / 0177.0.0.1 归一成点分十进制,
-		// 这类"看起来是 IP"的主机名一律拒绝(客户端侧 WHATWG URL 会归一)。
-		return false
-	} else if connectorLastLabelNumeric(host) {
-		// WHATWG 的"以数字结尾 ⇒ 必须是合法 IPv4"启发式(2026-09-13 N5):
-		// `1.2.3.4.5` / `example.123` / `123.456.789` 这些主机名客户端
-		// `new URL()` 直接抛错(无法表达),Go 的 url.Parse 却当普通域名放行 ——
-		// 又一个"保存成功、客户端静默丢弃"。上面已排除"能解析成 IP"与"标签
-		// 全是数字"两种情形,走到这里就是这类无法表达的主机,同口径拒绝。
-		return false
-	} else if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
-		loopback = true
-	}
-	if isHTTP && !loopback {
-		return false
+	// WHATWG 的"以数字结尾 ⇒ 必须解析成 IPv4"(2026-09-13 N5):`1.2.3.4.5` /
+	// `example.123` / `999.1.1.1` 客户端 `new URL()` 直接抛错,Go 的 url.Parse
+	// 却当普通域名放行。反过来,`0x7f.1` / `2130706433` / `0177.0.0.1` /
+	// `010.1.1.1` 是 WHATWG 合法 IPv4(归一成点分十进制),客户端放行,服务端
+	// 同样放行 —— 地址类别不再是判据,只剩"客户端能否表达"。
+	if connectorEndsInNumber(host) {
+		return connectorWHATWGIPv4Valid(host)
 	}
 	return true
 }
 
-// isObfuscatedIPv4: 主机名每个标签都是数字(十进制/0x 十六进制/0o 八进制)时,
-// 视为伪装的 IPv4 字面量。真正的 DNS 名不会全部由数字标签组成。
-func isObfuscatedIPv4(host string) bool {
-	labels := strings.Split(host, ".")
-	if len(labels) == 0 || len(labels) > 4 {
-		return false
-	}
-	for _, label := range labels {
-		if label == "" {
-			return false
-		}
-		if _, err := strconv.ParseUint(label, 0, 64); err != nil {
-			return false
-		}
-	}
-	return true
-}
-
-// connectorLastLabelNumeric: 主机名最后一个标签是否全为 ASCII 数字。
-// 与 WHATWG URL 的"以数字结尾"启发式同锚点(客户端会强制按 IPv4 解析,
-// 解析失败即整个 URL 非法);Go 的 url.Parse 不做这件事,故这里显式拒绝
-// 这类客户端无法表达的主机(见 connectorURLAllowed)。
-func connectorLastLabelNumeric(host string) bool {
+// connectorEndsInNumber: WHATWG URL 的 "ends in a number checker"(主机已剥
+// 一个尾随点):最后一个标签全为 ASCII 数字,或是 `0x`/`0X` + 零个以上十六进制
+// 数字。命中即客户端强制按 IPv4 解析,解析失败则整个 URL 非法。
+func connectorEndsInNumber(host string) bool {
 	label := host
 	if i := strings.LastIndexByte(host, '.'); i >= 0 {
 		label = host[i+1:]
@@ -701,8 +585,86 @@ func connectorLastLabelNumeric(host string) bool {
 	if label == "" {
 		return false
 	}
-	for i := 0; i < len(label); i++ {
-		if label[i] < '0' || label[i] > '9' {
+	if connectorAllDigits(label, 10) {
+		return true
+	}
+	if len(label) >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+		return label == label[:2] || connectorAllDigits(label[2:], 16)
+	}
+	return false
+}
+
+// connectorWHATWGIPv4Valid: WHATWG IPv4 解析器的判定部分(主机已剥一个尾随点):
+// 至多 4 段,每段是十进制 / `0x` 十六进制 / 前导 0 八进制;非末段 ≤255,末段
+// < 256^(5-段数)。只需要"能否解析",不需要解析结果(地址类别已不是判据)。
+func connectorWHATWGIPv4Valid(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	for i, part := range parts {
+		n, ok := connectorWHATWGIPv4Number(part)
+		if !ok {
+			return false
+		}
+		if i < len(parts)-1 {
+			if n > 255 {
+				return false
+			}
+			continue
+		}
+		if n >= uint64(1)<<(8*(5-len(parts))) {
+			return false
+		}
+	}
+	return true
+}
+
+// connectorWHATWGIPv4Number: WHATWG "IPv4 number parser"。空段非法;`0x`/`0X`
+// 前缀按十六进制(`0x` 本身 = 0);其余以 '0' 开头且长度 >1 按八进制。超过
+// 2^32 的值直接判失败(任何段都放不下,不必精确)。
+func connectorWHATWGIPv4Number(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	base := 10
+	switch {
+	case len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'):
+		s, base = s[2:], 16
+		if s == "" {
+			return 0, true
+		}
+	case len(s) >= 2 && s[0] == '0':
+		s, base = s[1:], 8
+	}
+	if !connectorAllDigits(s, base) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(s, base, 64)
+	if err != nil || n > 1<<32 {
+		return 0, false
+	}
+	return n, true
+}
+
+// connectorAllDigits: s 非空且每个字节都是 base(8/10/16)进制数字。
+func connectorAllDigits(s string, base int) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '7':
+		case c == '8' || c == '9':
+			if base < 10 {
+				return false
+			}
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			if base < 16 {
+				return false
+			}
+		default:
 			return false
 		}
 	}

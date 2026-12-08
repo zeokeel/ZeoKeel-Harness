@@ -1,0 +1,37 @@
+{
+  "id": "2026-12-08-st-usage-total-ledger",
+  "status": "verified",
+  "intent": {
+    "zh": "员工用量概览（账户卡每 10s 调一次）开 5 个事务、不带时间条件扫全部分区，且\"累计\"只读明细：保留期 DROP 过期月分区后累计金额会变小（AUDIT-2026-12-08 S-9）。",
+    "en": "The employee usage summary (polled every 10s by the account card) opened 5 transactions scanning every partition, and its all-time total read detail rows only, so the total shrank after retention dropped expired month partitions (AUDIT-2026-12-08 S-9)."
+  },
+  "modules": [
+    "server/internal/serverstore/usage.go",
+    "server/internal/serverstore/usage_summary_s9_test.go",
+    "server/internal/serverstore/audit_r12_n2_searchpath_test.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "1 月明细分区被 DROP（只剩永久月账本）、2 月明细与账本并存时，UserUsageSummary 与 UserTotalUsageCost 的累计 = 220 tokens / 7.00 元（1 月读账本、2 月读明细且不重复）；回退 usage.go 后该用例变红（110 / 4.00）。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=<dsn> go test ./internal/serverstore/ -run TestUserUsageSummaryTotalSurvivesRetentionDrop -count=1"
+    },
+    {
+      "criterion": "既有今日/昨日/月度口径与 DST 判据不回退，跨语言字段契约不变。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=<dsn> go test ./internal/serverstore/ -run 'UserUsageSummary|UserDayUsage|UserTotalUsage' -count=1 && go test ./internal/serverauth/ -run Usage -count=1"
+    }
+  ],
+  "risk": "只读查询口径变化：全历史 = 明细 ∪ 账本中该用户该月已无明细的月份。若某月明细被部分回收（回收中途失败的残留），该月以明细为准，可能比账本略小；与修前相比不会更小。",
+  "rollback": "回退 usage.go 中 userUsageSummaryAt / UserTotalUsageCost 两处即可；无迁移。",
+  "verification": [
+    {
+      "command": "cd server && PG_DSN_TEST=<dsn> go test ./internal/serverstore/ -run TestUserUsageSummaryTotalSurvivesRetentionDrop -count=1",
+      "result": "ok（真 PG 16，DB 用例 0 跳过）；回退 usage.go 后同一命令 FAIL：累计 = 110 tokens / 4.0000 元, want 220 / 7.0000"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=<dsn> go test ./internal/serverstore/ -run 'UserUsageSummary|UserDayUsage|UserTotalUsage' -count=1 && go test ./internal/serverauth/ -run Usage -count=1",
+      "result": "serverstore ok；serverauth ok"
+    }
+  ]
+}

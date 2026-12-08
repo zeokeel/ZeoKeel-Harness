@@ -502,6 +502,12 @@
       "file": "0091_client_plugins.sql",
       "bytes": 1196,
       "sha256": "dd4b1b3d6f0a586e4105f8f143efe77b2a663a662e479fedc432e6ab2d7d7a59"
+    },
+    {
+      "version": "0092",
+      "file": "0092_wasm_call_events_failed_index.sql",
+      "bytes": 747,
+      "sha256": "c8fdccdcff55665c53dd9883af9290bd78c502ce86653d22c7398fd276442de6"
     }
   ]
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,7 +24,7 @@ import (
 // 用 provider 自身的 key 调上游余额 API。MVP 支持 DeepSeek 官方
 // (GET /user/balance, 见 https://api-docs.deepseek.com/zh-cn/api/get-user-balance/);
 // 其余协议返回 supported:false(前端置灰说明), 不做推断。
-// 余额是上游账户状态:不落库、不缓存,读取时实时查询。
+// 余额是上游账户状态:不落库;进程内只做短 TTL 缓存(F-6,见 balanceCache)。
 // ---------------------------------------------------------------------------
 
 // balanceHTTPClient 余额查询客户端(测试可替换:httptest 本地地址)。
@@ -35,6 +36,49 @@ var balanceHTTPClient = &http.Client{
 	// 可让服务端带副作用地对内网地址发盲请求。ErrUseLastResponse 把 3xx
 	// 原样交回调用方(不跟随),由调用方按非 200 处理。
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// balanceCacheTTL 是余额查询结果的进程内缓存时长(AUDIT-2026-12-08 F-6)。
+// 用量总览每次改日期区间都会对每个上游查一次余额(外呼 N 次),而余额是分钟级变化的
+// 账户状态;60s 内复用上一次成功结果,`?refresh=1` 绕过缓存(手动刷新)。
+const balanceCacheTTL = 60 * time.Second
+
+type balanceCacheEntry struct {
+	available bool
+	infos     []balanceInfo
+	at        time.Time
+}
+
+// balanceCache 按 (provider id, base_url, 密钥密文) 分键:改了地址或换了 key 自然不命中。
+// 只缓存成功结果(失败要能立刻重试)。条目数受 provider 数约束,过期条目在写入时顺手清掉。
+var balanceCache = struct {
+	mu sync.Mutex
+	m  map[string]balanceCacheEntry
+}{m: map[string]balanceCacheEntry{}}
+
+func balanceCacheKey(p *serverstore.GatewayProvider) string {
+	return strconv.FormatInt(p.ID, 10) + "\x00" + p.BaseURL + "\x00" + p.APIKeyEnc
+}
+
+func balanceCacheGet(key string, now time.Time) (balanceCacheEntry, bool) {
+	balanceCache.mu.Lock()
+	defer balanceCache.mu.Unlock()
+	e, ok := balanceCache.m[key]
+	if !ok || now.Sub(e.at) >= balanceCacheTTL {
+		return balanceCacheEntry{}, false
+	}
+	return e, true
+}
+
+func balanceCachePut(key string, e balanceCacheEntry) {
+	balanceCache.mu.Lock()
+	defer balanceCache.mu.Unlock()
+	for k, v := range balanceCache.m {
+		if e.at.Sub(v.at) >= balanceCacheTTL {
+			delete(balanceCache.m, k)
+		}
+	}
+	balanceCache.m[key] = e
 }
 
 // maxBalanceBody 上限余额响应体(P3:上游异常/被投毒时不得无限读进内存)。
@@ -112,6 +156,20 @@ func providerBalance(c *gin.Context, db *sql.DB) {
 		})
 		return
 	}
+	cacheKey := balanceCacheKey(p)
+	now := time.Now()
+	if c.Query("refresh") != "1" {
+		if e, ok := balanceCacheGet(cacheKey, now); ok {
+			c.JSON(http.StatusOK, gin.H{
+				"supported":    true,
+				"is_available": e.available,
+				"infos":        e.infos,
+				"fetched_at":   e.at.Format(time.RFC3339),
+				"cached":       true,
+			})
+			return
+		}
+	}
 	available, infos, err := fetchDeepSeekBalance(p.BaseURL, key)
 	if err != nil {
 		// 上游失败:supported=true 但给出错误(前端展示"查询失败, 可重试")
@@ -124,10 +182,11 @@ func providerBalance(c *gin.Context, db *sql.DB) {
 		})
 		return
 	}
+	balanceCachePut(cacheKey, balanceCacheEntry{available: available, infos: infos, at: now})
 	c.JSON(http.StatusOK, gin.H{
 		"supported":    true,
 		"is_available": available,
 		"infos":        infos,
-		"fetched_at":   time.Now().Format(time.RFC3339),
+		"fetched_at":   now.Format(time.RFC3339),
 	})
 }

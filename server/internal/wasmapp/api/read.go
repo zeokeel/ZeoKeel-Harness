@@ -405,7 +405,7 @@ func (h *Handlers) appDBReadOnly(ctx context.Context, appID string) (db *sql.DB,
 // 表名先过平台自己的规则：sqlite_master 的内容是**应用可控**的（正常由 db.define 建，
 // 但文件可能被篡改），拼进 SQL 前必须校验；不合规的表被标成 skipped 而不是让整个
 // 自省失败 —— 一条脏表名不该让作者看不到其余的表。
-func listAppTables(ctx context.Context, db *sql.DB) ([]schemaTable, error) {
+func listAppTables(ctx context.Context, db sqlQueryer) ([]schemaTable, error) {
 	names, err := appTableNames(ctx, db)
 	if err != nil {
 		return nil, err
@@ -429,6 +429,53 @@ func listAppTables(ctx context.Context, db *sql.DB) ([]schemaTable, error) {
 		tables = append(tables, t)
 	}
 	return tables, nil
+}
+
+// sqlQueryer 是自省查询用到的最小读接口（*sql.DB 满足；用例可包一层计数）。
+type sqlQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// lookupAppTable 只自省**一张**表（列结构 + 行数），找不到时返回 nil 与表名清单
+// （最多 max 个，供错误提示）。
+//
+// 为什么不复用 listAppTables（AUDIT-2026-12-08 W-8）：数据浏览每翻一页都要定位目标表，
+// 修前走 listAppTables 对库内**每张表**做 PRAGMA + COUNT(*)，翻一页的代价随全库行数
+// 增长；而这一页只需要目标表的列类型与总行数。
+func lookupAppTable(ctx context.Context, db sqlQueryer, table string, max int) (*schemaTable, []string, error) {
+	names, err := appTableNames(ctx, db)
+	if err != nil {
+		return nil, nil, err
+	}
+	found := false
+	for _, n := range names {
+		if n == table {
+			found = true
+			break
+		}
+	}
+	if !found || !validateTableName(table) {
+		if len(names) > max {
+			names = names[:max]
+		}
+		return nil, names, nil
+	}
+	cols, err := tableColumns(ctx, db, table)
+	if err != nil {
+		return nil, nil, err
+	}
+	t := &schemaTable{Name: table, Columns: cols}
+	if n, cerr := tableRowCount(ctx, db, table); cerr == nil {
+		t.Rows = n
+	}
+	return t, nil, nil
+}
+
+// introspectContext 给自省面的单条语句套上与 appdb 同口径的硬超时（W-8：只读连接
+// 不经过 appdb 的语句预算，修前一条慢 COUNT 可以无界占住请求）。
+func introspectContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, limits.SQLStatementBudget)
 }
 
 // logicalUnderDataRoot 把宿主绝对路径渲染成"数据根之下的相对路径"（对外只暴露
@@ -487,7 +534,9 @@ func validateTableName(name string) bool {
 	return true
 }
 
-func appTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
+func appTableNames(ctx context.Context, db sqlQueryer) ([]string, error) {
+	ctx, cancel := introspectContext(ctx)
+	defer cancel()
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
@@ -505,7 +554,9 @@ func appTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
 	return out, rows.Err()
 }
 
-func tableColumns(ctx context.Context, db *sql.DB, table string) ([]schemaCol, error) {
+func tableColumns(ctx context.Context, db sqlQueryer, table string) ([]schemaCol, error) {
+	ctx, cancel := introspectContext(ctx)
+	defer cancel()
 	// PRAGMA 不能用占位符；表名来自 sqlite_master 且已过 validateTableName
 	//（只含 [a-z0-9_]）⇒ 没有注入面。
 	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+quoteIdent(table)+`)`)
@@ -527,7 +578,9 @@ func tableColumns(ctx context.Context, db *sql.DB, table string) ([]schemaCol, e
 	return out, rows.Err()
 }
 
-func tableRowCount(ctx context.Context, db *sql.DB, table string) (int64, error) {
+func tableRowCount(ctx context.Context, db sqlQueryer, table string) (int64, error) {
+	ctx, cancel := introspectContext(ctx)
+	defer cancel()
 	var n int64
 	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(table)).Scan(&n)
 	return n, err

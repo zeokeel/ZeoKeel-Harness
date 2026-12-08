@@ -182,21 +182,14 @@ func (h *Handlers) respondRows(c *gin.Context, appID, appTitle, operator string,
 		return
 	}
 	defer db.Close()
-	tables, terr := listAppTables(ctx, db)
+	target, available, terr := lookupAppTable(ctx, db, table, 20)
 	if terr != nil {
 		writeErr(c, internalErr("读取表清单失败", terr))
 		return
 	}
-	var target *schemaTable
-	for i := range tables {
-		if tables[i].Name == table {
-			target = &tables[i]
-			break
-		}
-	}
 	if target == nil {
 		writeErr(c, notFoundApp(appID).WithDetail("table", table).
-			WithDetail("available_tables", tableNames(tables, 20)).
+			WithDetail("available_tables", available).
 			WithHint("表名拼错了或应用还没建这张表：available_tables 列出的是当前库里的表（最多 20 个）"))
 		return
 	}
@@ -293,21 +286,6 @@ func (h *Handlers) respondRows(c *gin.Context, appID, appTitle, operator string,
 		MaskedColumns:   masked,
 		ValueMaxBytes:   rowsMaxValueBytes,
 	}})
-}
-
-// tableNames 取表名清单（失败信息里给作者"有哪些表"的提示）。
-//
-// 为什么要限个数：应用最多 16 张表，但历史库可能被人塞过更多；
-// 错误信封是给 AI 读的，塞 10000 个表名会把它淹掉。
-func tableNames(tables []schemaTable, max int) []string {
-	out := make([]string, 0, len(tables))
-	for i, t := range tables {
-		if i >= max {
-			break
-		}
-		out = append(out, t.Name)
-	}
-	return out
 }
 
 // columnTypeOf 从自省结果里取某列的声明类型（找不到时回落空串，不编造）。

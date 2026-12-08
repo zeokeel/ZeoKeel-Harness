@@ -440,14 +440,14 @@ func createProvider(c *gin.Context, db *sql.DB) {
 	// 提交后才失效缓存(事务内失效会让并发读者把未提交的值灌回进程缓存),
 	// 剪枝告警同理(事务内打日志会在回滚时留下假告警)。
 	serverstore.InvalidateModelConfig()
-	serverstore.InvalidateModelsChanged()
+	notifyModelsChanged()
 	serverstore.LogPrunedPricedModels(p.ID, prunedPriced)
 	// 渠道型:提交后立即同步一次,模型即刻上架(出网;失败不阻塞,可重试)
 	var syncRes *SyncResult
 	if p.Channel != "" {
 		syncRes = syncProviderNow(db, p)
 	}
-	c.JSON(http.StatusOK, gin.H{"provider": providerJSON(*p), "sync": syncRes})
+	c.JSON(http.StatusOK, providerSaveResponse(p, syncRes))
 }
 
 func updateProvider(c *gin.Context, db *sql.DB) {
@@ -682,7 +682,7 @@ func updateProvider(c *gin.Context, db *sql.DB) {
 	// 提交后才失效缓存:事务内失效会让并发读者把**未提交**的旧值灌回进程缓存,
 	// 提交后那份缓存就一直是脏的(与 serverstore 侧 Tx 变体的分工一致)。
 	serverstore.InvalidateModelConfig()
-	serverstore.InvalidateModelsChanged()
+	notifyModelsChanged()
 	serverstore.LogPrunedPricedModels(p.ID, prunedPriced)
 	// 渠道型:更新后也立即同步,模型列表保持新鲜。这一步**出网**,按既有契约不
 	// 阻塞保存:失败只落在响应体的 sync.error 里(HTTP 仍 200),管理员可用同步
@@ -691,7 +691,7 @@ func updateProvider(c *gin.Context, db *sql.DB) {
 	if p.Channel != "" {
 		syncRes = syncProviderNow(db, p)
 	}
-	c.JSON(http.StatusOK, gin.H{"provider": providerJSON(*p), "sync": syncRes})
+	c.JSON(http.StatusOK, providerSaveResponse(p, syncRes))
 }
 
 // providerModelConfig 是 models 行上"运营方配置"的审计用快照。
@@ -848,6 +848,8 @@ func deleteProvider(c *gin.Context, db *sql.DB) {
 		serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "删除失败")
 		return
 	}
+	// M-2(AUDIT-2026-12-08):删除后立即失效路由缓存,否则已删上游最长 30s 内仍被路由。
+	notifyModelsChanged()
 	// 值来自**库**(可能是 F10 校验上线前写入的 userinfo 形态,也可能是当下的凭据型
 	// 查询串)⇒ 同样必须折叠(FIX-44 ①)。
 	_ = serverstore.AuditLog(db, auditActor(c), "provider_delete",
@@ -1060,7 +1062,7 @@ func createModel(c *gin.Context, db *sql.DB) {
 	// ②模型目录/定价(AddModelTx 不失效)。顺序无依赖,都是"提交后立刻可见"。
 	serverstore.InvalidateSettings()
 	serverstore.InvalidateModelConfig()
-	serverstore.InvalidateModelsChanged()
+	notifyModelsChanged()
 	c.JSON(http.StatusOK, gin.H{"model": m})
 }
 
@@ -1218,7 +1220,7 @@ func updateModel(c *gin.Context, db *sql.DB) {
 	}
 	// 缓存失效必须在**提交之后**(UpdateModelTx 不失效模型缓存,见其注释)。
 	serverstore.InvalidateModelConfig()
-	serverstore.InvalidateModelsChanged()
+	notifyModelsChanged()
 	c.JSON(http.StatusOK, gin.H{"model": m})
 }
 
@@ -1307,7 +1309,7 @@ func deleteModel(c *gin.Context, db *sql.DB) {
 	// ②模型目录/定价(DeleteModelTx 不失效);③default_model 可能被清空。
 	serverstore.InvalidateSettings()
 	serverstore.InvalidateModelConfig()
-	serverstore.InvalidateModelsChanged()
+	notifyModelsChanged()
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 

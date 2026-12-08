@@ -40,7 +40,8 @@ func ListModels(db *sql.DB) ([]Model, error) {
 	byName := map[string]int{}
 	err := serverstore.WithUsageSearchPathRead(db, func(tx *sql.Tx) error {
 		rows, err := tx.Query(`SELECT m.name, COALESCE(m.display_name, m.name), COALESCE(m.default_params, ''),
-		COALESCE(m.input_modalities, '["text"]'), p.protocol
+		COALESCE(m.input_modalities, '["text"]'), p.protocol,
+		p.id, p.name, p.base_url, p.api_key_enc, p.models, p.channel
 		FROM models m JOIN gateway_providers p ON p.id = m.provider_id
 		WHERE p.enabled = 1 AND m.catalog_missing = FALSE
 		AND p.protocol IN ('openai', 'anthropic', 'both') ORDER BY m.id`)
@@ -48,11 +49,26 @@ func ListModels(db *sql.DB) ([]Model, error) {
 			return err
 		}
 		defer rows.Close()
+		// M-5(AUDIT-2026-12-08):与路由同一判据(decodeProviderRoute)过滤 provider,
+		// 每个 provider 只判一次。
+		routable := map[int64]bool{}
 		for rows.Next() {
 			var m Model
 			var modalities, protocol string
-			if err := rows.Scan(&m.ID, &m.DisplayName, &m.DefaultParams, &modalities, &protocol); err != nil {
+			var pid int64
+			var pname, pbase, pkey, pmodels, pchannel string
+			if err := rows.Scan(&m.ID, &m.DisplayName, &m.DefaultParams, &modalities, &protocol,
+				&pid, &pname, &pbase, &pkey, &pmodels, &pchannel); err != nil {
 				return err
+			}
+			ok, judged := routable[pid]
+			if !judged {
+				_, derr := decodeProviderRoute(pid, pname, pbase, pkey, pmodels, pchannel, protocol)
+				ok = derr == nil
+				routable[pid] = ok
+			}
+			if !ok {
+				continue
 			}
 			m.InputModalities = serverstore.ParseInputModalities(modalities)
 			if protocol == "both" {

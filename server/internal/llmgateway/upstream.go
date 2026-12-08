@@ -42,6 +42,17 @@ var (
 	upstreamCacheDB *sql.DB // 缓存绑定的 DB 实例:不同 DB(测试)不共享
 )
 
+// notifyModelsChanged 是 provider/模型配置写入**提交后**的唯一通知出口
+// (AUDIT-2026-12-08 M-2)。直接失效本包的路由缓存,不依赖 serverstore 回调是否注册:
+// 修复前生产里 InvalidateUpstreams 没有任何直接调用方,只靠 NewHandlers 注册的回调,
+// 而删除 provider 与渠道同步两条写路径根本不触发回调 ⇒ 目录(直接查库)已更新、
+// 路由(30s 缓存)还是旧的,新模型 NOT_FOUND、已删上游仍被路由。
+// serverstore.InvalidateModelsChanged 照旧调用,让其它监听者也收到通知。
+func notifyModelsChanged() {
+	InvalidateUpstreams()
+	serverstore.InvalidateModelsChanged()
+}
+
 // InvalidateUpstreams 主动失效上游缓存(管理端增删 provider/模型时调用)。
 func InvalidateUpstreams() {
 	upstreamCacheMu.Lock()
@@ -139,20 +150,9 @@ func loadUpstreamsDB(db *sql.DB) ([]Upstream, error) {
 		rows.Close()
 
 		for _, r := range list {
-			u := Upstream{ID: r.id, Name: r.name, BaseURL: r.baseURL, Channel: r.channel, Protocol: r.protocol}
-			key, err := DecryptSecret(r.key)
+			u, err := decodeProviderRoute(r.id, r.name, r.baseURL, r.key, r.modelsJSON, r.channel, r.protocol)
 			if err != nil {
-				log.Printf("gateway: skip provider %s: decrypt api key: %v", u.Name, err)
-				continue
-			}
-			u.APIKey = key
-			if u.Protocol != "anthropic" && u.Protocol != "openai" && u.Protocol != "both" {
-				// 未知协议(防御):不参与任何路由,与损坏 key 同档处理
-				log.Printf("gateway: skip provider %s: unknown protocol %q", u.Name, u.Protocol)
-				continue
-			}
-			if err := json.Unmarshal([]byte(r.modelsJSON), &u.Models); err != nil {
-				log.Printf("gateway: skip provider %s: bad models json: %v", u.Name, err)
+				log.Printf("gateway: skip provider %s: %v", r.name, err)
 				continue
 			}
 			// ponytail: N+1 per provider; admin-managed table is tiny, a JOIN adds no value
@@ -170,6 +170,36 @@ func loadUpstreamsDB(db *sql.DB) ([]Upstream, error) {
 		return nil, err
 	}
 	return ups, nil
+}
+
+// decodeProviderRoute 是"一个 provider 能不能参与路由"的**唯一判据**
+// (AUDIT-2026-12-08 M-5):路由(loadUpstreamsDB)与目录(ListModels)都经它过滤,
+// 修复前目录不看 key / models JSON,于是路由跳过的 provider 仍把模型下发给客户端 ⇒
+// 选中即永久 404。
+//
+//   - key 解不开 ⇒ 不可路由;**空 key** 是"无鉴权上游"(管理端允许手动型上游不填 key,
+//     企业内网免鉴权推理服务),APIKey 置空、可路由 —— 不把空串交给解密(生产解密对空串
+//     报 "not an encrypted value",此前这类上游在目录里可见、路由里永远不可用);
+//   - 未知协议(防御) ⇒ 不可路由;
+//   - models JSON 损坏 ⇒ 不可路由。
+//
+// 纯函数,不读库:R13-GH3 的族内关系 SQL 仍只在两个已登记的入口里。
+func decodeProviderRoute(id int64, name, baseURL, keyEnc, modelsJSON, channel, protocol string) (Upstream, error) {
+	u := Upstream{ID: id, Name: name, BaseURL: baseURL, Channel: channel, Protocol: protocol}
+	if keyEnc != "" {
+		key, err := DecryptSecret(keyEnc)
+		if err != nil {
+			return Upstream{}, fmt.Errorf("decrypt api key: %w", err)
+		}
+		u.APIKey = key
+	}
+	if protocol != "anthropic" && protocol != "openai" && protocol != "both" {
+		return Upstream{}, fmt.Errorf("unknown protocol %q", protocol)
+	}
+	if err := json.Unmarshal([]byte(modelsJSON), &u.Models); err != nil {
+		return Upstream{}, fmt.Errorf("bad models json: %w", err)
+	}
+	return u, nil
 }
 
 // syncedModelNames returns the model names a provider has in the models table.

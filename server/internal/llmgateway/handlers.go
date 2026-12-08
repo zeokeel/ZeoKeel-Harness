@@ -73,7 +73,9 @@ type Handlers struct {
 func NewHandlers(db *sql.DB) *Handlers {
 	// 注册 serverstore 模型/上游写路径的回调:管理端增删 provider/模型时
 	// 立即清空本包的上游路由缓存(配合 30s TTL 双保险)。
-	serverstore.RegisterModelsChangedHook(InvalidateUpstreams)
+	// sync.Once:NewHandlers 每调用一次就追加一个回调(测试里会调很多次),
+	// 回调列表无界增长;登记一次即可(本包写路径另经 notifyModelsChanged 直接失效)。
+	registerModelsChangedHookOnce.Do(func() { serverstore.RegisterModelsChangedHook(InvalidateUpstreams) })
 	api := &API{
 		DB: db,
 		// 出站 client 的**唯一构造点**（见 upstreamHTTPClient）——生产装配与包内
@@ -88,6 +90,8 @@ func NewHandlers(db *sql.DB) *Handlers {
 	// 启动按模型并发采样(2026-08-31):每 15s 落库峰值。
 	// db 为 nil(测试路由树)时内部跳过。
 	api.startConcurrencySampler(nil)
+	// M-1(AUDIT-2026-12-08):URL 拼法统一后,点名可能依赖旧"自动补 /v1"的存量 base。
+	logLegacyOpenAIBases(db)
 	return &Handlers{
 		ChatCompletions:     api.handleChatCompletions,
 		Embeddings:          api.handleEmbeddings,
@@ -124,6 +128,8 @@ func NewHandlers(db *sql.DB) *Handlers {
 		ErrorReportingClients: func(c *gin.Context) { errorReportingClients(c, db) },
 	}
 }
+
+var registerModelsChangedHookOnce sync.Once
 
 // upstreamHTTPClient 返回网关出站 HTTP client 的**唯一构造点**。
 //

@@ -165,7 +165,7 @@ func (a *API) forwardEndpoint(c *gin.Context, up *Upstream, body outboundBody, s
 	if err != nil {
 		return nil, err
 	}
-	url := upstreamURLFor(up.BaseURL, endpoint)
+	url := openAIEndpointURL(up.BaseURL, endpoint)
 	client := a.client
 	if stream {
 		client = a.sse

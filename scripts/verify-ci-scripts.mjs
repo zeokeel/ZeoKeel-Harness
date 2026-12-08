@@ -7084,7 +7084,10 @@ exit 0
     const names = []
     for (const [id, steps] of jobs) {
       for (const candidate of steps) {
-        if (candidate.keys.get('name') === artifact) names.push({ job: id, keys: candidate.keys })
+        // `line` 必须一起存:下面的报错文案要指到具体步骤(2026-12-08 审计 C.6,
+        // 此前只存 job+keys,反向判据命中时报出的是 `ci.yml:)` —— 行号为空,
+        // 排障时指不到位置)。
+        if (candidate.keys.get('name') === artifact) names.push({ job: id, line: candidate.line, keys: candidate.keys })
       }
     }
     check(names.length >= 1, `${artifact} 缺少上传步骤(仓库里一个都没有)`)

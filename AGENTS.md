@@ -223,9 +223,17 @@ community/fabric        ← 文档脚手架，不得声明可加载入口
 
 ## 8. CI 与发布（要点，细节见 `docs/agent/release.md`）
 
-- 非 docs-only 提交产出 Artifacts：`desktop-Linux`（AppImage；deb 不归集）、
-  `desktop-Windows-installer`、`desktop-macOS`、`zeokeel-server-linux-amd64`；
-  docs-only 由 `changes` job 判定并跳过 `gate`/`server`/打包，但 `gate-guards` **永不跳过**。
+- **PR / 分支推送只产出** `zeokeel-server-linux-amd64`（Go 服务端二进制）；**三平台安装包不随 PR 产出**
+  （2026-12-08 起）：`desktop-Linux`（AppImage；deb 不归集）、`desktop-Windows-installer`、
+  `desktop-macOS` **只在 tag 上打包**。docs-only 由 `changes` job 判定并跳过 `gate`/`server`/打包，
+  但 `gate-guards` **永不跳过**。
+- 发版前需要手工校验 macOS 判据（真 `/bin/sh` + `ditto` + `codesign`，跳过数必须为 0）时，
+  用 `workflow_dispatch` 手动触发 **`macos-preflight`** job（与 `desktop-macos` 同 spec、同组级判据，
+  另打一个未签名 DMG；不需要 Apple 凭据）。它产出的 artifact 名 `macos-preflight-smoke` **刻意不以
+  `desktop-` 开头**（否则会混进 `release` 的 `pattern: desktop-*`）。
+- **分支保护需同步**：`Desktop (Linux)` / `Desktop (Windows installer)` / `Desktop (macOS)` 在 PR 上
+  恒为 `skipped`（GitHub 按通过计），**应从必需检查中移除**，只保留
+  `Gate (tests + workspace build)` / `Go server`；否则会长期误导评审人。
 - 测试只在 PR / master push 跑；tag 只编译+打包+发布（tag 永远打在已跑过全量 CI 的提交上）。
   tag 上允许跳过的步骤登记在 `scripts/check-workflows.mjs` 的
   `PINNED_STEP_IF_POLICIES['docs-only-and-not-tag']`；**未登记的任何收窄一律拒**。

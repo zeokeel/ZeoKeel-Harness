@@ -197,7 +197,7 @@ const REGISTERED_GUARD_ENTRIES = new Map([
   // 2. 官方模板夹具补 logo-dark.svg）⇒ 脚本内容变了，摘要按 `sha256sum` 复算同步。
   // 2026-11-03：渠道目录数下限 2→3→4（私有渠道仓补齐品牌渠道）改到本守卫的判据说明与
   // 夹具注释 ⇒ 摘要按 `node scripts/check-guard-parser-integrity.mjs --print-digests` 复算同步。
-  ['check:ci-scripts', { script: 'node scripts/verify-ci-scripts.mjs', argvTail: [], digest: '8cba743bf49b106b22e14de80ad0061b22e973d4a04a55563b2cd385fb69ac2b' }],
+  ['check:ci-scripts', { script: 'node scripts/verify-ci-scripts.mjs', argvTail: [], digest: '35b7dda9189846d1c21df6c52e083ac82048304ece489062b127793aeef51cbe' }],
   ['check:patch-resolutions', { script: 'node scripts/verify-patch-resolutions.mjs', argvTail: [], digest: '6dcde2281311235a57722608d91e6a1fa59734411ad65cda76ea2bdc43145c83' }],
   ['check:patch-pin', { script: 'node scripts/check-patch-pin.mjs', argvTail: [], digest: '032f939468b5e77f74b2cf8996a9115f45f9441787fbd4744223fc8b7f21a524' }],
   ['check:patches', { script: 'node scripts/verify-patches.mjs', argvTail: [], digest: 'f83e7255215c990a455ae8f0ba1fed01030f39b157b0c3f0cbb3e44dc00c9d67' }],

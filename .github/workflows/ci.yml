@@ -15,12 +15,13 @@ on:
   # 触发键的登记集合是 check-workflows.mjs 的 REGISTERED_TRIGGERS
   # (`push` / `pull_request` / `workflow_dispatch`)—— 本键已在集合内,无需新登记;
   # 但**新增 job 必须登记** REGISTERED_JOBS(见 macos-preflight)。
+  # **刻意不带任何 `inputs:`**:预检的输入面只有"哪个分支/commit",没有开关。
+  # 曾经设计过一个 `include_gate` 开关("只跑 mac 链,不跑 gate"),实现时发现它与
+  # 判据相冲突:gate 是被钉住的 job(`REGISTERED_JOBS` 的 ifPolicy=exact),不能条件
+  # 跳过;而 preflight 又 `needs: [changes, gate]`(要用 gate 产出的 workspace-build)。
+  # 两者合起来意味着 gate **必然**会跑 —— 与其留一个看起来能省时间、实际无效的开关
+  # (2026-12-08 审计 A.3),不如删掉:UI 上不出现不存在的选项。
   workflow_dispatch:
-    inputs:
-      include_gate:
-        description: '先跑平台无关门禁（gate-guards + gate），再跑 mac 判据；off 时只跑 mac 链'
-        type: boolean
-        default: true
 
 # 审计 2026-08-25 D-3:顶层权限收窄为 contents: read(actions: write 对纯 CI
 # 仓库非最小)。release job 在自身声明 contents: write;pr-summary 声明
@@ -975,6 +976,25 @@ jobs:
           name: workspace-build
           path: workspace-build.tgz
           if-no-files-found: error
+      # ==== 平台分工评估(2026-12-08):渠道包**不**搬回 ubuntu ====
+      #
+      # 原计划:desktop-linux / desktop-windows / desktop-macos 各自 clone 一遍私有
+      # 渠道仓(三次网络往返 + 三份检出),而内容是纯 git、与平台无关 —— 按"能 Linux
+      # 就 Linux"的原则应搬到 gate 取一次。
+      #
+      # **评估后放弃**,原因是身份面:搬走就必须把 `channels/` + `channels.list`
+      # 从 gate 传给三个平台 job,唯一可用的跨 OS 通道是 artifact,而 GitHub 的
+      # artifact 对**任何登录账号**可下载(公开仓尤其)。`channels/<id>/` 的目录名、
+      # `channel.json` 的产品名/appId/logo、`channels.list` 的每一行都是客户身份,
+      # 与品牌安装包同级。现有唯一的私密通道是 `ci-channel-transfer.sh` 的 R2 临时
+      # 前缀,它的语义是**按渠道目录逐个**上传安装包(索引 = channels.list 行号,
+      # 路径里不含渠道 id),为"渠道配置本体"另造一套中转 = 在发布链上新增一条
+      # 没有判据看守的私有通路。
+      #
+      # 结论:**这条不省**。三次 clone 的成本(每个 job 十几秒)远小于"多一条可能
+      # 泄露客户身份的通道"的风险。要真正省掉它,正确做法是让打包脚本在**同一次
+      # 进程内**完成"取渠道 → 打包"(即把 clone 挪进 packaging 入口),那是打包侧
+      # 的改动,不在 CI 编排层做。
 
   server:
     name: Go server
@@ -1962,6 +1982,28 @@ jobs:
           restore-keys: |
             runtimes-${{ runner.os }}-
       - run: yarn install --immutable
+      # 制品存在性**先判**:`download-artifact` 在 `name` 找不到时只会报
+      # "Artifact 'workspace-build' not found",读起来像"这步写错了";真实原因通常是
+      # 上游 gate 把它跳过了 —— gate 的打包/上传步骤带
+      # `if: needs.changes.outputs.code != 'false'`,所以从**纯 docs-only 分支**手动
+      # 触发时那份制品根本不会产生(2026-12-08 审计 A.4)。这里把它翻译成一句能
+      # 直接照做的提示。
+      - name: Workspace build artifact must exist (docs-only refs produce none)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          names="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '[.artifacts[].name] | join(" ")')"
+          case " ${names} " in
+            *" workspace-build "*) ;;
+            *)
+              echo "::error::本次 run 没有 workspace-build 制品 —— 通常是**从纯 docs-only 分支**手动触发:"
+              echo "::error::gate 的打包/上传步骤按 docs-only 规则跳过,于是预检没有可用的构建产物。"
+              echo "::error::处置:改在一个含代码改动的分支上触发,或先给该分支推一次代码提交。"
+              exit 1
+              ;;
+          esac
+
       - uses: actions/download-artifact@v7
         with:
           name: workspace-build
@@ -2020,8 +2062,9 @@ jobs:
           console.log("macOS in-place update judge: PASS — " + summary)
           ' "$report"
       # ==== 未签名打包:证明"这台 mac 上真的能打出 DMG" ====
-      # 刻意用 `dist:mac-smoke`(与 PR 时代那条冒烟路径相同):它不签名、不公证,
-      # 因此预检**不需要** Apple 凭据 —— 任何人(含 fork 贡献者)都能在发版前跑。
+      # 刻意用 `dist:mac-smoke`:它不签名、不公证,因此预检**不需要** Apple 凭据 ——
+      # 触发它只需要该仓库的 write 权限(`workflow_dispatch` 的准入面由 GitHub 定,
+      # fork 贡献者无法触发),所以它不会成为"外部可以烧 mac 分钟数"的入口。
       # 签名/公证的正确性仍然只在 tag 上验证(那是凭据与 Apple 队列的问题,不是代码问题)。
       - name: Build unsigned smoke DMG
         run: yarn workspace dsh-plugin-desktop dist:mac-smoke --no-prebuild --no-gates

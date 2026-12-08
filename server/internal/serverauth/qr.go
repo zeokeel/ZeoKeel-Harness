@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -180,6 +181,7 @@ func (t *qrFlowTable) create(provider, ip string) (*qrFlow, error) {
 	if len(t.flows) >= qrMaxFlows {
 		return nil, errQRFlowTableFull
 	}
+	ip = qrSourceKey(ip)
 	if t.flowsForIPLocked(ip) >= qrMaxFlowsPerIP {
 		return nil, errQRFlowQuotaPerIP
 	}
@@ -470,7 +472,24 @@ func authRedirectURLAllowed(raw string) bool {
 // 与 oidcFlowBudgetKey 同形，但用的是独立的 limiter 实例（每 API 一个，见
 // API.qrStartLimiter），所以键里没有 dbLimiterScope：实例本身已经按 API 隔离。
 func qrStartBudgetKey(c *gin.Context) string {
-	return "qr-start-ip:" + c.ClientIP()
+	return "qr-start-ip:" + qrSourceKey(c.ClientIP())
+}
+
+// qrSourceKey 把来源 IP 归一成配额/预算的计数键（AUDIT-2026-12-08 A-9）。
+//
+// IPv6 按 /64 聚合：一个 /64 是单个终端/站点的最小分配单位，攻击者在其中可以
+// 随意换地址 —— 逐地址计数时，几台主机就能凑出 10 个"来源"把 1000 格的流程表
+// 占满，让全组织扫码登录不可用 5 分钟。IPv4（含 IPv4 映射的 IPv6）保持逐地址；
+// 解析不了的串原样返回（不放宽，也不合并）。
+func qrSourceKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return ip
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		return v4.String()
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 // ---------------------------------------------------------------------------

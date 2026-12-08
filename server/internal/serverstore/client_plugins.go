@@ -92,6 +92,36 @@ func GetClientPlugin(db *sql.DB, id string) (*ClientPlugin, error) {
 	return &p, nil
 }
 
+// GetClientPluginMeta returns one row **without** content (A-4，AUDIT-2026-12-08)。
+//
+// 管理端 upload 的"同 id 是否已存在/版本是否变化"判定与下载路径的"先看 sha256 /
+// ETag 再决定要不要读 bundle"都只需要元数据；GetClientPlugin 会把 ≤24 MiB 的 bytea
+// 整列读进内存，新版本上线时全员并发拉取会放大成 GB 级在飞堆。
+func GetClientPluginMeta(db *sql.DB, id string) (*ClientPlugin, error) {
+	p, err := scanClientPlugin(db.QueryRow("SELECT "+clientPluginColumns+" FROM client_plugins WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return p, err
+}
+
+// GetClientPluginContent returns the bundle bytes of plugin id **only if** its current
+// sha256 equals wantSha256（A-4）；行不存在或内容已被替换成别的版本 ⇒ ErrNotFound。
+//
+// 带 sha256 谓词是为了让调用方可以安全地按 sha256 缓存：元数据与内容是两次读，
+// 中间若有人覆盖上传，不带谓词就会把新内容记在旧 sha256 名下。
+func GetClientPluginContent(db *sql.DB, id, wantSha256 string) ([]byte, error) {
+	var content []byte
+	err := db.QueryRow("SELECT content FROM client_plugins WHERE id = ? AND sha256 = ?", id, wantSha256).Scan(&content)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return content, nil
+}
+
 // UpsertClientPlugin creates or replaces a plugin row.
 //
 // 同 id 覆盖时 version 必须变化：客户端按 (package_name, version) 判断是否已装，

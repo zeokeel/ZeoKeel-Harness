@@ -191,7 +191,7 @@ const REGISTERED_GUARD_ENTRIES = new Map([
   // 预算登记表** `CI_JOB_BUDGET_MINUTES = { server: 60 }` —— 预算被静默削低（60→45，
   // 此前 exit 0）现在当场判红，合成负例 `b14-timeout-budget-below-registered` 是这条
   // 判据的钉子。⇒ 该守卫脚本内容变了，摘要按本表上方的纪律在同一批里复算更新。
-  ['check:workflows', { script: 'node scripts/check-workflows.mjs', argvTail: [], digest: '507161cf79409e864bd96a70c43b5666cbac4fc855eadbabbde3e3c1c9aa950c' }],
+  ['check:workflows', { script: 'node scripts/check-workflows.mjs', argvTail: [], digest: '2e35b0432bbe3cce9eb7abe1b26464d4421c4042ebf097384ecb7d09f21c65dd' }],
   // 2026-10-26（渠道品牌字节判据）：`check-channel-json.mjs` 新增"公共渠道素材必须是
   // brands/official/* 的逐字节副本"⇒ 本守卫的夹具跟着改（1. SVG 扫描用例改用品牌渠道、
   // 2. 官方模板夹具补 logo-dark.svg）⇒ 脚本内容变了，摘要按 `sha256sum` 复算同步。

@@ -1939,13 +1939,14 @@ jobs:
   #   · 只在手动触发时跑(`if:` 与 `github.event_name` 相等判定,逐字登记)。
   macos-preflight:
     name: macOS preflight (manual, unsigned)
-    # gate 是直接依赖:预检要用的 workspace 构建产物由 gate 产出。
-    # `include_gate` 只影响**是否等 gate 跑完**的语义 —— 见下面 `if:` 的说明。
+    # gate 是直接依赖:预检要用的 workspace 构建产物(`workspace-build`)由 gate 产出。
     needs: [changes, gate]
-    # `always()` 是**有意**的:gate 在手动触发下按 code=true 走完整路径,但若操作者
-    # 只想校验 mac 链(include_gate=false),gate 仍会跑(它是被钉 job,不能条件跳过);
-    # 这里只要求"gate 跑完(成功或失败)",不要求它成功 —— 是否成功由操作者自己看,
-    # 预检的结论只对 mac 链负责。
+    # `always()` 是**有意**的:gate 在手动触发下按 code=true 走完整路径,而它**必然**会跑
+    # (被钉住的 job,`REGISTERED_JOBS` 的 ifPolicy=exact,不能条件跳过)。这里只要求
+    # "gate 跑完(成功或失败)",**不要求它成功** —— 预检的结论只对 mac 链负责,gate 红不红
+    # 由操作者自己看。若真出现"gate 没产出制品"(例如从纯 docs-only 分支触发),下面那一步
+    # `Workspace build artifact must exist` 会给出可照做的提示,而不是让 download-artifact
+    # 报一句 "Artifact not found"。
     if: ${{ always() && github.event_name == 'workflow_dispatch' }}
     runs-on: macos-15
     # 与 desktop-macos 同一档预算:预检只打 1 个未签名包,实测远低于这个上限;
@@ -1994,6 +1995,11 @@ jobs:
         run: |
           set -euo pipefail
           names="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '[.artifacts[].name] | join(" ")')"
+          # ⚠️ **两侧空格是承重的**,不要"简化"成 `case "${names}" in *"workspace-build"*`:
+          # `case` 的模式是 glob,去掉边界后 `workspace-build-macos` / `prefix-workspace-build`
+          # / `workspace-build.tar` 都会被误判为"存在"(2026-12-08 审计实测 8 组样本)。
+          # 现在的写法把列表包成 " a b c ",要求前后都是空格/边界 ⇒ 等价于"按空格分隔的
+          # token 里**恰好**有这个名"。
           case " ${names} " in
             *" workspace-build "*) ;;
             *)

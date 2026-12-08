@@ -5524,8 +5524,9 @@ const REGISTERED_JOBS = [
     ifValue: "always() && github.event_name == 'workflow_dispatch'",
     why: '**发版前的手工 mac 校验通道**(2026-12-08 新增)。三个 desktop job 改成 tag-only '
       + '之后,mac 的原地更新判据在 PR 上不再执行;用户要求"发版前可以手动校验一次,但不用'
-      + '每次 PR 都触发"。`always()` 是有意的(include_gate 只影响读不读 gate 的产物,不影响'
-      + '是否等它跑完),`event_name == workflow_dispatch` 是这个 job 的**全部**触发面 —— '
+      + '每次 PR 都触发"。`always()` 是有意的:gate 是被钉住的 job(不能条件跳过)因而必然跑,'
+      + '`always()` 只表达"等它跑完,不要求它成功";`event_name == workflow_dispatch` 是这个 '
+      + 'job 的**全部**触发面 —— '
       + '把它改成无条件运行等于让每次 PR 都重新占用一个 mac runner,正是本次要解决的问题。',
   },
   {

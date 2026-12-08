@@ -214,6 +214,12 @@ func ValidatePeakWindows(v string) string {
 // 输入" ⇒ 也必须与判据看同一个库。池上入口走已钉 search_path 的只读事务
 // （唯一实现 usageReadConn）。
 func loadPeakWindows(db *sql.DB) []PeakWindow {
+	if v, ok, hit := getSettingCached(db, PeakWindowsSetting); hit { // S-3：缓存优先
+		if !ok {
+			return nil
+		}
+		return ParsePeakWindows(v)
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return nil

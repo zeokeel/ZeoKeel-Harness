@@ -112,7 +112,7 @@ async function waitForRow(
   return row
 }
 
-/** discovery 文档把授权端点指向链路本地地址 ⇒ 出站策略拒绝并落 `auth-required`。 */
+/** discovery 文档把授权端点写成非 http(s) 协议 ⇒ 出站 URL 格式校验拒绝并落 `auth-required`(2026-12-08 起地址类别不再拦截)。 */
 function discoveryFetch(): typeof fetch {
   const json = (body: unknown): Response =>
     new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -130,8 +130,8 @@ function discoveryFetch(): typeof fetch {
     if (url.startsWith('https://as.example/.well-known/oauth-authorization-server')) {
       return json({
         issuer: 'https://as.example',
-        authorization_endpoint: 'https://169.254.169.254/authorize',
-        token_endpoint: 'https://169.254.169.254/token',
+        authorization_endpoint: 'ftp://as.example/authorize',
+        token_endpoint: 'ftp://as.example/token',
       })
     }
     throw new Error(`unexpected fetch ${url}`)

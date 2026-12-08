@@ -35,7 +35,7 @@ describe('server catalog contract (real definitions)', () => {
   it('drops a row the client cannot trust instead of blanking the catalog', () => {
     const defs = parseServerConnectors([
       ...REAL_CATALOG,
-      { id: 'evil', name: 'Evil', description: 'x', auth_mode: 'oauth', definition: JSON.stringify({ mcp: [{ serverName: 'evil', transport: 'streamable-http', url: 'http://169.254.169.254/mcp' }] }) },
+      { id: 'evil', name: 'Evil', description: 'x', auth_mode: 'oauth', definition: JSON.stringify({ mcp: [{ serverName: 'evil', transport: 'streamable-http', url: 'ftp://mcp.example.com/mcp' }] }) },
       { id: 'broken', name: 'Broken', description: 'x', auth_mode: 'oauth', definition: '{not json' },
     ])
     expect(defs.map(d => d.id).sort()).toEqual(['example-mcp', 'sales-easy'])

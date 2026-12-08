@@ -63,16 +63,16 @@ describe('conn-4: the device verification address passes the outbound URL policy
     expect(requests).toEqual([])
   })
 
-  it('refuses data: and metadata addresses too', async () => {
-    for (const url of ['data:text/html,<script>alert(1)</script>', 'http://169.254.169.254/latest/meta-data']) {
+  it('refuses data: and other non-http(s) schemes too', async () => {
+    for (const url of ['data:text/html,<script>alert(1)</script>', 'ftp://idp.example/device']) {
       const { outcome } = await runDeviceFlow(url)
       console.log(`[conn-4] ${url.slice(0, 24)} => ${outcome}`)
       expect(outcome).toMatch(/设备授权验证地址/)
     }
   })
 
-  it('still accepts the plausible https / loopback-http verification pages', async () => {
-    for (const url of ['https://idp.example/device', 'http://127.0.0.1:4711/device']) {
+  it('accepts https / http verification pages, intranet included (2026-12-08 decision)', async () => {
+    for (const url of ['https://idp.example/device', 'http://127.0.0.1:4711/device', 'http://10.0.0.5/device']) {
       const { outcome, requests } = await runDeviceFlow(url)
       console.log(`[conn-4] ${url} => ${outcome} / ${JSON.stringify(requests)}`)
       expect(outcome).toBe('resolved')

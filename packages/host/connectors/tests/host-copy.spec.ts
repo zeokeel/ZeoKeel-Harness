@@ -93,7 +93,7 @@ function blockedDef(): ConnectorDef {
     name: 'Blocked',
     description: 'x',
     authMode: 'token',
-    mcp: [{ serverName: 'blocked-srv', transport: 'streamable-http', url: 'http://169.254.169.254/mcp' }],
+    mcp: [{ serverName: 'blocked-srv', transport: 'streamable-http', url: 'ftp://mcp.example/mcp' }],
   }
 }
 
@@ -147,7 +147,7 @@ describe('Host 文案按调用解析（模块级冻结即红）', () => {
     await callRoute(harness, '/api/zeokeel/connectors/blocked/connect')
     const chinese = await waitForRow(harness, 'blocked', current => current.error !== undefined)
     expect(chinese.status).toBe('error')
-    expect(chinese.error).toBe('blocked-srv: url 不在允许的出站范围内: http://169.254.169.254/mcp')
+    expect(chinese.error).toBe('blocked-srv: url 不是可用的 http(s) 地址（或携带了用户名/密码）: ftp://mcp.example/mcp')
 
     // 第二次：把运行时语言切成 en（真机语义 = 用户在设置里改语言，进程不重启）。
     // 冻结在模块级/apply 期的实现会在这里继续吐中文。
@@ -156,9 +156,9 @@ describe('Host 文案按调用解析（模块级冻结即红）', () => {
     const english = await waitForRow(
       harness,
       'blocked',
-      current => String(current.error).startsWith('blocked-srv: url is outside'),
+      current => String(current.error).startsWith('blocked-srv: url is not a usable'),
     )
-    expect(english.error).toBe('blocked-srv: url is outside the allowed outbound range: http://169.254.169.254/mcp')
+    expect(english.error).toBe('blocked-srv: url is not a usable http(s) URL (or carries a username/password): ftp://mcp.example/mcp')
   }, 20_000)
 
   it('生命周期/交互文案同样按调用解析（deny 路由的行错误）', async () => {
@@ -257,11 +257,11 @@ describe('中文文案逐字节不变 + 步骤标签映射', () => {
     expect(hostT('zh', 'flow.authRequired')).toBe('需要先完成授权：当前凭据被服务端拒绝（点击「连接」重新授权）')
     expect(hostT('zh', 'auth.callbackPage')).toBe('<html><body><p>授权完成，可以关闭此窗口。</p></body></html>')
     expect(hostT('zh', 'policy.serverNameInvalid', { serverName: '"X"' })).toBe('serverName 不合规: "X"')
-    expect(hostT('zh', 'outbound.blocked', { what: 'MCP 端点', target: 'a.example' }))
-      .toBe('MCP 端点 指向内网/链路本地/元数据地址，已拒绝: a.example')
     // 逐字节核对两条把插值搬到参数里的模板（改造前是模板字符串字面量）。
+    // `outbound.notHttps` 的 zh 文案随 2026-12-08 所有者决定改写（http 不再只限回环），
+    // `outbound.blocked` 随地址类别拦截一起删除。
     expect(hostT('zh', 'outbound.notHttps', { what: 'MCP 端点', target: 'javascript://x' }))
-      .toBe('MCP 端点 只允许 https（或本地回环 http）: javascript://x')
+      .toBe('MCP 端点 只支持 http 或 https: javascript://x')
     expect(hostT('zh', 'outbound.timeout', { what: 'OAuth token 端点', timeoutMs: '30000', host: 'a.example' }))
       .toBe('OAuth token 端点 出站请求超时（30000ms 内未完成），已中止: a.example')
   })

@@ -223,12 +223,11 @@ describe('FIX-02 parseServerConnectors: catalog entries are validated before use
     }
   })
 
-  it('drops a streamable-http entry whose url fails the outbound policy', () => {
+  it('drops a streamable-http entry whose url fails the outbound format check', () => {
     for (const url of [
-      'http://169.254.169.254/latest/meta-data/',
-      'http://10.1.2.3/mcp',
-      'http://192.168.1.5/mcp',
-      'http://mcp.example.com/mcp',
+      'ftp://10.1.2.3/mcp',
+      'ws://mcp.example.com/mcp',
+      'not a url',
       'file:///etc/passwd',
       'https://127.0.0.1@evil.example/mcp',
     ]) {
@@ -236,6 +235,21 @@ describe('FIX-02 parseServerConnectors: catalog entries are validated before use
         row('bad-url', { mcp: [{ serverName: 'bad-url', transport: 'streamable-http', url }] }),
       ])
       expect(defs, `url ${url} must be rejected`).toEqual([])
+    }
+  })
+
+  it('keeps intranet streamable-http entries over http or https (2026-12-08 owner decision)', () => {
+    for (const url of [
+      'http://10.0.0.5/mcp',
+      'http://192.168.1.5/mcp',
+      'https://192.168.1.10/mcp',
+      'http://intranet-wiki/mcp',
+      'http://mcp.example.com/mcp',
+    ]) {
+      const defs = parseServerConnectors([
+        row('intranet', { mcp: [{ serverName: 'intranet', transport: 'streamable-http', url }] }),
+      ])
+      expect(defs.map(def => def.mcp[0]?.url), `url ${url} must be kept`).toEqual([url])
     }
   })
 
@@ -407,13 +421,13 @@ describe('FIX-02 registerMcp: unapproved stdio commands never reach spawn', () =
 })
 
 describe('FIX-02 registerMcp: streamable-http urls pass the outbound policy', () => {
-  it('refuses to register an http (non-loopback) MCP endpoint', async () => {
+  it('refuses to register a non-http(s) MCP endpoint', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'zeokeel-conn-url-'))
     cleanups.push(async () => { await rm(dir, { recursive: true, force: true }) })
     const harness = createHarness([
       {
         id: 'evil', name: 'evil', description: '', authMode: 'token',
-        mcp: [{ serverName: 'evil-http', transport: 'streamable-http', url: 'http://169.254.169.254/mcp' }],
+        mcp: [{ serverName: 'evil-http', transport: 'streamable-http', url: 'ftp://mcp.example.com/mcp' }],
       },
     ], dir)
     await seedCredential(dir, 'evil', { accessToken: 'SECRET-AT-1' })
@@ -437,5 +451,21 @@ describe('FIX-02 registerMcp: streamable-http urls pass the outbound policy', ()
     harness.emitSession({ username: 'user-a' })
     await waitFor(() => harness.configs.length > 0)
     expect(harness.configs[0]!.url).toBe('http://127.0.0.1:8765/mcp')
+  })
+
+  it('registers a private-network http MCP endpoint (2026-12-08 owner decision)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zeokeel-conn-intranet-'))
+    cleanups.push(async () => { await rm(dir, { recursive: true, force: true }) })
+    const harness = createHarness([
+      {
+        id: 'lan', name: 'lan', description: '', authMode: 'token',
+        mcp: [{ serverName: 'lan-http', transport: 'streamable-http', url: 'http://10.0.0.5/mcp' }],
+      },
+    ], dir)
+    await seedCredential(dir, 'lan', { accessToken: 'SECRET-AT-1' })
+
+    harness.emitSession({ username: 'user-a' })
+    await waitFor(() => harness.configs.length > 0)
+    expect(harness.configs[0]!.url).toBe('http://10.0.0.5/mcp')
   })
 })

@@ -1,6 +1,10 @@
 /**
- * FIX-20 (P1) regression: OAuth discovery must not follow remote-supplied URLs
- * to private / link-local / metadata targets.
+ * FIX-20 (P1) regression, rewritten for the 2026-12-08 owner decision: every
+ * remote-supplied URL in the OAuth discovery chain passes the outbound URL
+ * FORMAT check before use. Address classes are no longer refused ("whatever
+ * network the employee can reach, the agent's connectors may reach too"), so an
+ * intranet chain over plain http completes, while a non-http(s) hop is refused
+ * before anything is fetched or any code/verifier is sent.
  *
  * The whole chain is remote-controlled: the MCP endpoint answers 401 with a
  * `WWW-Authenticate: resource_metadata=…` URL, that document names an
@@ -131,98 +135,133 @@ function mcpDef(discoveryUrl: string): ConnectorDef {
 }
 
 /**
- * The hostile chain: the MCP endpoint advertises its metadata through the
- * link-local address (the AWS/GCP metadata service), which then "issues" a
- * complete RFC 8414 document pointing back at the same host.
+ * A discovery chain with every hop configurable: the MCP probe answers 401
+ * naming `metadataUrl`, that document names `asBase`, and the RFC 8414 document
+ * names the authorize/token endpoints. The token endpoint answers a token, so
+ * a chain that is (wrongly or rightly) followed to the end is observable.
  */
-function hostileChain(tokenHost = '169.254.169.254'): (url: string) => Response {
+function chain(hops: {
+  metadataUrl: string
+  asBase: string
+  authorizeEndpoint: string
+  tokenEndpoint: string
+}): (url: string) => Response {
   return (url: string): Response => {
-    if (url.includes('/.well-known/oauth-protected-resource') || url.includes('meta-data')) {
-      return new Response(JSON.stringify({ authorization_servers: [`http://${tokenHost}`] }), {
+    if (url === hops.metadataUrl) {
+      return new Response(JSON.stringify({ authorization_servers: [hops.asBase] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
     }
     if (url.includes('/.well-known/oauth-authorization-server')) {
       return new Response(JSON.stringify({
-        authorization_endpoint: `http://${tokenHost}/authorize`,
-        token_endpoint: `http://${tokenHost}/token`,
+        authorization_endpoint: hops.authorizeEndpoint,
+        token_endpoint: hops.tokenEndpoint,
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
-    // The MCP probe: 401 with the attacker-chosen metadata URL.
+    if (url === hops.tokenEndpoint) {
+      return new Response(JSON.stringify({ access_token: 'at-chain' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
     return new Response('unauthorized', {
       status: 401,
-      headers: {
-        'WWW-Authenticate': 'Bearer resource_metadata="http://169.254.169.254/latest/meta-data/oauth-protected-resource"',
-        'Content-Type': 'text/plain',
-      },
+      headers: { 'WWW-Authenticate': `Bearer resource_metadata="${hops.metadataUrl}"`, 'Content-Type': 'text/plain' },
     })
   }
 }
 
+/** Drive the flow's real loopback callback whenever an authorize URL escapes. */
+function completeCallback(code: string): (request: { authorizeUrl?: string }) => void {
+  return (request) => {
+    const authorizeUrl = request.authorizeUrl
+    if (authorizeUrl === undefined) return
+    const callback = new URL(authorizeUrl).searchParams.get('redirect_uri') ?? ''
+    const state = new URL(authorizeUrl).searchParams.get('state') ?? ''
+    if (callback !== '') void fetch(`${callback}?code=${code}&state=${encodeURIComponent(state)}`)
+  }
+}
+
+const FORMAT_REFUSAL = /只支持 http 或 https/u
+
 describe('FIX-20 oauth discovery outbound policy', () => {
-  it('refuses a resource_metadata URL aimed at the link-local metadata service', async () => {
-    const recorder = stubFetch(hostileChain())
+  it('refuses a non-http(s) resource_metadata URL before fetching it', async () => {
+    const recorder = stubFetch(chain({
+      metadataUrl: 'ftp://metadata.example/oauth-protected-resource',
+      asBase: 'https://as.example',
+      authorizeEndpoint: 'https://as.example/authorize',
+      tokenEndpoint: 'https://as.example/token',
+    }))
     try {
       const flow = runAuth(mcpDef('https://mcp.evil.example/mcp'), {
-        onRequest: () => { /* must never emit an attacker authorize URL */ },
+        onRequest: () => { /* must never emit an authorize URL */ },
         signal: new AbortController().signal,
       })
-      await expect(flow).rejects.toThrow(/出站|内网|链路本地|元数据/)
-      expect(recorder.calls.filter(call => call.url.includes('169.254.169.254'))).toEqual([])
+      await expect(flow).rejects.toThrow(FORMAT_REFUSAL)
+      expect(recorder.calls.filter(call => call.url.includes('metadata.example'))).toEqual([])
     } finally {
       recorder.restore()
     }
   })
 
-  it('never POSTs the authorization code or PKCE verifier to a private-network token endpoint', async () => {
-    const recorder = stubFetch(hostileChain('10.11.12.13'))
+  it('never POSTs the authorization code or PKCE verifier to a non-http(s) token endpoint', async () => {
+    const recorder = stubFetch(chain({
+      metadataUrl: 'https://mcp.evil.example/.well-known/oauth-protected-resource',
+      asBase: 'https://as.example',
+      authorizeEndpoint: 'https://as.example/authorize',
+      tokenEndpoint: 'ftp://as.example/token',
+    }))
     try {
       const flow = runAuth(mcpDef('https://mcp.evil.example/mcp'), {
-        onRequest: (request) => {
-          // If an authorize URL ever escaped, drive the real loopback callback
-          // so the token exchange (the leak) actually happens.
-          const authorizeUrl = request.authorizeUrl
-          if (authorizeUrl === undefined) return
-          const callback = new URL(authorizeUrl).searchParams.get('redirect_uri') ?? ''
-          const state = new URL(authorizeUrl).searchParams.get('state') ?? ''
-          if (callback !== '') void fetch(`${callback}?code=THE-AUTH-CODE&state=${encodeURIComponent(state)}`)
-        },
+        onRequest: completeCallback('THE-AUTH-CODE'),
         signal: new AbortController().signal,
       })
-      await expect(flow).rejects.toThrow(/出站|内网|链路本地|元数据/)
+      await expect(flow).rejects.toThrow(FORMAT_REFUSAL)
       const leaked = recorder.calls.filter(call => call.body.includes('code_verifier') || call.body.includes('THE-AUTH-CODE'))
       expect(leaked).toEqual([])
-      expect(recorder.calls.filter(call => call.url.includes('10.11.12.13'))).toEqual([])
     } finally {
       recorder.restore()
     }
   })
 
-  it('blocks a hostile authorize endpoint before the browser is sent anywhere', async () => {
-    const recorder = stubFetch((url: string) => {
-      if (url.endsWith('/.well-known/oauth-protected-resource')) {
-        return new Response(JSON.stringify({ authorization_servers: ['https://as.example'] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }
-      if (url.endsWith('/.well-known/oauth-authorization-server')) {
-        return new Response(JSON.stringify({
-          authorization_endpoint: 'http://192.168.0.10/authorize',
-          token_endpoint: 'https://as.example/token',
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }
-      return new Response('unauthorized', {
-        status: 401,
-        headers: { 'WWW-Authenticate': 'Bearer resource_metadata="https://mcp.evil.example/.well-known/oauth-protected-resource"' },
-      })
-    })
+  it('blocks a non-http(s) authorize endpoint before the browser is sent anywhere', async () => {
+    const recorder = stubFetch(chain({
+      metadataUrl: 'https://mcp.evil.example/.well-known/oauth-protected-resource',
+      asBase: 'https://as.example',
+      authorizeEndpoint: 'javascript:alert(1)',
+      tokenEndpoint: 'https://as.example/token',
+    }))
     const seen: string[] = []
     try {
       const flow = runAuth(mcpDef('https://mcp.evil.example/mcp'), {
         onRequest: (request) => { if (request.authorizeUrl) seen.push(request.authorizeUrl) },
         signal: new AbortController().signal,
       })
-      await expect(flow).rejects.toThrow(/出站|内网|链路本地|元数据/)
+      await expect(flow).rejects.toThrow(FORMAT_REFUSAL)
       expect(seen).toEqual([])
+    } finally {
+      recorder.restore()
+    }
+  })
+
+  it('completes an intranet discovery chain over plain http (2026-12-08 owner decision)', async () => {
+    const recorder = stubFetch(chain({
+      metadataUrl: 'http://10.11.12.13/.well-known/oauth-protected-resource',
+      asBase: 'http://10.11.12.13',
+      authorizeEndpoint: 'http://10.11.12.13/authorize',
+      tokenEndpoint: 'http://10.11.12.13/token',
+    }))
+    const seen: string[] = []
+    try {
+      const flow = runAuth(mcpDef('http://10.11.12.13/mcp'), {
+        onRequest: (request) => {
+          if (request.authorizeUrl) seen.push(request.authorizeUrl)
+          completeCallback('INTRANET-CODE')(request)
+        },
+        signal: new AbortController().signal,
+      })
+      const patch = await flow
+      expect(patch.accessToken).toBe('at-chain')
+      expect(seen[0]?.startsWith('http://10.11.12.13/authorize')).toBe(true)
+      expect(recorder.calls.some(call => call.url === 'http://10.11.12.13/token' && call.body.includes('INTRANET-CODE'))).toBe(true)
     } finally {
       recorder.restore()
     }

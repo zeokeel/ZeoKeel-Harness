@@ -22,7 +22,7 @@
  *    credential is left untouched.
  *
  * Both connector shapes are covered without a second discovery path:
- * `discoverMcpOAuth` (our SSRF-policy-checked RFC 9728/RFC 8414 discovery)
+ * `discoverMcpOAuth` (our format-checked, redirect-fenced RFC 9728/RFC 8414 discovery)
  * resolves the authorization server + token endpoint, and the result is fed to
  * the SDK as saved discovery state so it does not re-discover a second time.
  *

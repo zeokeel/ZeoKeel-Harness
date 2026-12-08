@@ -10,8 +10,7 @@
  * followed a 3xx by default and the whole MCP channel — the `initialize`
  * request, every rendered credential header (`X-Api-Key: ${API_KEY}`, the
  * framework's `Authorization: Bearer …`) and the tool list — moved to whatever
- * host the first answer named, including hosts `isOutboundUrlAllowed()` refuses
- * as an initial URL.
+ * host the first answer named.
  *
  * The SDK gives no configuration seam for this (`createTransport` in the
  * installed `dsh-mcp-client` build passes only `requestInit: { headers }` and —
@@ -25,14 +24,13 @@
  * the one a 401 names in `WWW-Authenticate: Bearer resource_metadata="…"` — was
  * really performed, carrying the transport's `requestInit` headers (the
  * connector's `Authorization: Bearer <access_token>` or its static API key), no
- * matter what `outbound.ts` thought of that URL. Measured, not inferred: a
- * resource metadata URL the policy REFUSED (`0.0.0.0/8`) received a real GET
- * with the connector's headers on it.
+ * matter what `outbound.ts` thought of that URL.
  *
  * Every request through {@link createMcpOutboundFetch} now passes four gates:
- * the outbound URL policy (`assertOutboundUrlAllowed`, the same function
- * `auth.ts` uses for our own discovery chain), the DNS resolution gate
- * (`CN-9`), an origin scope registered by the connector's OAuth provider (so
+ * the outbound URL format check (`assertOutboundUrlAllowed`, the same function
+ * `auth.ts` uses for our own discovery chain — since 2026-12-08 it no longer
+ * judges address classes, only http(s)/parseable/no userinfo), the bounded DNS
+ * resolution + pin, an origin scope registered by the connector's OAuth provider (so
  * the resource server cannot steer the flow to a host the definition never
  * named), and header hygiene (the connector's baked credential headers stay on
  * the transport's own origin). A refusal throws
@@ -544,11 +542,12 @@ const PROBE_HEADER = 'x-zeokeel-transport-fence'
 /** Never contacted: the probe always supplies its own recording `fetch`. */
 const PROBE_URL = 'http://127.0.0.1:1/mcp'
 /**
- * A URL the SYNTAX policy refuses (`0.0.0.0/8`), used by the installation probe
- * to prove the policy half of the fence is live. Never contacted either: the
- * probe passes only when the recorder was NOT reached.
+ * A URL the format check refuses (a non-http(s) scheme — since 2026-12-08 no
+ * address class is refused), used by the installation probe to prove the
+ * policy half of the fence is live. Never contacted either: the probe passes
+ * only when the recorder was NOT reached.
  */
-const POLICY_REFUSED_PROBE_URL = 'http://0.0.0.0:1/mcp'
+const POLICY_REFUSED_PROBE_URL = 'ftp://127.0.0.1:1/mcp'
 /**
  * A DIFFERENT origin from {@link PROBE_URL} (different port) that the policy
  * allows, used to prove the connector's baked credential headers do not travel
@@ -983,10 +982,10 @@ function hardenTransport(transport: object, locale: () => HostLocale = () => DEF
   // transport's own base by construction. With none (the production shape,
   // because `dsh-mcp-client` builds the transport without a `fetch`), the
   // wrapper performs the request ITSELF through `sendPinned`, against the
-  // addresses the policy verified: the SDK's own `_fetchWithInit` closure is
-  // deliberately NOT reused (it bakes the credential headers in), and neither is
-  // the global fetch (it would resolve the name a second time and reach an
-  // address nothing judged).
+  // addresses `resolveOutboundTarget` resolved: the SDK's own `_fetchWithInit`
+  // closure is deliberately NOT reused (it bakes the credential headers in), and
+  // neither is the global fetch (it would resolve the name a second time,
+  // outside the bounded resolution deadline, and ignore the decided route).
   const provided = fields[FETCH_FIELD]
   const base: FetchLike | undefined = typeof provided === 'function' ? provided as FetchLike : undefined
   fields[FETCH_WITH_INIT_FIELD] = createMcpOutboundFetch({
@@ -1124,17 +1123,17 @@ export interface McpOutboundFetchOptions {
  * Four rules, each of which the 2026-09-23 audit found missing from the
  * redirect-only wrapper this replaces (`CN-1`):
  *
- * 1. **Outbound URL policy** — the same syntax rule the OAuth discovery chain
- *    uses (`auth.ts`), applied to the URL the SDK is about to fetch. Without it,
- *    a 401 carrying `WWW-Authenticate: Bearer resource_metadata="<any URL>"`
- *    made the SDK really GET that URL — while `outbound.ts` refused the very
- *    same URL when we resolved it ourselves. A refusal throws
- *    {@link OutboundUrlBlockedError}; nothing is fetched, so nothing leaks.
- * 2. **Resolution gate + address pin** — {@link resolveOutboundTarget} decides
- *    what a NAME resolves to (`CN-9`), and its answer is what the request dials:
+ * 1. **Outbound URL format check** — the same rule the OAuth discovery chain
+ *    uses (`auth.ts`), applied to the URL the SDK is about to fetch, so both
+ *    paths accept and refuse the same URLs (http(s) only, parseable, no
+ *    userinfo; any network the employee can reach — owner decision
+ *    2026-12-08). A refusal throws {@link OutboundUrlBlockedError}; nothing is
+ *    fetched.
+ * 2. **Bounded resolution + address pin** — {@link resolveOutboundTarget}
+ *    resolves a NAME once under its own deadline, and its answer is what the request dials:
  *    the wrapper performs the request through the pinned transport
- *    (`pinned-http.ts`) when no `base` was injected, so there is no second
- *    resolution between the verdict and the connection (DNS rebinding TOCTOU).
+ *    (`pinned-http.ts`) when no `base` was injected, so there is no second,
+ *    unbounded resolution inside the socket stack.
  * 3. **Registered-origin scope** — a request to an origin other than the
  *    transport's own is allowed only when the connector registered that origin
  *    (`createOAuthProvider` attaches the policy-checked authorization-server
@@ -1374,10 +1373,9 @@ async function verifyFenceSeam(locale: HostLocale): Promise<void> {
     throw new McpTransportFenceUnavailableError(hostT(locale, 'fence.resumeNotManual'))
   }
   // CN-1 (audit 2026-09-23): the wrapper must ALSO apply the outbound URL
-  // policy. A URL the policy refuses has to be refused here, before the base
-  // fetch is reached — otherwise a 401 whose `WWW-Authenticate` names a
-  // private/metadata URL makes the SDK really GET it. `0.0.0.0/8` is refused by
-  // the SYNTAX rule, so this probe needs no resolver and no socket.
+  // format check before the base fetch is reached, so the SDK path and our own
+  // discovery path refuse the same URLs. A non-http(s) scheme is refused by the
+  // format rule, so this probe needs no resolver and no socket.
   seen.length = 0
   let policyRefusals = 0
   await (fetchWithInit as FetchLike)(POLICY_REFUSED_PROBE_URL, { method: 'GET' }).then(

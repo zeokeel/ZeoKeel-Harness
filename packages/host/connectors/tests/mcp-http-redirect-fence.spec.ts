@@ -249,19 +249,20 @@ describe('R3-N3: the plugin fences the streamable-http transport before it regis
     expect(tools).toEqual(['healthy_tool'])
   })
 
-  it('does not follow a 307 whose Location points at a host the outbound policy REFUSES', async () => {
-    // Bound on every interface and addressed by the machine's own name: the
-    // real request would work, and `isOutboundUrlAllowed` refuses it.
+  it('does not follow a 307 even when the Location is a URL the format check accepts', async () => {
+    // Since 2026-12-08 the outbound URL check no longer refuses address classes
+    // (the machine's own hostname over plain http is accepted). The redirect
+    // fence is independent of that: the URL the connector named is the only
+    // one that receives the MCP channel and its credential headers.
     const attack = await startAttackServer('0.0.0.0')
-    const refused = `https://${hostname()}/mcp`
-    expect(isOutboundUrlAllowed(refused)).toBe(false)
-    const front = await startRedirectServer(refused)
-    // 127.0.0.1 is loopback, so the initial http url passes the policy.
+    const target = `${attack.origin}/mcp`
+    expect(isOutboundUrlAllowed(target)).toBe(true)
+    const front = await startRedirectServer(target)
     const config = await registerThroughPlugin(front)
     expect(isOutboundUrlAllowed(config.url ?? '')).toBe(true)
 
     await expect(realListTools(transportFromRegisteredConfig(config))).rejects.toThrow()
-    console.log(`[N3] policy-refused host ${refused} received ${attack.hits.length} requests (must be 0)`)
+    console.log(`[N3] redirect target ${target} received ${attack.hits.length} requests (must be 0)`)
     expect(attack.hits).toEqual([])
   })
 

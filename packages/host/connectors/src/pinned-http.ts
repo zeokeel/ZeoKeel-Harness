@@ -4,17 +4,18 @@
  *
  * ## Why this module exists (audit v2.8.2 → HEAD, C3-06 residual)
  *
- * `outbound.ts` resolves a connector-controlled NAME and refuses the ones that
- * map onto a non-public address, but until this module existed the request was
- * then handed to the global `fetch`, which resolves the name **again** inside
- * the connection stack. Two resolutions mean two answers: a hostile name can
- * answer the policy's query with a public address and the connection's query
- * with `169.254.169.254` / `127.0.0.1` / a `10/8` service (DNS rebinding
- * TOCTOU). The policy's verdict was about an answer nobody used.
+ * `outbound.ts` resolves a connector-controlled NAME once, under its own
+ * bounded deadline and with stable failure codes. Handing the request to the
+ * global `fetch` afterwards would resolve the name **again** inside the
+ * connection stack — a second, unbounded lookup whose answer may differ from
+ * the first. (The original motivation was DNS-rebinding against an address
+ * policy; that policy was removed by the 2026-12-08 owner decision — any
+ * network the employee can reach is in scope — but one resolution per request
+ * with one deadline is still what the lifecycle chain relies on.)
  *
- * The transport therefore takes **the policy's own answer** (`OutboundTarget`)
+ * The transport therefore takes the resolved answer (`OutboundTarget`)
  * and dials exactly that: the socket is created with a `lookup` that ignores
- * the system resolver and returns the verified addresses, while the request
+ * the system resolver and returns the resolved addresses, while the request
  * line, the `Host` header, the TLS SNI and the certificate identity check keep
  * using the NAME from the URL — so TLS verification stays the ordinary
  * hostname-based check and nothing about the deployment has to change.
@@ -60,7 +61,7 @@ import { Agent as HttpAgent, request as httpRequest, type Agent, type IncomingMe
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
 import { connect as netConnect, isIP, type LookupFunction, type Socket } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
-import { Readable } from 'node:stream'
+import { pipeline, Readable } from 'node:stream'
 import { urlToHttpOptions } from 'node:url'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import {
@@ -110,12 +111,16 @@ export interface PinnedRequestOptions {
   tls?: { ca?: string | Buffer | Array<string | Buffer> } | undefined
   /**
    * Keep-alive cache size. Bounded so a definition that cycles through hosts
-   * cannot grow one agent per request without limit; the entries dropped this
-   * way are left to the garbage collector (their idle sockets time out on their
-   * own), never `destroy()`ed, because `Agent.destroy()` also drops sockets an
-   * in-flight request is still using.
+   * cannot grow one agent per request without limit; an evicted agent is
+   * retired ({@link retireAgent}): its idle sockets are closed at once and its
+   * in-flight sockets are closed as soon as their request finishes.
    */
   maxAgents?: number | undefined
+  /**
+   * Idle timeout of a pooled keep-alive socket. **Test seam only**; production
+   * uses {@link KEEP_ALIVE_IDLE_TIMEOUT_MS}.
+   */
+  idleSocketTimeoutMs?: number | undefined
 }
 
 /**
@@ -196,6 +201,33 @@ function pinnedLookupOf(target: OutboundTarget): PinnedLookup {
 const agentCache = new Map<string, Agent>()
 const DEFAULT_MAX_AGENTS = 32
 
+/**
+ * How long a pooled keep-alive socket may sit idle before it is closed
+ * (AUDIT-2026-12-08 B-7). Without it an idle socket stayed open until the
+ * server dropped it, i.e. one file descriptor per host for as long as the
+ * remote side felt like. Node's agent `timeout` destroys a socket on timeout
+ * only while it is FREE; a request in flight (an SSE stream) merely sees a
+ * `timeout` event nobody here acts on, so long-lived streams are unaffected.
+ */
+const KEEP_ALIVE_IDLE_TIMEOUT_MS = 30_000
+
+/**
+ * Retire an agent evicted from the cache (AUDIT-2026-12-08 B-7).
+ *
+ * The previous revision only dropped the map entry and left the sockets to the
+ * remote side, leaking a descriptor per evicted host. `Agent.destroy()` is not
+ * usable either: it also destroys sockets an in-flight request (an SSE stream,
+ * typically) is still reading. Retiring closes the idle sockets now and sets
+ * `maxFreeSockets = 0`, which makes the agent destroy every in-use socket the
+ * moment its request releases it instead of pooling it.
+ */
+function retireAgent(agent: Agent): void {
+  agent.maxFreeSockets = 0
+  for (const sockets of Object.values(agent.freeSockets)) {
+    for (const socket of sockets ?? []) socket.destroy()
+  }
+}
+
 function agentFor(target: OutboundTarget, lookup: PinnedLookup, options: PinnedRequestOptions): Agent | false {
   const tls = options.tls
   // A trust store override is a test seam: one throwaway agent per request is
@@ -209,18 +241,18 @@ function agentFor(target: OutboundTarget, lookup: PinnedLookup, options: PinnedR
     agentCache.set(key, existing)
     return existing
   }
+  const timeout = options.idleSocketTimeoutMs ?? KEEP_ALIVE_IDLE_TIMEOUT_MS
   const agent = target.url.protocol === 'https:'
-    ? new HttpsAgent({ keepAlive: true, lookup })
-    : new HttpAgent({ keepAlive: true, lookup })
+    ? new HttpsAgent({ keepAlive: true, lookup, timeout })
+    : new HttpAgent({ keepAlive: true, lookup, timeout })
   agentCache.set(key, agent)
   const limit = options.maxAgents ?? DEFAULT_MAX_AGENTS
   while (agentCache.size > limit) {
     const oldest = agentCache.keys().next()
     if (oldest.done === true) break
-    // Deliberately NOT `destroy()`d: Node's `Agent.destroy()` also destroys
-    // sockets that are currently in use, which would cut a request in flight
-    // (an SSE stream, typically) for the sake of cache bookkeeping.
+    const evicted = agentCache.get(oldest.value)
     agentCache.delete(oldest.value)
+    if (evicted !== undefined) retireAgent(evicted)
   }
   return agent
 }
@@ -319,7 +351,20 @@ function bodyOf(init: RequestInit): { write: (request: ReturnType<typeof httpReq
   throw new TypeError('pinned transport: unsupported request body shape')
 }
 
-/** The stream a response body is read from, decoding a compressed answer. */
+/**
+ * The stream a response body is read from, decoding a compressed answer.
+ *
+ * AUDIT-2026-12-08 P1-5: the decoder used to be attached with
+ * `message.pipe(decoder)`. `pipe` does not forward the SOURCE's errors, so a
+ * gzip/deflate/br body that was cut mid-stream (`aborted`/`ECONNRESET`) or
+ * stalled until the request's abort fired left the decoder open forever —
+ * `response.text()`/`.json()` never settled and the plugin's serial lifecycle
+ * chain parked behind it. `pipeline` destroys the decoder with the source's
+ * error (and the source when the decoder fails), so the web stream errors.
+ * The request's `signal` (the caller's abort and `outboundFetch`'s deadline)
+ * destroys the request — and with it the response — in the body phase too; the
+ * `pipeline` is what lets that destruction reach the decoder.
+ */
 function bodyStream(message: IncomingMessage, headers: Headers): ReadableStream<Uint8Array> | null {
   const status = message.statusCode ?? 0
   // 1xx/204/205/304 carry no body, and the `Response` constructor refuses one.
@@ -335,7 +380,12 @@ function bodyStream(message: IncomingMessage, headers: Headers): ReadableStream<
       : encoding === 'br'
         ? createBrotliDecompress()
         : null
-  const stream: Readable = decoder === null ? message : message.pipe(decoder)
+  if (decoder !== null) {
+    // The callback is required by the API; the error already reaches the web
+    // stream through the destroyed decoder.
+    pipeline(message, decoder, () => undefined)
+  }
+  const stream: Readable = decoder ?? message
   if (decoder !== null) {
     // The decoded bytes are what the caller sees: an encoding header it cannot
     // act on (and the compressed length) would be a lie.
@@ -388,7 +438,7 @@ function noticeOnce(tag: string, message: string): void {
  * @returns the one-line notice.
  */
 function proxyModeNotice(route: Extract<ConnectorProxyRoute, { kind: 'proxy' }>): string {
-  return 'connector outbound proxy mode: 地址钉扎不可达（域名由代理解析），本地仅保留字面量/保留名判定'
+  return 'connector outbound proxy mode: 地址钉扎不可达（域名由代理解析），本地仅保留 URL 格式判定'
     + ` [proxy=${route.url.host}]`
 }
 
@@ -470,14 +520,14 @@ async function sendDirectPinned(
     method: (init.method ?? 'GET').toUpperCase(),
     headers,
     lookup,
-    // **Security invariant, not style.** This key must ALWAYS be present — a
+    // **Routing invariant, not style.** This key must ALWAYS be present — a
     // real pinned Agent in production, `false` for the TLS test seam — because
     // it is the key's ABSENCE that changes the route: Node then falls back to
     // the process-wide `http(s).globalAgent`, and under `NODE_USE_ENV_PROXY=1`
     // that global agent is the environment proxy. The proxy gets the NAME
     // (absolute-form request line / `CONNECT host:port`) and resolves it
-    // itself, so the verified address never reaches a socket — the exact
-    // DNS-rebinding TOCTOU this module closes, reopened silently. `agent:
+    // itself, so the resolved address never reaches a socket and the route
+    // decided by `resolveConnectorProxyRoute` is silently overridden. `agent:
     // false` is safe (Node builds a fresh default agent and does not consult
     // the global one); omitting the key is not. `agentFor` answers a pinned
     // keep-alive Agent in production and `false` only for the TLS seam, so

@@ -14,15 +14,16 @@
  *    provider WITHOUT discovery state, so the SDK re-discovered the
  *    authorization server from the MCP URL and POSTed the STORED refresh token
  *    to the token endpoint the MCP endpoint named.
- *  - **CN-9 (P2)** — the policy was pure syntax: a NAME that resolves into a
- *    private / link-local / loopback range passed where its literal was refused.
+ *  - **CN-9 (P2)** — superseded by the 2026-12-08 owner decision: address
+ *    classes are no longer judged (any network the employee can reach is in
+ *    scope). The fence's registered-origin scope and header hygiene are what
+ *    keep a resource server from steering the credential elsewhere.
  *
  * The end-to-end tests below use real HTTP servers on real sockets — one MCP
- * endpoint, one "definition IdP", one refused target — plus the real
- * `@modelcontextprotocol/client` transport and the real fence. The refused
- * target is addressed through `0.0.0.0`, the audit's own trick: the policy
- * refuses that literal while Linux routes the connection to loopback, so a leak
- * is counted by the very server that proves the URL is refused.
+ * endpoint, one "definition IdP", one unregistered target — plus the real
+ * `@modelcontextprotocol/client` transport and the real fence. The URL format
+ * check allows the unregistered target (plain http to loopback); the origin
+ * scope is what refuses it, and a leak would be counted by that very server.
  */
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -206,15 +207,14 @@ async function drive(transport: StreamableHTTPClientTransport): Promise<void> {
   await transport.close().catch(() => undefined)
 }
 
-describe('CN-1: the MCP transport seam applies the outbound URL policy', () => {
-  it('sends NOTHING to a policy-refused resource_metadata URL, and no request anywhere carries the credential', async () => {
+describe('CN-1: the MCP transport seam scopes where the credential may go', () => {
+  it('sends NOTHING to an unregistered resource_metadata origin, and no request anywhere carries the credential', async () => {
     const refusedHits: Hit[] = []
     const refused = await countingServer(refusedHits, 'refused', 'REFUSED-ACCESS')
-    // 0.0.0.0/8 is refused by the SYNTAX policy; on Linux connect() reaches
-    // loopback, so this URL is both "refused" and "would be counted if fetched".
-    const refusedPort = (refused as string).split(':').pop()
-    const metadataUrl = `http://0.0.0.0:${String(refusedPort)}/rm`
-    expect(() => assertOutboundUrlAllowed(metadataUrl, 'OAuth resource metadata'), 'the probe must use a URL the policy refuses').toThrowError(OutboundUrlBlockedError)
+    const metadataUrl = `${refused}/rm`
+    // Since 2026-12-08 the URL format check accepts it (plain http, loopback):
+    // the refusal below must come from the registered-origin scope.
+    expect(assertOutboundUrlAllowed(metadataUrl, 'OAuth resource metadata')).toBeInstanceOf(URL)
 
     const { base, hits } = await hostileWorld({ metadataUrl: () => metadataUrl })
     const idpHits: Hit[] = []
@@ -242,8 +242,8 @@ describe('CN-1: the MCP transport seam applies the outbound URL policy', () => {
     await drive(transport)
 
     const all = [...hits, ...refusedHits, ...idpHits]
-    // (1) the refused target was never contacted — 0 requests, not "an error".
-    expect(refusedHits, 'a URL the outbound policy refuses must receive 0 requests').toHaveLength(0)
+    // (1) the unregistered target was never contacted — 0 requests, not "an error".
+    expect(refusedHits, 'an origin the connector never registered must receive 0 requests').toHaveLength(0)
     // (2) no request anywhere outside the MCP endpoint carried a credential.
     const offEndpoint = all.filter(hit => !(hit.server === 'mcp' && hit.url === '/mcp'))
     expect(
@@ -272,8 +272,9 @@ describe('CN-1 (unit): the fenced fetch is fail-loud, scoped and header-clean', 
       bakedHeaders: { Authorization: 'Bearer VICTIM-ACCESS', 'x-api-key': 'CONNECTOR-HEADER-SECRET' },
       locale: () => 'zh',
     })
-    // No attached scope: the general policy still decides (0.0.0.0 is refused).
-    await expect(fenced('http://0.0.0.0:9/rm', { method: 'GET' })).rejects.toBeInstanceOf(OutboundUrlBlockedError)
+    // No attached scope: the URL format check still decides (a non-http(s)
+    // scheme is refused; address classes are not judged since 2026-12-08).
+    await expect(fenced('ftp://127.0.0.1:9/rm', { method: 'GET' })).rejects.toBeInstanceOf(OutboundUrlBlockedError)
     expect(seen, 'a refused URL must never reach the base fetch').toHaveLength(0)
 
     // Same origin: the connector's baked credential headers stay.

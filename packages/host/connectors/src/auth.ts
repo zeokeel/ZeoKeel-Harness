@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { ConnectorAuthRequest, ConnectorDef, DeviceAuthConfig, OAuthAuthConfig } from './types.ts'
 import type { ConnectorCredential } from './store.ts'
-import { assertOutboundUrlAllowed, OutboundTimeoutError, OutboundUrlBlockedError, outboundFetch } from './outbound.ts'
+import { assertOutboundUrlAllowed, OutboundTimeoutError, OutboundUrlBlockedError, outboundFetch, readOutboundJson } from './outbound.ts'
 import { expiryFromResponse } from './token-lifetime.ts'
 import { DEFAULT_HOST_LOCALE, hostT, type HostLocale } from './host-copy.ts'
 import { ConnectorError } from './connector-error.ts'
@@ -267,7 +267,7 @@ async function registerClient(
   }, outbound)
   const response = await outboundFetch(registrationEndpoint, 'OAuth 客户端注册端点', call.init, call.options)
   if (!response.ok) throw new Error(hostT(outboundLocale(outbound), 'auth.registrationFailed', { status: String(response.status) }))
-  const data = (await response.json()) as { client_id?: string }
+  const data = (await readOutboundJson(response, 'OAuth 客户端注册端点', outboundLocale(outbound))) as { client_id?: string }
   if (!data.client_id) throw new Error(hostT(outboundLocale(outbound), 'auth.registrationMissingClientId'))
   return data.client_id
 }
@@ -375,7 +375,7 @@ export async function discoverMcpOAuth(mcpUrl: string, outbound: OutboundCallOpt
     const metadataCall = outboundCall({ headers: { Accept: 'application/json' } }, outbound)
     const metadataResponse = await outboundFetch(metadataUrl, 'OAuth resource metadata', metadataCall.init, metadataCall.options)
     if (!metadataResponse.ok) continue
-    const resourceMetadata = (await metadataResponse.json()) as ProtectedResourceMetadata
+    const resourceMetadata = (await readOutboundJson(metadataResponse, 'OAuth resource metadata', locale)) as ProtectedResourceMetadata
     const authorizationServer = resourceMetadata.authorization_servers?.[0]
     if (!authorizationServer) continue
 
@@ -391,7 +391,7 @@ export async function discoverMcpOAuth(mcpUrl: string, outbound: OutboundCallOpt
     const asCall = outboundCall({ headers: { Accept: 'application/json' } }, outbound)
     const metadataResponse2 = await outboundFetch(wellKnownUrl.toString(), 'OAuth authorization server metadata', asCall.init, asCall.options)
     if (!metadataResponse2.ok) continue
-    const meta = (await metadataResponse2.json()) as OAuthServerMetadata
+    const meta = (await readOutboundJson(metadataResponse2, 'OAuth authorization server metadata', locale)) as OAuthServerMetadata
     if (!meta.authorization_endpoint || !meta.token_endpoint) continue
     // The RFC 8414 document names the endpoints that will receive the
     // authorization code and the PKCE verifier: check all three before use.
@@ -627,7 +627,7 @@ async function runOAuth(def: ConnectorDef, options: AuthRunOptions): Promise<Par
   )
   const response = await flowFetch(tokenUrl, 'OAuth token 端点', tokenCall.init, tokenCall.options)
   if (!response.ok) throw authRequired(hostT(locale, 'auth.tokenExchangeFailed', { status: String(response.status) }))
-  const data = (await response.json()) as Record<string, unknown>
+  const data = (await readOutboundJson(response, 'OAuth token 端点', locale)) as Record<string, unknown>
   const accessToken = String(data.access_token ?? '')
   if (!accessToken) throw authRequired(hostT(locale, 'auth.tokenMissingAccessToken'))
   return {
@@ -689,7 +689,7 @@ export async function refreshOAuthToken(
     throw error
   }
   if (!response.ok) return null
-  const data = (await response.json()) as Record<string, unknown>
+  const data = (await readOutboundJson(response, 'OAuth token 端点', outboundLocale(outbound))) as Record<string, unknown>
   const accessToken = String(data.access_token ?? '')
   if (!accessToken) return null
   return {

@@ -625,9 +625,45 @@ func verifyAppDBHandle(ctx context.Context, dataRoot, appID string, db *appdb.DB
 //   - **自愈**：事务被 appdb 的硬超时看门狗回滚、或持有者请求异常结束之后，
 //     `InTx()` 转假 ⇒ 后续请求自动恢复，不需要重启或人工干预（marker 只影响"谁是
 //     持有者"，安全判定始终看 InTx）。
+//
+// # 请求级视图（AUDIT-2026-12-08 W-1 / W-2）
+//
+// 句柄被同应用的并发请求共享，所以凡是"这个请求"的状态都不能透传句柄：
+//   - InTx 只对事务持有者为真：hostcap 的事务闸门据此拒绝非 DB 宿主调用，
+//     透传句柄状态会让 B 请求的 log / assets.read 因 A 的事务被误拒；
+//   - Stats 的 Rows/Bytes 在本结构上按请求累计（读计返回行与字节，写计影响行数），
+//     句柄级累计值从不清零、混入并发请求，不能当"本请求"的诊断字段。
 type appDBConn struct {
 	*appdb.DB
 	handle *appDBHandle
+	// rows / bytes 是本请求的计量。guest 的宿主调用在单个实例里是串行的，
+	// 用原子量只是为了让收尾读取与（被杀后仍在返回的）调用之间没有数据竞争。
+	rows  atomic.Int64
+	bytes atomic.Int64
+}
+
+// InTx 报告**本请求**是否持有事务（W-1）：底层有事务且持有者是自己。
+// 安全判定不依赖它 —— 外来请求的 DB 调用仍由 foreignTxError 按句柄权威状态拒绝。
+func (c *appDBConn) InTx() bool {
+	if c == nil || c.DB == nil {
+		return false
+	}
+	if c.handle == nil {
+		return c.DB.InTx()
+	}
+	return c.DB.InTx() && c.handle.txOwner.Load() == c
+}
+
+// requestStats 返回本请求的行数/字节计量，不碰文件系统（serveWasm 收尾用）。
+func (c *appDBConn) requestStats() (rows, bytes int64) {
+	return c.rows.Load(), c.bytes.Load()
+}
+
+// Stats 以本请求的计量覆盖句柄级累计值（W-2）；结构信息仍取句柄。
+func (c *appDBConn) Stats() capapi.DBStats {
+	st := c.DB.Stats()
+	st.Rows, st.Bytes = c.requestStats()
+	return st
 }
 
 // foreignTxError 判断"底层正处在**别的请求**的事务里"。
@@ -691,12 +727,14 @@ func (c *appDBConn) Query(ctx context.Context, p abi.SQLParams) (abi.QueryResult
 	if err := c.foreignTxError(); err != nil {
 		return abi.QueryResult{}, err
 	}
-	res, err := c.DB.Query(ctx, p)
+	res, n, err := c.DB.QueryMetered(ctx, p)
 	c.notePoison(err)
 	if err == nil {
 		if ferr := c.foreignTxError(); ferr != nil {
 			return abi.QueryResult{}, ferr
 		}
+		c.rows.Add(int64(len(res.Rows)))
+		c.bytes.Add(n)
 	}
 	return res, err
 }
@@ -708,6 +746,9 @@ func (c *appDBConn) Exec(ctx context.Context, p abi.SQLParams) (abi.ExecResult, 
 	defer c.unlockTxGate()
 	res, err := c.DB.Exec(ctx, p)
 	c.notePoison(err)
+	if err == nil {
+		c.rows.Add(res.RowsAffected)
+	}
 	return res, err
 }
 

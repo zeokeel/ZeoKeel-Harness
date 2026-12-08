@@ -43,7 +43,8 @@ type DB interface {
 	// Rollback 回滚当前事务；p.TxID 非零时校验一致性。
 	// 同 Commit：非事务持有者一律被拒（否则第三方能把别人的事务回滚掉、连带丢失其写）。
 	Rollback(ctx context.Context, p abi.TxParams) error
-	// InTx 报告当前是否有打开的事务（事务内禁止其他宿主调用，§4.4）。
+	// InTx 报告**本请求**是否处在自己打开的事务里（事务内禁止其他宿主调用，§4.4）。
+	// 共享句柄的实现必须按请求回答：别的请求持有事务不算（AUDIT-2026-12-08 W-1）。
 	InTx() bool
 	// Close 关闭连接（每请求结束后由运行时调用；实现可做连接复用策略由实现决定）。
 	Close() error
@@ -53,7 +54,7 @@ type DB interface {
 
 // DBStats 是应用库的本次请求计量与结构信息。
 type DBStats struct {
-	// Rows 是本次请求返回的行数累计。
+	// Rows 是本次请求的行数累计：读返回的行 + 写影响的行。
 	Rows int64
 	// Bytes 是本次请求返回的字节数累计。
 	Bytes int64

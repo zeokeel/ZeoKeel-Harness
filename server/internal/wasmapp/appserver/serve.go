@@ -499,9 +499,8 @@ func (s *Server) serveWasm(w http.ResponseWriter, r *http.Request, appID string,
 	// 诊断的版本维度：本次请求实际执行的版本（不是"最新版本"）。
 	metrics.Version = rel.Version
 	metrics.QueueWaitMS = ticket.EnqueuedMS
-	st := db.Stats()
-	metrics.DBRows = st.Rows
-	metrics.DBBytes = st.Bytes
+	// 本请求的计量（W-2）：不走 Stats()，那里还会 stat 两次库文件，诊断字段用不到。
+	metrics.DBRows, metrics.DBBytes = db.requestStats()
 
 	// 句柄回收判据（§11 的连接污染兜底）：请求在"可能有语句被放弃"的形态下结束
 	// （超时 / 被杀 / 宿主调用超预算）时，句柄可能已被 appdb 标脏 ⇒ 下一次 release

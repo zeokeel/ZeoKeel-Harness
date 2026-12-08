@@ -25,16 +25,27 @@ import (
 // 多个读可以真正并发（WAL 下也不与写者互斥）。事务内、连接被污染、连接正在重建这三种
 // 情况退化到 withSerialConn（串行，语义与改造前一致）。
 func (d *DB) Query(ctx context.Context, p abi.SQLParams) (abi.QueryResult, error) {
+	out, _, err := d.QueryMetered(ctx, p)
+	return out, err
+}
+
+// QueryMetered 与 Query 相同，额外返回本次结果的字节计量。
+//
+// 为什么单独导出（AUDIT-2026-12-08 W-2）：句柄被同应用的并发请求共享，句柄级累计计数
+// 无法拆回"某一个请求读了多少"；每请求包装层（appserver.appDBConn）用这里的返回值
+// 自己累计诊断字段 db_rows / db_bytes。
+func (d *DB) QueryMetered(ctx context.Context, p abi.SQLParams) (abi.QueryResult, int64, error) {
 	// 闸门与参数规整是纯 CPU 动作，放在取连接之前（不占槽、不占锁）。
 	if _, err := checkStatement(p.SQL, kindSelect); err != nil {
-		return abi.QueryResult{}, err
+		return abi.QueryResult{}, 0, err
 	}
 	args, appErr := normalizeArgs(p.Args)
 	if appErr != nil {
-		return abi.QueryResult{}, appErr
+		return abi.QueryResult{}, 0, appErr
 	}
 
 	var out abi.QueryResult
+	var outBytes int64
 	err := d.withReadConn(ctx, func(conn *sql.Conn) error {
 		cctx, cancel := d.stmtContext(ctx)
 		defer cancel()
@@ -127,12 +138,13 @@ func (d *DB) Query(ctx context.Context, p abi.SQLParams) (abi.QueryResult, error
 		out.Truncated = truncated
 		d.rows.Add(int64(len(out.Rows)))
 		d.bytes.Add(totalBytes)
+		outBytes = totalBytes
 		return nil
 	})
 	if err != nil {
-		return abi.QueryResult{}, err
+		return abi.QueryResult{}, 0, err
 	}
-	return out, nil
+	return out, outBytes, nil
 }
 
 // projectColumns 计算结果投影：返回要保留的列下标与列名，剥掉平台保留列（§5.2）。

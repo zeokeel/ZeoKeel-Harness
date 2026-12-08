@@ -8699,15 +8699,32 @@ function checkWasmGateWiring(file, document, notes) {
         detail: `[SK-12] ${label} 打开了 continue-on-error ⇒ 判定永远不会失败。`,
       })
     }
+    // 2026-12-08 改判据：**允许"某些触发面上没有 PG"，但那条路径必须显式声明
+    // `--allow-db-skip`**。原判据是"所在 job 必须提供 `PG_DSN_TEST`"，理由写得很准
+    // （没有真 PG 时 wasm 的 appserver 用例会 t.Skip，判定必然红 ⇒ 接进无 PG 的 job
+    // 等于接了个恒红判据）。但 PR 上**故意不起 PG**（见 `docs/decisions/
+    // 2026-12-08-pr-go-tests-without-pg.md`：go test 419s → 132s）之后，"恒红"不再成立 ——
+    // 因为同一份改动给 checker 加了 `--allow-db-skip`，它只放过"原因确实是
+    // `postgres unavailable`"的 skip，其余照旧判红。
+    //
+    // 新判据（两个方向都判，不留"两条路都空"的缝）：
+    //   ① 这一步的命令里带 `--allow-db-skip` ⇒ **不要求** `PG_DSN_TEST`
+    //      （无 PG 的触发面走这条路；判据的严格性由 checker 自己保证）；
+    //   ② 不带 `--allow-db-skip` ⇒ 仍然**必须**提供 `PG_DSN_TEST`（原判据逐字保留）。
+    // 之所以不做成"二选一都行、缺了也不红"：那正是原注释警告的"恒红判据被关掉"
+    // 的反面 —— 一个既不声明无库模式、又不提供库的门禁，红起来时没人知道该信谁。
     const jobPg = hit.job?.env?.PG_DSN_TEST
     const stepPg = hit.step?.env?.PG_DSN_TEST
     const pg = typeof stepPg === 'string' && stepPg.trim() !== '' ? stepPg : jobPg
-    if (typeof pg !== 'string' || pg.trim() === '') {
+    const declaresDbSkip = /--allow-db-skip/u.test(scriptOf(hit.step))
+    if (!declaresDbSkip && (typeof pg !== 'string' || pg.trim() === '')) {
       failures.push({
         name: file,
         line: 0,
-        detail: `[SK-12] ${label} 所在的 job 没有 \`PG_DSN_TEST\``
-          + '\n  ⇒ 没有真 PG 时 wasm 的 appserver 用例会 t.Skip,判定必然红 ⇒ 接进无 PG 的 job 等于接了个恒红判据。',
+        detail: `[SK-12] ${label} 所在的 job 没有 \`PG_DSN_TEST\`，这一步也没有声明 \`--allow-db-skip\``
+          + '\n  ⇒ 两条路都空：没有真 PG 时 wasm 的 appserver 用例会 t.Skip，而 checker 又不会'
+          + '放过这些 skip ⇒ 判定必然红（接了个恒红判据）。二选一：给 `PG_DSN_TEST`，'
+          + '或在这条命令上加 `--allow-db-skip` 明确声明"本触发面故意不起库"。',
       })
     }
   }

@@ -1048,8 +1048,12 @@ jobs:
     # `PG_DSN_TEST` 只在非 PR 时设置：不设时 `internal/serverstore/dbtest.go` 的
     # `requireTestPG` 会把 DB 用例标记为 Skip（这是该函数既有的设计，
     # `server/Makefile` 的 `make test` 注释也写着"不依赖数据库，无 PG 时自动 Skip"）。
-    env:
-      PG_DSN_TEST: ${{ github.event_name == 'pull_request' && '' || 'postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable' }}
+    # ⚠️ **不要在 job 级 env 里用三元表达式给 `PG_DSN_TEST` 赋"空值"**（2026-12-08 实测踩过）：
+    # GitHub 表达式里 `''` 是 **falsy**，所以 `cond && '' || dsn` **永远**得到 `dsn` ——
+    # PR 上照样把 DSN 设进环境，`cmd/server` 的 `requireRealDB` 看到
+    # `os.Getenv("PG_DSN_TEST") != ""` 为真 ⇒ 判"显式配置了真库却连不上"⇒ 27 个用例红。
+    # 现在 `PG_DSN_TEST` **只在需要它的那一步**用**步骤级** env 给（见 `Go tests` 步的
+    # `PG_DSN_TEST:`，由同一个 `if:` 守卫），PR 上这个变量**根本不存在**。
     steps:
       - uses: actions/checkout@v7
       # GitHub Actions services 不支持自定义 container command 覆盖
@@ -1179,8 +1183,20 @@ jobs:
       - name: Go tests (repo-wide) + WASM case-level report
         # tag 上不重跑（见 Full gate 的说明）；PR / master push 上是唯一执行点。
         if: github.ref_type != 'tag'
+        # `PG_DSN_TEST` **只在非 PR 上导出**（见下面 run 块开头那行 `export`）。
+        # 为什么不用步骤级 `env:` + 表达式：GitHub 表达式里 `''` 是 **falsy**，
+        # `cond && '' || dsn` 永远等于 `dsn`；`|| null` 也不可靠（`null` 会被渲染成空串，
+        # 仍然是"变量存在但为空"）。而 `cmd/server` 的 `requireRealDB` 只要看到
+        # `os.Getenv("PG_DSN_TEST") != ""` 为真就判"显式配了真库却连不上" ⇒ 27 个用例红
+        # （2026-12-08 实测）。所以在 shell 里**条件 export**：PR 上这个变量根本不存在。
         run: |
           set -euo pipefail
+          # PR 上**不导出** `PG_DSN_TEST`（变量不存在 ⇒ DB 用例按既有设计 skip）；
+          # 非 PR 上导出（PG 已由上面的 `Start PostgreSQL` 起好）。
+          # 详见步骤注释：不要改成 env 表达式，`''` 是 falsy。
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            export PG_DSN_TEST="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+          fi
           # 报告**不进 CI 日志**:上千个用例的 JSON 会把 job log 刷爆,而 GitHub 会截断
           # 中段(本仓踩过"失败用例名被自己人挤出日志")⇒ 重定向落盘,失败时另存 artifact。
           GO_TEST_STATUS=0

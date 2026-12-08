@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -549,11 +550,18 @@ func (r *Runtime) pump(ctx context.Context, req *Request, lim InstanceLimits, cl
 	// 计数包在 bufio **里面**：读预取也算"应用写出来的输出"（宁可多算，不可少算）。
 	counter := &countingReader{r: stdoutR}
 	reader := bufio.NewReaderSize(counter, 64<<10)
+	// rpcBytes 是已读完的 RPC 请求帧的线上字节数，从总量里扣除（AUDIT-2026-12-08 W-14）。
+	//
+	// 判断依据：本闸门的口径是**响应体**总输出（常量取 AppResponseBodyMaxBytes，作者文档
+	// 写的也是"响应体总输出 8 MiB"），而 RPC 请求帧是应用向宿主要东西，不是输出。修前一个
+	// 做了大量合法宿主调用的应用会被报成"应用输出超过总上限"，文案与原因都对不上。RPC
+	// 洪水本身由 guest 墙钟预算与宿主调用预算约束；日志行与响应帧仍全额计入。
+	var rpcBytes int
 
 	for {
 		// §4.6「协议帧单行上限 1 MiB」+ §7.4「单行/总输出超限 ⇒ RUNTIME_OUTPUT_OVERRUN」。
 		// 总量上限取响应体上限（数值唯一真源在 limits，未在别处硬编码）。
-		if counter.n > limits.AppResponseBodyMaxBytes {
+		if counter.n-rpcBytes > limits.AppResponseBodyMaxBytes {
 			out.fatal = outputOverrunError(
 				fmt.Sprintf("应用输出超过总上限 %s（单帧上限 %s，保证可交付 %s）",
 					fmtBytes(limits.AppResponseBodyMaxBytes), fmtBytes(abi.MaxFrameBytes), fmtBytes(abi.MaxResponseBodyBytes)),
@@ -608,6 +616,7 @@ func (r *Runtime) pump(ctx context.Context, req *Request, lim InstanceLimits, cl
 			return
 
 		case abi.FrameRPC:
+			rpcBytes += frameWireBytes(len(payload))
 			if fatal := r.handleRPC(ctx, req, lim, clock, guestCtx, guest, mod, payload, out); fatal != nil {
 				out.fatal = fatal
 				return
@@ -620,6 +629,11 @@ func (r *Runtime) pump(ctx context.Context, req *Request, lim InstanceLimits, cl
 			return
 		}
 	}
+}
+
+// frameWireBytes 是载荷 n 字节的帧在线上的总字节数：帧头 RS + 十进制长度 + '\n'，再加载荷。
+func frameWireBytes(n int) int {
+	return 1 + len(strconv.Itoa(n)) + 1 + n
 }
 
 // handleRPC 处理一条应用发来的 JSON-RPC 请求。

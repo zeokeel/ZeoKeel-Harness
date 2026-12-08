@@ -368,7 +368,8 @@ func killErrorPages(code apperr.Code, msg string, pages uint32) *apperr.Error {
 //
 // 背景：响应体有**三层**数字，作者真正能操作的只有最小那层：
 //
-//	8 MiB   = 平台侧"guest 写出多少字节"的总输出闸门（internal 口径）；
+//	8 MiB   = 平台侧"guest 写出多少字节"的总输出闸门（internal 口径；日志行 + 响应帧，
+//	          不含 RPC 请求帧 —— 那是向宿主要东西，不是输出，AUDIT-2026-12-08 W-14）；
 //	1 MiB   = 单帧原始字节上限（响应必须装进一帧）；
 //	168 KiB = **保证可交付**（按 JSON 最坏转义折算，abi.MaxResponseBodyBytes）。
 //

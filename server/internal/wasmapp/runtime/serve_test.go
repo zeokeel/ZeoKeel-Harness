@@ -469,6 +469,21 @@ func TestServe_TotalOutputOverrun(t *testing.T) {
 	t.Logf("总量超限：%s", res.KillReason.Message)
 }
 
+// AUDIT-2026-12-08 W-14：RPC 请求帧不计入"应用输出"总量。修前总量闸门数的是 guest
+// stdout 的全部字节，一个做了大量合法宿主调用的应用会被报成"应用输出超过总上限"——
+// 而文档与常量都把 8 MiB 定义为**响应体**总输出（"总量上限取响应体上限"）。
+func TestServe_RPCFramesDoNotCountAsOutput(t *testing.T) {
+	req := testRequest("/rpcmany", newFakeHost())
+	req.Budgets.GuestBudget = 20 * time.Second
+	res := serveCompiled(t, sharedRuntime(t), appModule(t), req)
+	if res.KillReason != nil {
+		t.Fatalf("合计 > 8 MiB 的合法宿主调用不应被判输出超限：%s %s", res.KillReason.Code, res.KillReason.Message)
+	}
+	if res.Response.Status != 200 {
+		t.Fatalf("应用应正常响应 200，得到 %d", res.Response.Status)
+	}
+}
+
 // 响应帧本身超过单帧上限（1 MiB）⇒ ErrFrameTooLarge ⇒ RUNTIME_OUTPUT_OVERRUN。
 //
 // ⚠️ 这条判据只需**长度前缀**（9 字节：RS + 十进制长度 + '\n'）就能触发：夹具

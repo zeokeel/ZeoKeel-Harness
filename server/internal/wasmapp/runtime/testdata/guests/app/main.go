@@ -162,6 +162,17 @@ func main() {
 				return
 			}
 		}
+	case "/rpcmany":
+		// AUDIT-2026-12-08 W-14：大量合法宿主调用（RPC 请求帧合计 > 8 MiB）之后正常响应。
+		// RPC 请求帧是"应用向宿主要东西"，不是应用输出；它们不得撞上"应用输出超过总上限"。
+		msg := strings.Repeat("r", 64<<10)
+		for i := 0; i < 150; i++ {
+			if _, code := call("log", map[string]any{"level": "info", "message": msg}); code != "" {
+				respond(500, map[string]any{"host_error": code, "at": i})
+				return
+			}
+		}
+		respond(200, map[string]any{"calls": 150})
 	case "/bigframe":
 		// 响应帧本身超过单帧上限（1 MiB）：ReadFrame 侧报 ErrFrameTooLarge。
 		writeOversizedFrame()

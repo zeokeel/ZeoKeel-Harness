@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,9 +29,20 @@ const maxMessagesBody = 64 << 20
 // 兼容两种 usage 位置(Anthropic 流式):message_start 事件把 usage 嵌在
 // message.usage,message_delta 事件放在顶层 usage。
 func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
+	pt, ct, cache, _, ok, err = anthropicUsageDetail(raw)
+	return pt, ct, cache, ok, err
+}
+
+// anthropicUsageDetail 同 anthropicUsage,另返回 fromStart = usage 取自 message_start
+// 形态(嵌在 message.usage)。
+//
+// AUDIT-2026-12-08 P1-1:官方 message_start 的 usage.output_tokens 恒为占位的 1
+// (输出侧的真值只在 message_delta 里)。流式泵据 fromStart 丢弃该占位值,否则
+// ct=1 让兜底条件不成立 ⇒ message_delta 之前截断/断开时已交付的正文免单。
+func anthropicUsageDetail(raw []byte) (pt, ct, cache int64, fromStart, ok bool, err error) {
 	data := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("data:")))
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
-		return 0, 0, 0, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	var chunk struct {
 		Usage *struct {
@@ -51,7 +61,7 @@ func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(data, &chunk); err != nil {
-		return 0, 0, 0, false, err
+		return 0, 0, 0, false, false, err
 	}
 	var u *struct {
 		InputTokens              int64 `json:"input_tokens"`
@@ -63,9 +73,10 @@ func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
 		u = chunk.Usage
 	} else if chunk.Message != nil {
 		u = chunk.Message.Usage
+		fromStart = u != nil
 	}
 	if u == nil {
-		return 0, 0, 0, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	// Anthropic 计费口径(P1-9):input_tokens 本身不含缓存部分,故总输入 =
 	// input + cache_read + cache_creation;cache_read 按缓存价计费,其余
@@ -79,7 +90,7 @@ func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
 	cache = clampTokensNonNeg(u.CacheReadInputTokens)
 	total := satAddTokensNonNeg(clampTokensNonNeg(u.InputTokens), cache)
 	total = satAddTokensNonNeg(total, clampTokensNonNeg(u.CacheCreationInputTokens))
-	return total, clampTokensNonNeg(u.OutputTokens), cache, true, nil
+	return total, clampTokensNonNeg(u.OutputTokens), cache, fromStart, true, nil
 }
 
 // serveAnthropicJSON passes a non-stream Anthropic Messages response through
@@ -224,23 +235,76 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 	var settledSearch int64
 	// ptSeen/ctSeen = 收到过**可用**的输入/输出侧计量(>0 才算;r7 r7f1-4)。
 	var ptSeen, ctSeen bool
-	for {
-		// 5#9/5#10: stop pumping once the client context is gone
-		if c.Request.Context().Err() != nil {
+
+	// 常驻读行 goroutine + 空闲节拍(S-5:不再每行新建 goroutine + timer)。
+	rd := startStreamLineReader(br, resp.Body)
+	readerStopped := false
+	stopReader := func() {
+		if !readerStopped {
+			readerStopped = true
+			rd.shutdown()
+		}
+	}
+	defer stopReader()
+	idleTick := time.NewTicker(streamIdleTick())
+	defer idleTick.Stop()
+	lastLineAt := time.Now()
+	// P1-1(AUDIT-2026-12-08):客户端断开后与 chat 路径(F4)一样继续 drain 上游,
+	// 直到拿到 message_delta 的真实 output_tokens 或 drain 截止;此前直接 break,
+	// 只能按已交付字节估算(且被 message_start 的占位 output_tokens:1 挡掉)。
+	// forwardAnthropic 的流式 context 已与客户端断开解耦,上游会继续发送。
+	drainDeadline := time.Time{}
+	markClientGone := func(reason string) {
+		if !clientGone {
 			clientGone = true
-			stopReason = "client_gone"
+			stopReason = reason
+			drainDeadline = time.Now().Add(streamDrainTimeout)
+		}
+	}
+pump:
+	for {
+		if !clientGone && c.Request.Context().Err() != nil {
+			markClientGone("client_gone")
+		}
+		if clientGone && time.Now().After(drainDeadline) {
+			stopReason = "client_gone_drain_timeout"
 			break
 		}
-		line, err := readLineWithIdle(br, streamIdleTimeout)
+		var r streamLine
+		select {
+		case r = <-rd.lines:
+			lastLineAt = time.Now()
+		case <-idleTick.C:
+			if time.Since(lastLineAt) > streamIdleTimeout {
+				stopReason = "idle_timeout"
+				log.Printf("gateway: anthropic stream idle timeout after %v, terminating", streamIdleTimeout)
+				if !clientGone {
+					fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应空闲超时"}}`)
+					if fl != nil {
+						touchSSEWriteDeadline(c)
+						fl.Flush()
+					}
+				}
+				break pump
+			}
+			continue
+		case <-c.Request.Context().Done():
+			markClientGone("client_gone")
+			continue
+		}
+		line, err := r.line, r.err
 		if len(line) > 0 {
 			line = string(redactSecrets([]byte(line), secrets))
 			if s := strings.TrimSpace(line); strings.HasPrefix(s, "data:") {
 				// 0085：搜索结果块通常在 message_delta（最后一条 usage）之前到达；
 				// 每行都喂给计数器，保证回填时带上的次数是最新的。
 				searches.observe([]byte(s))
-				if lpt, lct, lcache, ok, perr := anthropicUsage([]byte(s)); perr != nil {
+				if lpt, lct, lcache, fromStart, ok, perr := anthropicUsageDetail([]byte(s)); perr != nil {
 					log.Printf("gateway: parse anthropic usage line: %v", perr)
 				} else if ok {
+					if fromStart {
+						lct = 0 // P1-1:message_start 的 output_tokens 是占位值,输出侧只认 message_delta
+					}
 					if lpt > 0 {
 						pt = lpt
 						ptSeen = true
@@ -279,28 +343,19 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 			if !sawTerminal && streamTerminalMarkerSeen(line) {
 				sawTerminal = true
 			}
-			if _, werr := c.Writer.WriteString(line); werr != nil {
-				clientGone = true
-				stopReason = "client_write_failed"
-				break
-			}
-			if fl != nil {
-				touchSSEWriteDeadline(c)
-				fl.Flush()
-			}
-		}
-		if err != nil {
-			if errors.Is(err, errStreamIdleTimeout) {
-				stopReason = "idle_timeout"
-				log.Printf("gateway: anthropic stream idle timeout after %v, terminating", streamIdleTimeout)
-				fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应空闲超时"}}`)
-				if fl != nil {
+			if !clientGone {
+				if _, werr := c.Writer.WriteString(line); werr != nil {
+					markClientGone("client_write_failed")
+				} else if fl != nil {
 					touchSSEWriteDeadline(c)
 					fl.Flush()
 				}
-			} else if !sawTerminal && !clientGone {
-				// R15C-R-02：上游在 message_stop 之前断连 —— 与 idle / 单行过大
-				// 两条异常出口同形地显式收尾（in-band error 事件 + 可检索日志），
+			}
+		}
+		if err != nil {
+			if !sawTerminal && !clientGone {
+				// R15C-R-02：上游在 message_stop 之前断连（或单行超过上限）—— 与 idle
+				// 异常出口同形地显式收尾（in-band error 事件 + 可检索日志），
 				// 否则调用方无法区分"答完了"与"上游挂了"。客户端已断开时不做
 				// （写不回响应，且那种"截断"是客户端自己造成的）。
 				stopReason = "upstream_truncated"
@@ -318,6 +373,7 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 			break
 		}
 	}
+	stopReader()
 	// 未以空行收尾的尾部事件也要落地(rc3-3)。
 	if n, isContent := contentTracker.flush(); isContent {
 		deliveredContentChunks++

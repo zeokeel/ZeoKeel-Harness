@@ -53,10 +53,6 @@ const STREAM_IDLE_TIMEOUT = 90 * time.Second
 // streamIdleTimeout is test-injectable, defaulting to STREAM_IDLE_TIMEOUT.
 var streamIdleTimeout = STREAM_IDLE_TIMEOUT
 
-// errStreamIdleTimeout is returned by readLineWithIdle when no upstream data
-// arrived within the idle window.
-var errStreamIdleTimeout = errors.New("upstream stream idle timeout")
-
 // maxStreamLineBytes caps a single upstream SSE line (P2-8): a stream line has
 // no newline until the upstream decides to send one, so an unterminated line
 // must not be buffered unboundedly (实测 24MiB 无换行行 → +18MiB 堆). On
@@ -675,35 +671,22 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	// 不足以关掉输入侧补估(旧判据 usageSeen 会被它击穿 ⇒ prompt 记 0 少收)。
 	var ptSeen, ctSeen bool
 
-	// 读行 goroutine(单 goroutine 常驻,零 per-line 分配)。stopRead 用于
-	// 主循环提前退出时解除阻塞;客户端断开**不**停止读取(F4:继续 drain
-	// 上游直到拿到 usage chunk,否则按已转发内容估算,不允许白嫖)。
-	type lineRes struct {
-		line string
-		err  error
-	}
-	lines := make(chan lineRes, 64)
-	readGone := make(chan struct{})
-	stopRead := make(chan struct{})
-	go func() {
-		defer close(readGone)
-		for {
-			l, e := readLineBounded(br, maxStreamLineBytes)
-			select {
-			case lines <- lineRes{l, e}:
-			case <-stopRead:
-				return
-			}
-			if e != nil {
-				return
-			}
+	// 读行 goroutine(单 goroutine 常驻,与 Anthropic 泵共用 startStreamLineReader)。
+	// 客户端断开**不**停止读取(F4:继续 drain 上游直到拿到 usage chunk,否则按已转发
+	// 内容估算,不允许白嫖)。
+	rd := startStreamLineReader(br, resp.Body)
+	readerStopped := false
+	stopReader := func() {
+		if !readerStopped {
+			readerStopped = true
+			rd.shutdown()
 		}
-	}()
-	defer close(stopRead)
+	}
+	defer stopReader()
 
-	// idle 检查:每 1s 看一次"距上次收到行的间隔",超过 streamIdleTimeout
+	// idle 检查:按 streamIdleTick 节拍看"距上次收到行的间隔",超过 streamIdleTimeout
 	// 即超时(上游挂死保护,客户端断开后的 drain 也受此约束)。
-	idleTick := time.NewTicker(time.Second)
+	idleTick := time.NewTicker(streamIdleTick())
 	defer idleTick.Stop()
 	lastLineAt := time.Now()
 	// F4:客户端断开后的 drain 上限,防止上游长时间占资源。
@@ -718,7 +701,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 			break
 		}
 		select {
-		case r := <-lines:
+		case r := <-rd.lines:
 			lastLineAt = time.Now()
 			if len(r.line) > 0 {
 				line := string(redactSecrets([]byte(r.line), secrets))
@@ -853,11 +836,8 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 			break
 		}
 	}
-	// 等待读 goroutine 退出(defer resp.Body.Close 释放阻塞读)
-	select {
-	case <-readGone:
-	case <-time.After(time.Second):
-	}
+	// 停读并等读 goroutine 退出:先关 Body 解除阻塞读(S-16:drain 截止时不再白等 1s)。
+	stopReader()
 	// 未以空行收尾的尾部事件也要落地(rc3-3):少一次 flush 就可能把"已交付的
 	// 正文"判成没交付 ⇒ 整条流零落账。
 	if n, isContent := contentTracker.flush(); isContent {
@@ -915,38 +895,6 @@ func readLineBounded(br *bufio.Reader, max int) (string, error) {
 		default:
 			return string(buf), nil
 		}
-	}
-}
-
-// readLineWithIdle reads a line, failing with errStreamIdleTimeout if no
-// bytes arrive within idle. A blocked read goroutine is released by the
-// caller's deferred resp.Body.Close() once this returns.
-// 2026-08-31 性能优化:每行创建 goroutine+channel+timer 在 2000 并发长流下
-// 开销极大(400 万次分配)。缓冲 channel 复用——但 bufio 阻塞读仍需 goroutine;
-// 见 serveStream 的 readLineCh 单 goroutine 模式批量读行(原实现保留此函数
-// 供 messages 路径等使用,其行频率低)。
-// P2-8:内部走 readLineBounded,单行超过 maxStreamLineBytes 时返回
-// errStreamLineTooLong(调用方中断该流),不再无上限累积。
-func readLineWithIdle(br *bufio.Reader, idle time.Duration) (string, error) {
-	if idle <= 0 {
-		return readLineBounded(br, maxStreamLineBytes)
-	}
-	type lineRes struct {
-		line string
-		err  error
-	}
-	ch := make(chan lineRes, 1)
-	go func() {
-		l, e := readLineBounded(br, maxStreamLineBytes)
-		ch <- lineRes{l, e}
-	}()
-	timer := time.NewTimer(idle)
-	defer timer.Stop()
-	select {
-	case r := <-ch:
-		return r.line, r.err
-	case <-timer.C:
-		return "", errStreamIdleTimeout
 	}
 }
 

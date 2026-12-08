@@ -513,13 +513,14 @@ claims:`iss`(签发者)、`aud`(= `auth.tokenUrl`)、`sub`(RBAC 员工 uid,即 `
 | 未认证 | 401 `AUTH_REQUIRED` |
 | `connector.auto_auth.enabled=false`、连接器不存在/已停用 | 404 `NOT_FOUND` |
 | 连接器不在 `connector.auto_auth.connectors` 白名单 | 403 `FORBIDDEN` |
-| 登录身份无法映射到 RBAC uid(本地账号/其它 IdP/企微未绑定/解析失败) | 409 `CONFLICT` |
+| 登录身份无法映射到 RBAC uid(本地账号/其它 IdP/企微未绑定或已停用) | 409 `CONFLICT` |
+| 企微身份按需解析时解析服务故障/未配置(超时/5xx/坏响应;2026-12-08 起不再报 409) | 503 `UPSTREAM` |
 | 定义缺 `auth.tokenUrl`/`auth.scopes`/`mcp[0].url` | 501 `NOT_IMPLEMENTED` |
 | 缺签名密钥 / issuer(控制台键与对外地址都不可用)/ `client_id` | 503 `SERVER` |
 
 配置(`deployconfig` 热更新,控制台「系统配置 → 连接器」):
 `connector.auto_auth.{enabled,connectors,auto_connect}`、`connector.assertion.{issuer,ttl,client_id}`
-(TTL 10s~300s,缺省 60s);签名密钥 `ZEOKEEL_CONNECTOR_ASSERTION_SECRET` 是**秘密**,只从环境变量来
+(TTL 10s~300s,缺省 60s);企微身份的按需解析结果在进程内缓存 60s(解析服务故障只缓存 5s);签名密钥 `ZEOKEEL_CONNECTOR_ASSERTION_SECRET` 是**秘密**,只从环境变量来
 (不进库;留空 = 端点 503 拒绝签发)。issuer 解析顺序:`connector.assertion.issuer` →
 `ZEOKEEL_PUBLIC_BASE_URL` env → settings `server.base_url`(统一按"对外地址"规范化:拒绝
 query/fragment/userinfo,https 或回环 http)。

@@ -76,14 +76,15 @@ func NewHandlers(db *sql.DB) *Handlers {
 	// sync.Once:NewHandlers 每调用一次就追加一个回调(测试里会调很多次),
 	// 回调列表无界增长;登记一次即可(本包写路径另经 notifyModelsChanged 直接失效)。
 	registerModelsChangedHookOnce.Do(func() { serverstore.RegisterModelsChangedHook(InvalidateUpstreams) })
+	// 出站 client 的**唯一构造点**（见 upstreamHTTPClients）——生产装配与包内
+	// 测试镜像（routes.go 的 RegisterRoutes）必须走同一条，安全面才同源。
+	client, sse := upstreamHTTPClients()
 	api := &API{
-		DB: db,
-		// 出站 client 的**唯一构造点**（见 upstreamHTTPClient）——生产装配与包内
-		// 测试镜像（routes.go 的 RegisterRoutes）必须走同一条，安全面才同源。
-		client: upstreamHTTPClient(),
+		DB:     db,
+		client: client,
 		// streaming client: headers (first byte) must arrive within the same
 		// window as the non-stream client, but the body streams unbounded.
-		sse:  upstreamHTTPClient(),
+		sse:  sse,
 		rl:   newRateLimiter(),
 		conc: newConcurrencyMeter(),
 	}
@@ -131,16 +132,31 @@ func NewHandlers(db *sql.DB) *Handlers {
 
 var registerModelsChangedHookOnce sync.Once
 
-// upstreamHTTPClient 返回网关出站 HTTP client 的**唯一构造点**。
+// upstreamHTTPClients 是网关出站 HTTP client 的**唯一构造点**。
 //
 // R4-C-7(审计 2026-09-23,P3):生产装配(NewHandlers)与包内测试镜像
 // (routes.go 的 RegisterRoutes)必须用同一个构造点 —— 镜像此前自建
 // `&http.Transport{ResponseHeaderTimeout: …}`,**不带 netguard**,于是所有经由该镜像
 // 跑的用例对"出站被拦住"(连接期 IP 复检 / 代理路径复检)的行为与生产**不等价**
 // (安全面差异)。两条路径现在共用本函数,判据见 routes_transport_test.go。
-func upstreamHTTPClient() *http.Client {
-	return &http.Client{Transport: newUpstreamTransport()}
+//
+// 返回 (非流式, 流式) 两个出站 client,**共用一个 Transport**(AUDIT-2026-12-08 S-6):各持一个 Transport 时连接池也各一份,同一上游的空闲连接
+// 无法在两类请求间复用。两者的超时差异不在 Transport 上(header 超时相同;非流式的
+// body 读取上限由 serveJSON 的 nonStreamBodyTimeout 单独控制,流式由空闲看门狗控制),
+// 所以共用 Transport 不改变任何超时语义;仍保留两个 Client,以后要给某一类单独设
+// Client.Timeout 不必再拆 Transport。
+func upstreamHTTPClients() (client, sse *http.Client) {
+	t := newUpstreamTransport()
+	return &http.Client{Transport: t}, &http.Client{Transport: t}
 }
+
+// upstreamMaxIdleConnsPerHost 是每个上游主机保留的空闲连接数(S-6)。
+// 标准库缺省只有 2:内网 HTTP/1.1 推理服务并发超过 2 后几乎每个请求都新建连接,
+// TIME_WAIT 堆积。取到并发量级(单用户在飞上限 32 × 若干活跃员工)。
+const upstreamMaxIdleConnsPerHost = 256
+
+// upstreamMaxIdleConns 是全部上游合计的空闲连接上限(缺省 100 会先于每主机上限触顶)。
+const upstreamMaxIdleConns = 1024
 
 // newUpstreamTransport 返回网关上游 HTTP transport(F10,审计 2026-09-11)。
 // 保存时域名解析失败会放行(离线/内网 DNS 抖动),因此连接阶段必须复检:
@@ -150,6 +166,8 @@ func upstreamHTTPClient() *http.Client {
 func newUpstreamTransport() *http.Transport {
 	t := util.SafeOutboundTransport()
 	t.ResponseHeaderTimeout = 120 * time.Second
+	t.MaxIdleConns = upstreamMaxIdleConns
+	t.MaxIdleConnsPerHost = upstreamMaxIdleConnsPerHost
 	return t
 }
 

@@ -17,7 +17,7 @@ import (
 // DialContext 必须非 nil、ResponseHeaderTimeout 必须同值),并有一条源码级接线守卫
 // 防止 RegisterRoutes 又自己新建裸 transport(R4-C-7)。
 func routeMirrorClients() (client, sse *http.Client) {
-	return upstreamHTTPClient(), upstreamHTTPClient()
+	return upstreamHTTPClients()
 }
 
 // RegisterRoutes mounts the DeepSeek-compatible gateway endpoints behind
@@ -29,7 +29,7 @@ func RegisterRoutes(r *gin.Engine, db *sql.DB) {
 	a := &API{
 		DB: db,
 		// R4-C-7(审计 2026-09-23,P3):镜像的出站 client 必须与生产装配**同源**
-		// (routeMirrorClients → upstreamHTTPClient → newUpstreamTransport)。此前这里
+		// (routeMirrorClients → upstreamHTTPClients → newUpstreamTransport)。此前这里
 		// 自建裸 transport(只有 ResponseHeaderTimeout),**不带 netguard** —— 经由本
 		// 镜像跑的用例对"出站被拦住"的行为因此与生产不等价(安全面差异)。
 		client: mirrorClient,

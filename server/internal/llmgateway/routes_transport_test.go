@@ -46,7 +46,7 @@ func transportGuardHooks(t *testing.T, c *http.Client) (proxy uintptr, hasDial b
 
 func TestRouteMirrorClientsShareProductionOutboundGuards(t *testing.T) {
 	mirror, mirrorSSE := routeMirrorClients()
-	prod := upstreamHTTPClient()
+	prod, _ := upstreamHTTPClients()
 	wantProxy, wantDial, wantHeader := transportGuardHooks(t, prod)
 	if wantProxy == 0 || !wantDial {
 		t.Fatalf("生产 transport 缺 guard 钩子（proxy=%v dial=%v）—— 判据基准不成立", wantProxy != 0, wantDial)
@@ -80,5 +80,22 @@ func TestRoutesMirrorUsesTheSharedClientConstructor(t *testing.T) {
 	}
 	if strings.Contains(text, "&http.Transport{") {
 		t.Fatal("routes.go 不得自建裸 http.Transport（R4-C-7：镜像会丢掉 netguard，安全面与生产不等价）")
+	}
+}
+
+// AUDIT-2026-12-08 S-6：非流式与流式 client 共用一个 Transport（一个连接池），
+// 且每主机空闲连接数到并发量级（标准库缺省 2）。
+func TestUpstreamClientsShareOnePooledTransport(t *testing.T) {
+	for name, pair := range map[string][2]*http.Client{
+		"prod":   func() [2]*http.Client { a, b := upstreamHTTPClients(); return [2]*http.Client{a, b} }(),
+		"mirror": func() [2]*http.Client { a, b := routeMirrorClients(); return [2]*http.Client{a, b} }(),
+	} {
+		if pair[0].Transport != pair[1].Transport {
+			t.Fatalf("%s: client 与 sse 各持一个 Transport（连接池不共享）", name)
+		}
+		tr := pair[0].Transport.(*http.Transport)
+		if tr.MaxIdleConnsPerHost < 256 || tr.MaxIdleConns < tr.MaxIdleConnsPerHost {
+			t.Fatalf("%s: MaxIdleConnsPerHost=%d MaxIdleConns=%d, want >=256 且总量不低于每主机", name, tr.MaxIdleConnsPerHost, tr.MaxIdleConns)
+		}
 	}
 }

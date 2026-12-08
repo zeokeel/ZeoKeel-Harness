@@ -447,21 +447,17 @@ type usageInsertRow struct {
 // 0062:扣减收敛为「把该行的计费金额结算到 cost」(settleUsageCostTx),
 // 未开通余额账户的用户不扣不记(闸门关闭期间同样记账,开关只管拦不拦)。
 func insertUsageRow(db *sql.DB, r usageInsertRow) (int64, time.Time, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return 0, time.Time{}, err
-	}
-	defer tx.Rollback()
 	// R11A-02（P2）：写入路径与清理路径的判据必须看到同一个对象。清理侧一律把
 	// 判据硬钉在 `public.`（`n.nspname = 'public'` / `to_regclass('public.'||…)`），
 	// 而这条 `INSERT INTO usage` 用的是**未限定名** ⇒ 会话/角色/库级 search_path
 	// 前置了同名 shadow schema 时，计量行会落进 shadow 树、从产品的全部读面上
-	// 消失（而所有健康出口报绿）。
-	// R12-N2（P1-02）：唯一实现 = `pinUsageSearchPath`（本事务的第一条语句，
-	// 必须在任何关系引用之前执行），不再在调用点抄那句字面量。
-	if err := pinUsageSearchPath(tx); err != nil {
+	// 消失（而所有健康出口报绿）。唯一实现 = usageWriteTx（O-1 起生产池在连接级
+	// 钉住，事务里不再多一句 SET LOCAL；不经 openPG 的池回落逐事务钉）。
+	tx, err := usageWriteTx(db)
+	if err != nil {
 		return 0, time.Time{}, err
 	}
+	defer tx.Rollback()
 	var id int64
 	var createdAt time.Time
 	if err := tx.QueryRow(`INSERT INTO usage (user_id, model, provider_id, prompt_tokens, completion_tokens, cache_prompt_tokens, search_requests, kind, cost, created_at, estimated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, created_at`,
@@ -522,14 +518,11 @@ func updateUsageTokensAtCached(db *sql.DB, id, promptTokens, completionTokens, c
 	//     真实 pending 行**永不结算**（余额不扣、cost 停在 pending 值），随后
 	//     `CleanupPendingUsage` 又只删 shadow ⇒ pending 无界堆积。
 	// 现在读与写同事务、同 pin：`no rows` 只可能来自"这一行真的不在 public"。
-	tx, err := db.Begin()
+	tx, err := usageWriteTx(db)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := pinUsageSearchPath(tx); err != nil {
-		return err
-	}
 	var userID, providerID int64
 	var model string
 	var createdAt any

@@ -9,7 +9,9 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 )
 
 // RetentionMonthsSetting 明细保留月数(settings 键):
@@ -3439,6 +3441,40 @@ func pinUsageSearchPath(tx usageExecer) error {
 	return err
 }
 
+// searchPathPinnedPools 记录"每条连接在建立时已钉 search_path = public"的池
+// （AUDIT-2026-12-08 §6.2 O-1：openPG 开出的池，见 pg.go 的 pinConnSearchPath）。
+// 键是弱指针：只做成员判定，不延长池的生命周期（测试每个用例一个池）。
+var searchPathPinnedPools sync.Map
+
+func markSearchPathPinned(db *sql.DB) { searchPathPinnedPools.Store(weak.Make(db), struct{}{}) }
+
+// poolPinsSearchPath 报告 db 的连接是否已在连接级钉住 search_path。
+//
+// 是 ⇒ 族内读直接走池（不开事务）、写事务不再执行 SET LOCAL；否 ⇒ 回落逐事务钉
+// （修前实现）。生产只有 openPG 一个开池入口，所以回落只服务于"不经 openPG 的池"
+// （跨包判据里的裸 pgx 敌对池）—— 保障不因池的来源而消失。
+func poolPinsSearchPath(db *sql.DB) bool {
+	_, ok := searchPathPinnedPools.Load(weak.Make(db))
+	return ok
+}
+
+// beginUsageTx 开一个"族内关系语句看 public"的事务（唯一实现）：连接级已钉的池只
+// BEGIN；否则 BEGIN 后逐事务 SET LOCAL（回落）。
+func beginUsageTx(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if poolPinsSearchPath(db) {
+		return tx, nil
+	}
+	if err := pinUsageSearchPath(tx); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
 // withUsageSearchPath 是**池上入口**的唯一实现：开一个事务 → 钉 search_path →
 // 跑 fn → 提交。
 //
@@ -3487,7 +3523,14 @@ func withUsageSearchPath(db *sql.DB, fn func(*sql.Tx) error) error {
 // 关闭顺序约定：调用方先 `defer rd.Close()`，再对每个 `Query` 结果 `defer rows.Close()`
 // —— defer 是后进先出，所以 rows 一定先关、事务后结束（顺序反了会让 Rollback 等
 // 未读完的语句）。
-type usageReadConn struct{ tx *sql.Tx }
+//
+// O-1（AUDIT-2026-12-08 §6.2）：连接级已钉的池上**不开事务** —— 语句直接走池
+// （tx == nil）；只有不经 openPG 的池才回落成"已钉只读事务"。
+type usageReadConn struct {
+	ctx context.Context
+	tx  *sql.Tx
+	db  *sql.DB
+}
 
 // newUsageReadConn 开出唯一实现（唯一构造点，不允许在别处再写 BEGIN + SET LOCAL）。
 func newUsageReadConn(db *sql.DB) (*usageReadConn, error) {
@@ -3496,15 +3539,14 @@ func newUsageReadConn(db *sql.DB) (*usageReadConn, error) {
 
 // newUsageReadConnContext 是带 ctx 的形态（调用方自己有取消/超时预算时用）。
 func newUsageReadConnContext(ctx context.Context, db *sql.DB) (*usageReadConn, error) {
-	tx, err := db.BeginTx(ctx, nil)
+	if poolPinsSearchPath(db) {
+		return &usageReadConn{ctx: ctx, db: db}, nil // O-1：纯读不开事务
+	}
+	tx, err := beginUsageTx(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	if err := pinUsageSearchPath(tx); err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	return &usageReadConn{tx: tx}, nil
+	return &usageReadConn{ctx: ctx, tx: tx}, nil
 }
 
 // usageWriteTx 开一个**已钉 search_path** 的写事务并把句柄交给调用方（唯一实现）：
@@ -3513,28 +3555,27 @@ func newUsageReadConnContext(ctx context.Context, db *sql.DB) (*usageReadConn, e
 // 调用点只允许把 `db.Begin()` 换成 `usageWriteTx(db)`，不允许再写 `db.Begin()` +
 // 自己在事务里跑族内关系的语句（那样就是又一个"只钉了几个调用点"）。
 func usageWriteTx(db *sql.DB) (*sql.Tx, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	if err := pinUsageSearchPath(tx); err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	return tx, nil
+	return beginUsageTx(context.Background(), db)
 }
 
 // QueryRow 与 Query 是族内读面唯一的两个语句入口（签名与 `*sql.DB` 一致，
 // 让调用点只需把接收者从 `db` 换成 `rd`，不引入第二套调用形态）。
 func (c *usageReadConn) QueryRow(query string, args ...any) *sql.Row {
-	return c.tx.QueryRow(query, args...)
+	if c.tx != nil {
+		return c.tx.QueryRowContext(c.ctx, query, args...)
+	}
+	return c.db.QueryRowContext(c.ctx, query, args...)
 }
 
 func (c *usageReadConn) Query(query string, args ...any) (*sql.Rows, error) {
-	return c.tx.Query(query, args...)
+	if c.tx != nil {
+		return c.tx.QueryContext(c.ctx, query, args...)
+	}
+	return c.db.QueryContext(c.ctx, query, args...)
 }
 
-// Close 结束只读事务。只读 ⇒ 回滚即完成，错误没有语义（连接已坏时下次取连接自会失败）。
+// Close 结束只读事务（回落路径）；直接走池时无事可做。只读 ⇒ 回滚即完成，错误没有
+// 语义（连接已坏时下次取连接自会失败）。
 func (c *usageReadConn) Close() error {
 	if c == nil || c.tx == nil {
 		return nil
@@ -3588,13 +3629,16 @@ func NewUsageReadConn(db *sql.DB) (*UsageReadConn, error) { return newUsageReadC
 // withUsageSearchPathRead 是 usageReadConn 的闭包形态（同一实现的第二个门面，
 // 给"body 里只有一两条读语句"的调用点用；两者共用 newUsageReadConn，不存在第二份
 // BEGIN + `SET LOCAL` 字面量）。
+//
+// 回调形态需要 `*sql.Tx`（导出别名 WithUsageSearchPathRead 的签名，跨包调用方在用），
+// 所以这里仍开一个只读事务；连接级已钉的池上它只是 BEGIN/ROLLBACK，不再 SET LOCAL（O-1）。
 func withUsageSearchPathRead(db *sql.DB, fn func(*sql.Tx) error) error {
-	rd, err := newUsageReadConn(db)
+	tx, err := beginUsageTx(context.Background(), db)
 	if err != nil {
 		return err
 	}
-	defer rd.Close() //nolint:errcheck // 只读事务回滚
-	return fn(rd.tx)
+	defer tx.Rollback() //nolint:errcheck // 只读事务回滚
+	return fn(tx)
 }
 
 // setUsageRetentionStatementBudget 给清理的**临界区**事务装上有界语义

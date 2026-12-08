@@ -704,11 +704,19 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 			lastLineAt = time.Now()
 			if len(r.line) > 0 {
 				line := string(redactSecrets([]byte(r.line), secrets))
+				forwardedBytes += int64(len(line))
+				if n, isContent := contentTracker.observe(line); isContent {
+					deliveredContentChunks++
+					deliveredContentBytes += n
+				}
+				// S-5:本行是快路径形态时(fast != nil),usage 必为空、收尾判定已得出,
+				// 不再对同一行做第二、第三次解析。
+				fast := contentTracker.lineFast
 				// usage 行有两个来源:SSE 的 `data:` 行,以及**忽略 stream 的上游**
 				// 直接回的整包 JSON(rc3-3 的 D 形态)。后者同样可能带着上游如实
 				// 上报的 usage —— 不解析它就只能按字节估算,把"真值"换成"估算"
 				// (prompt 侧方向是多收)。parseUsage 自己会去掉 data: 前缀。
-				if s := strings.TrimSpace(line); strings.HasPrefix(s, "data:") || strings.HasPrefix(s, "{") {
+				if s := strings.TrimSpace(line); fast == nil && (strings.HasPrefix(s, "data:") || strings.HasPrefix(s, "{")) {
 					if strings.Contains(s, `"usage"`) {
 						if pt, ct, cch, ok, perr := parseUsage([]byte(s)); perr != nil {
 							log.Printf("gateway: parse usage line: %v", perr)
@@ -741,14 +749,9 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 						}
 					}
 				}
-				forwardedBytes += int64(len(line))
-				if n, isContent := contentTracker.observe(line); isContent {
-					deliveredContentChunks++
-					deliveredContentBytes += n
-				}
 				// R15C-R-02：逐行看有没有收尾标记。sawTerminal 一旦为真就不再判
 				// （短路在前，热路径上通常只剩几次 strings.Contains 的开销）。
-				if !sawTerminal && streamTerminalMarkerSeen(line) {
+				if !sawTerminal && (fast != nil && fast.terminal || fast == nil && streamTerminalMarkerSeen(line)) {
 					sawTerminal = true
 				}
 				if !clientGone {
@@ -1203,6 +1206,12 @@ type streamContentTracker struct {
 	event          string
 	data           []byte
 	sawIncremental bool
+	// fast 是本事件首条 data: 行的定向解析结果(S-5,见 stream_fast_event.go);
+	// 事件只有这一行且是快路径形态时,flush 直接用它,不再整行解析到 any。
+	fast *fastStreamEvent
+	// lineFast = 最近一次 observe 的那一行解析出的快路径事件(否则 nil)。泵据此
+	// 跳过同一行上的 usage / 收尾 / 搜索计数解析(快路径形态上它们的结果已确定)。
+	lineFast *fastStreamEvent
 }
 
 // maxStreamEventBytes 是单个 SSE 事件的累积上限(防御上游用无限 data: 行撑内存;
@@ -1211,6 +1220,7 @@ const maxStreamEventBytes = 8 << 20
 
 // observe 喂入一行 SSE 行(或非 SSE 的整包 JSON 行)。
 func (t *streamContentTracker) observe(line string) (contentBytes int64, delivered bool) {
+	t.lineFast = nil
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return t.flush() // 空行 = 事件边界
@@ -1226,8 +1236,13 @@ func (t *streamContentTracker) observe(line string) (contentBytes int64, deliver
 		payload = strings.TrimPrefix(payload, " ")
 		if len(t.data) > 0 {
 			t.data = append(t.data, '\n') // SSE:同一事件的多条 data: 行以换行拼接
+			t.fast = nil                  // 多行事件:回落通用解析
 		}
 		t.data = append(t.data, payload...)
+		if len(t.data) == len(payload) && fastStreamEventTypeOK(t.event) {
+			t.fast = decodeFastStreamEvent(t.data)
+			t.lineFast = t.fast
+		}
 		if len(t.data) > maxStreamEventBytes {
 			// 病态事件:按"已交付"保守处理并重置(不让上游用事件累积撑内存)。
 			n := int64(len(t.data))
@@ -1258,11 +1273,17 @@ func (t *streamContentTracker) flush() (contentBytes int64, delivered bool) {
 	}
 	data := t.data
 	event := t.event
+	fast := t.fast
 	t.reset()
 	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		return 0, false
 	}
-	parse := parseStreamContentEvent(event, data, t.sawIncremental)
+	var parse streamContentParse
+	if fast != nil && fastStreamEventTypeOK(event) {
+		parse = fast.contentParse()
+	} else {
+		parse = parseStreamContentEvent(event, data, t.sawIncremental)
+	}
 	if !parse.delivered && !parse.parseable {
 		// 保守兜底(rc3-3):**解析不了**但看起来是 JSON 报文(上游截断/未知新
 		// 形态)⇒ 按"已交付"计。判据拿不准时宁可计费,也不留一条可被反复利用
@@ -1295,6 +1316,7 @@ func looksLikeJSONPayload(data []byte) (int64, bool) {
 func (t *streamContentTracker) reset() {
 	t.event = ""
 	t.data = t.data[:0]
+	t.fast = nil
 }
 
 // parseStreamContentEvent 解析一个完整 SSE 事件(或整包 JSON)的正文交付。

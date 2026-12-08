@@ -303,7 +303,15 @@ pump:
 		line, err := r.line, r.err
 		if len(line) > 0 {
 			line = string(redactSecrets([]byte(line), secrets))
-			if s := strings.TrimSpace(line); strings.HasPrefix(s, "data:") {
+			forwardedBytes += int64(len(line))
+			if n, isContent := contentTracker.observe(line); isContent {
+				deliveredContentChunks++
+				deliveredContentBytes += n
+			}
+			// S-5:快路径形态(正文增量)上 usage 为空、没有搜索结果块、不是收尾事件,
+			// 三次解析(usage / 搜索计数 / 收尾)都可以跳过。
+			fast := contentTracker.lineFast
+			if s := strings.TrimSpace(line); fast == nil && strings.HasPrefix(s, "data:") {
 				// 0085：搜索结果块通常在 message_delta（最后一条 usage）之前到达；
 				// 每行都喂给计数器，保证回填时带上的次数是最新的。
 				searches.observe([]byte(s))
@@ -338,14 +346,9 @@ pump:
 					}
 				}
 			}
-			forwardedBytes += int64(len(line))
-			if n, isContent := contentTracker.observe(line); isContent {
-				deliveredContentChunks++
-				deliveredContentBytes += n
-			}
 			// R15C-R-02：Anthropic 的收尾标记是 `event: message_stop`
 			// （**不能**用 `[DONE]` 判 —— 那会把每一条正常 anthropic 流打成异常）。
-			if !sawTerminal && streamTerminalMarkerSeen(line) {
+			if !sawTerminal && (fast != nil && fast.terminal || fast == nil && streamTerminalMarkerSeen(line)) {
 				sawTerminal = true
 			}
 			if !clientGone {

@@ -1326,9 +1326,27 @@ function restoreInstallerMarkerBytes(destDir, snapshot, anchorDir) {
  * @returns {string} 64 位十六进制的 sha256。
  */
 export function skillContentChecksum(skillDir) {
+  return hashSkillTree(skillDir, codePointOrder)
+}
+
+/**
+ * 目录项排序：按 UTF-16 码点比较（AUDIT-2026-12-08 C-8）。`localeCompare` 依赖进程的
+ * ICU 默认区域设置，区域一变同一棵树就换哈希 ⇒ 随包技能批量误判脏。与企业侧
+ * `computeSkillContentHash` 同一顺序（parity 对拍）。
+ */
+function codePointOrder(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** C-8 修复之前写下的基准用的顺序；只用于 {@link pluginContentDirty} 的兼容判定。 */
+function legacyLocaleOrder(a, b) {
+  return a.localeCompare(b)
+}
+
+function hashSkillTree(skillDir, order) {
   const hash = createHash('sha256')
   const walk = (dir, prefix) => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => order(a.name, b.name))
     for (const entry of entries) {
       if (prefix === '' && entry.name === PROVENANCE_DIR) continue
       const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
@@ -1372,10 +1390,13 @@ function pluginContentDirty(destDir, own) {
   let now
   try {
     now = skillContentChecksum(destDir)
+    if (now === baseline) return false
+    // AUDIT-2026-12-08 C-8：顺序改为码点序之前写下的基准按旧顺序再认一次，
+    // 否则升级后排序随区域而变的随包技能一次性全部判脏、拒收更新。
+    return hashSkillTree(destDir, legacyLocaleOrder) !== baseline
   } catch {
     return null
   }
-  return now !== baseline
 }
 
 /**

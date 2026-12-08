@@ -270,6 +270,10 @@ function initialSnapshot(sessionId: string): AdvisorStoreSnapshot {
   }
 }
 
+function pageHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden === true
+}
+
 /** 与 CoIView 一致的统一请求封装：优先显示 host 的冻结错误体 error。 */
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API}${path}`, {
@@ -374,6 +378,11 @@ export class AdvisorSessionStore {
   readonly getSnapshot = (): AdvisorStoreSnapshot => this.snapshot
 
   private patch(patch: Partial<AdvisorStoreSnapshot>): void {
+    // AUDIT-2026-12-08 C-5：每秒一次的空轮询会带着与快照相同的值来 patch；
+    // 换新快照对象 = useSyncExternalStore 认为变化 ⇒ 面板每秒整棵重渲染。
+    const current = this.snapshot as unknown as Record<string, unknown>
+    const changed = Object.entries(patch).some(([key, value]) => !Object.is(current[key], value))
+    if (!changed) return
     this.snapshot = { ...this.snapshot, ...patch }
     for (const listener of this.listeners) listener()
   }
@@ -405,14 +414,22 @@ export class AdvisorSessionStore {
     this.resetCursorAndLive(this.t('advisor.notice.reconnected'))
   }
 
+  /** 隐藏期间轮询被暂停（见 schedulePoll）；重新可见且没有在途/待发轮询时立刻补一轮。 */
+  private readonly handleVisibilityChange = (): void => {
+    if (pageHidden() || !this.started) return
+    if (this.pollTimer === null && this.pollAbort === null) this.schedulePoll(0)
+  }
+
   private installBrowserResetListeners(): void {
     window.addEventListener(ADVISOR_CONNECTION_RESET_EVENT, this.handleConnectionReset)
     window.addEventListener('online', this.handleConnectionReset)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.handleVisibilityChange)
   }
 
   private removeBrowserResetListeners(): void {
     window.removeEventListener(ADVISOR_CONNECTION_RESET_EVENT, this.handleConnectionReset)
     window.removeEventListener('online', this.handleConnectionReset)
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.handleVisibilityChange)
   }
 
   /**
@@ -444,6 +461,9 @@ export class AdvisorSessionStore {
   private schedulePoll(delay: number): void {
     if (!this.started) return
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
+    this.pollTimer = null
+    // AUDIT-2026-12-08 C-5：窗口隐藏时没人看面板，不必每秒请求；visibilitychange 负责恢复。
+    if (pageHidden()) return
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = null
       void this.pollEvents()

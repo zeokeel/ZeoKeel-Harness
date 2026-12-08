@@ -49,6 +49,11 @@ function identityOf(auth: AuthState | null): string {
   return typeof auth?.identity === 'string' ? auth.identity : ''
 }
 
+/** 轮询结果判等（响应是纯 JSON，按序列化比较足够且与字段增减无关）。 */
+function sameJson(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b)
+}
+
 /** Client polling cadence; the host refreshes the cache after every agent loop. */
 const POLL_MS = 10_000
 
@@ -540,11 +545,13 @@ export function AccountCard({ wide }: PropsRuntime<'sidebar.footer.action'>) {
       // 已登录"都不算换号（前者没有可交付的旧数字，后者由整文档导航兜住）。
       const switched = identity !== '' && lastIdentityRef.current !== '' && lastIdentityRef.current !== identity
       if (identity !== '') lastIdentityRef.current = identity
-      setAuth(state)
+      // AUDIT-2026-12-08 C-7：每 10s 一轮，内容通常不变；新对象 = 整卡重渲染。
+      setAuth(prev => (sameJson(prev, state) ? prev : state))
       if (usageRes.status === 401) {
         // 审计 2026-09-12 P1-5:令牌失效 / 换号窗口 —— 服务端不会再给余额,卡片必须
         // 立刻转"余额不可用",而不是继续显示上一次成功取的金额。
-        setUsage({ data: null, fetchedAt: 0, state: 'error', error: 'auth expired', authExpired: true })
+        const expired: UsageResponse = { data: null, fetchedAt: 0, state: 'error', error: 'auth expired', authExpired: true }
+        setUsage(prev => (sameJson(prev, expired) ? prev : expired))
         setUsageIdentity(identity)
         return
       }
@@ -555,7 +562,7 @@ export function AccountCard({ wide }: PropsRuntime<'sidebar.footer.action'>) {
       }
       if (usageBody !== null) {
         const body = usageBody as UsageResponse
-        setUsage(body)
+        setUsage(prev => (sameJson(prev, body) ? prev : body))
         // 盖在快照上的身份优先（宿主自证这一份属于谁）；旧宿主没有该字段时退回
         // "这一批 auth/state 观察到的身份" —— 那时它是唯一的证据。
         setUsageIdentity(typeof body.identity === 'string' && body.identity !== '' ? body.identity : identity)
@@ -569,10 +576,18 @@ export function AccountCard({ wide }: PropsRuntime<'sidebar.footer.action'>) {
     let cancelled = false
     const isCancelled = (): boolean => cancelled
     void readUsage(false, isCancelled)
-    const timer = window.setInterval(() => { void readUsage(false, isCancelled) }, POLL_MS)
+    // AUDIT-2026-12-08 C-7：窗口隐藏时没人看卡片，不轮询；重新可见立刻补一次。
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void readUsage(false, isCancelled)
+    }, POLL_MS)
+    const onVisibility = (): void => {
+      if (!document.hidden) void readUsage(false, isCancelled)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       cancelled = true
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [readUsage])
 

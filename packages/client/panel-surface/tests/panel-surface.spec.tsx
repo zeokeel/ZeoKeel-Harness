@@ -309,6 +309,35 @@ describe('中列整页装载器', () => {
     await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
     expect(activePanelId(document)).toBeNull()
   })
+
+  it('无关 DOM 变化不重渲染打开中的面板（AUDIT-2026-12-08 C-4：render 次数计数）', async () => {
+    let renders = 0
+    const handle = mountPanelSurface({ id: 'cron', render: () => { renders += 1; return <div>定时任务</div> } })
+    handles.push(handle)
+    await act(async () => { handle.activate() })
+    const afterOpen = renders
+    expect(afterOpen).toBeGreaterThan(0)
+    for (let index = 0; index < 10; index += 1) {
+      await act(async () => {
+        document.body.appendChild(document.createElement('span'))
+        await Promise.resolve()
+      })
+    }
+    expect(renders).toBe(afterOpen)
+  })
+
+  it('容器被宿主整棵替换脱离文档后会重建并重新渲染（isConnected）', async () => {
+    const handle = mount('cron', '定时任务')
+    await act(async () => { handle.activate() })
+    // 模拟框架重挂中列：旧中列（连同容器）被摘掉，换一个新的。
+    column.remove()
+    const fresh = document.createElement('div')
+    fresh.className = 'dshDesktopConversationSurface'
+    await act(async () => { document.body.appendChild(fresh) })
+    const container = fresh.querySelector(`[${PANEL_SURFACE_ATTR}="cron"]`)
+    expect(container).not.toBeNull()
+    expect(container?.querySelector('[data-testid="body-cron"]')?.textContent).toBe('定时任务')
+  })
 })
 
 describe('共享视觉语言', () => {

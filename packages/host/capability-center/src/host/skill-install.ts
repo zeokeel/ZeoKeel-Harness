@@ -2434,7 +2434,12 @@ export async function isInstalledSkillDirty(
 ): Promise<boolean> {
   if (prov?.archiveChecksum === undefined) return false
   const now = await computeSkillContentHash(skillDir).catch(() => undefined)
-  return now !== undefined && now !== prov.archiveChecksum
+  if (now === undefined || now === prov.archiveChecksum) return false
+  // AUDIT-2026-12-08 C-8：遍历顺序从 localeCompare 改为码点序之前写下的基准仍在盘上；
+  // 不认它们会让升级后每份"排序随区域而变"的技能一次性全部判脏。按旧顺序再算一遍，
+  // 与当时的行为一致即视为未改。新写入的基准一律是码点序。
+  const legacy = await hashSkillTree(skillDir, legacyLocaleOrder).catch(() => undefined)
+  return legacy !== prov.archiveChecksum
 }
 
 /**
@@ -3701,9 +3706,27 @@ export async function readProvenance(skillDir: string): Promise<SkillProvenance 
  * **改这里的算法必须同步改那边**（差异会让随包技能恒判脏或恒不判脏）。
  */
 export async function computeSkillContentHash(skillDir: string): Promise<string> {
+  return hashSkillTree(skillDir, codePointOrder)
+}
+
+/**
+ * 目录项排序：按 UTF-16 码点比较（AUDIT-2026-12-08 C-8）。`localeCompare` 依赖进程的
+ * ICU 默认区域设置，区域一变同一棵树就换哈希 ⇒ 批量误判「已本地修改」。
+ * vendored `skillContentChecksum` 用同一顺序（parity 对拍见该函数注释）。
+ */
+function codePointOrder(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** 旧基准（C-8 修复之前写下的）用的顺序；只用于 {@link isInstalledSkillDirty} 的兼容判定。 */
+function legacyLocaleOrder(a: string, b: string): number {
+  return a.localeCompare(b)
+}
+
+async function hashSkillTree(skillDir: string, order: (a: string, b: string) => number): Promise<string> {
   const hash = createHash('sha256')
   const walk = async (dir: string, prefix: string): Promise<void> => {
-    const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))
+    const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => order(a.name, b.name))
     for (const entry of entries) {
       if (prefix === '' && entry.name === PROVENANCE_DIR) continue
       const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`

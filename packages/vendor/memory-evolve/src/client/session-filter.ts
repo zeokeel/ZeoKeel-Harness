@@ -123,6 +123,7 @@ export function createSessionFilter(texts: SessionFilterTexts): {
   let observer: MutationObserver | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let countRaf = 0 // rAF 句柄（计数更新节流）
+  let observeRaf = 0 // rAF 句柄（保活观察合并，AUDIT-2026-12-08 C-6）
   /** 最近一次运行快照（缓存：observer 保活重注入徽标时直接用，不重复 fetch）。 */
   let snapshot: RunningSnapshot = { total: 0, groups: [] }
 
@@ -258,13 +259,18 @@ export function createSessionFilter(texts: SessionFilterTexts): {
    */
   const startObserver = (): void => {
     if (observer !== null || disposed) return
+    // 流式输出时每次 React 提交都会触发；ensureBadges 要扫全部 treeitem，合并到下一帧。
     observer = new MutationObserver(() => {
-      if (disposed || !enabled) return
-      if (document.getElementById(FILTER_BAR_ID) === null) {
-        ensureBar()
-        return
-      }
-      ensureBadges()
+      if (disposed || !enabled || observeRaf !== 0) return
+      observeRaf = requestAnimationFrame(() => {
+        observeRaf = 0
+        if (disposed || !enabled) return
+        if (document.getElementById(FILTER_BAR_ID) === null) {
+          ensureBar()
+          return
+        }
+        ensureBadges()
+      })
     })
     observer.observe(document.body, { childList: true, subtree: true })
   }
@@ -292,6 +298,10 @@ export function createSessionFilter(texts: SessionFilterTexts): {
           cancelAnimationFrame(countRaf)
           countRaf = 0
         }
+        if (observeRaf !== 0) {
+          cancelAnimationFrame(observeRaf)
+          observeRaf = 0
+        }
         if (pollTimer !== null) {
           clearInterval(pollTimer)
           pollTimer = null
@@ -308,6 +318,10 @@ export function createSessionFilter(texts: SessionFilterTexts): {
       if (countRaf !== 0) {
         cancelAnimationFrame(countRaf)
         countRaf = 0
+      }
+      if (observeRaf !== 0) {
+        cancelAnimationFrame(observeRaf)
+        observeRaf = 0
       }
       if (pollTimer !== null) {
         clearInterval(pollTimer)

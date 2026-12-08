@@ -153,9 +153,27 @@ function openOfficialSchedulePanel(): void {
  */
 export function installProductChromeHiding(doc: Document): () => void {
   hideProductChrome(doc)
-  const observer = new MutationObserver(() => hideProductChrome(doc))
+  // AUDIT-2026-12-08 C-3：流式输出时 React 每次提交都会触发观察器，而一次扫描要
+  // 两遍 querySelectorAll('button') + 正则（大页面约 33 ms）。合并到每帧一次，且只有
+  // 新增节点才可能带来新的官方入口，纯删除不扫描。
+  const view = doc.defaultView
+  const schedule = view?.requestAnimationFrame?.bind(view) ?? ((cb: () => void) => setTimeout(cb, 16) as unknown as number)
+  const cancel = view?.cancelAnimationFrame?.bind(view) ?? ((id: number) => clearTimeout(id))
+  let frame: number | null = null
+  const observer = new MutationObserver((records) => {
+    if (frame !== null) return
+    if (!records.some(record => record.addedNodes.length > 0)) return
+    frame = schedule(() => {
+      frame = null
+      hideProductChrome(doc)
+    })
+  })
   observer.observe(doc.body, { childList: true, subtree: true })
-  return () => observer.disconnect()
+  return () => {
+    observer.disconnect()
+    if (frame !== null) cancel(frame)
+    frame = null
+  }
 }
 
 export function hideProductChrome(doc: Document): void {

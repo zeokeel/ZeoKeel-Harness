@@ -66,6 +66,11 @@ export function createContextMeterWarn(): {
   let enabled = false
   let disposed = false
   let observer: MutationObserver | null = null
+  let frame = 0 // rAF 句柄：一帧内的多次变化合并为一次 apply（AUDIT-2026-12-08 C-6）
+  const cancelFrame = (): void => {
+    if (frame !== 0) cancelAnimationFrame(frame)
+    frame = 0
+  }
 
   /** 对当前所有圆环应用阈值色（<30% 恢复默认——移除 inline stroke）。 */
   const apply = (): void => {
@@ -85,7 +90,15 @@ export function createContextMeterWarn(): {
    *  圆环元素可能被 React 重建（childList+subtree 保活重应用）。 */
   const startObserver = (): void => {
     if (observer !== null || disposed) return
-    observer = new MutationObserver(() => { apply() })
+    // 流式输出时每次 React 提交都会触发；apply 含 getComputedStyle 强制样式重算，
+    // 合并到下一帧只做一次。
+    observer = new MutationObserver(() => {
+      if (frame !== 0) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        if (enabled) apply()
+      })
+    })
     observer.observe(document.body, {
       childList: true,
       subtree: true,
@@ -102,6 +115,7 @@ export function createContextMeterWarn(): {
         apply()
         startObserver()
       } else {
+        cancelFrame()
         observer?.disconnect()
         observer = null
         // 停用：移除所有 inline stroke，恢复 DSH 默认灰环。
@@ -110,6 +124,7 @@ export function createContextMeterWarn(): {
     },
     dispose(): void {
       disposed = true
+      cancelFrame()
       observer?.disconnect()
       observer = null
       for (const ring of findRings()) ring.style.removeProperty('stroke')

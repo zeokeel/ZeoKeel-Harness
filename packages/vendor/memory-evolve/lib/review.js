@@ -28,7 +28,7 @@
  * @module dsh-memory-evolve/review
  */
 
-import { normalizeForMatch, todayStamp } from './store.js'
+import { capSuggestions, normalizeForMatch, todayStamp } from './store.js'
 import { translate, getLocale, REVIEW_DICT, REVIEW_CMD_DICT, MISC_DICT } from './i18n.js'
 
 /** Translate through the REVIEW_DICT dictionary in the active locale. */
@@ -390,6 +390,8 @@ export function enqueueSuggestion(queue, target, content, reason, agent) {
       firstSeen: now,
       lastSeen: now,
     })
+    // AUDIT-2026-12-08 C-9：队列有上限，超出淘汰最旧的。
+    capSuggestions(entries)
     return { ok: true, queued: entries.length }
   })
 }

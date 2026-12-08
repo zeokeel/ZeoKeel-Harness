@@ -661,11 +661,10 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	// streamContentTracker)。旧实现只按单行解析,正文形态一变(数组 content、
 	// 转义/多行 data、整包 JSON)就被判成"0 正文字节" ⇒ 整条流免单。
 	var contentTracker streamContentTracker
-	// reportedPT/CT/cache 是上游**回报过的**用量:按侧取最大值合并(上游可能
-	// 分段/累积上报,后续更小的值或显式 0 不得把已上报的用量抹掉 —— 与
-	// anthropic 流式的"非零覆盖"同一语义;每收到一条 usage 行就幂等回填,
-	// 流中断也不会丢已上报的部分)。
-	var reportedPT, reportedCT, reportedCache int64
+	// usage 是上游**回报过的**用量:按侧取最大值合并(上游可能分段/累积上报,
+	// 后续更小的值或显式 0 不得把已上报的用量抹掉),节流回填(S-8:首条立即、
+	// 之后至多每秒一次、值不变不结算、流结束 flush),见 streamUsageSettler。
+	usage := newStreamUsageSettler(a.DB, usageID)
 	// ptSeen/ctSeen = 整条流是否收到过**可用**的输入/输出侧计量(>0 才算;
 	// r7 r7f1-4):一条 `data: {"usage":{}}`(parseUsage 返回 ok=true、全 0)
 	// 不足以关掉输入侧补估(旧判据 usageSeen 会被它击穿 ⇒ prompt 记 0 少收)。
@@ -726,16 +725,8 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 							// 400KB 请求只落 pt=0(少收)。Anthropic 路径相反(那里
 							// input_tokens 不含 cache,见 messages.go),语义确实完整。
 							if usageID > 0 {
-								if pt > reportedPT {
-									reportedPT = pt
-								}
-								if ct > reportedCT {
-									reportedCT = ct
-								}
-								if cch > reportedCache {
-									reportedCache = cch
-								}
-								if uerr := updateUsageTokensSettled(a.DB, usageID, reportedPT, reportedCT, reportedCache, false); uerr != nil {
+								usage.observe(pt, ct, cch)
+								if uerr := usage.maybeSettle(time.Now()); uerr != nil {
 									// FIX-05 + G5b:流式回填结算失败 —— SSE 头已发,
 									// 状态码改不了;写一条 error 事件后**终止泵送**,
 									// 不能继续 200 把余下内容白送出去。
@@ -815,6 +806,15 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 				}
 			}
 		case <-idleTick.C:
+			// S-8:节流期间攒下的上报值在节拍上落地(不必等下一条 usage 行或流结束)。
+			if uerr := usage.maybeSettle(time.Now()); uerr != nil {
+				if !clientGone {
+					abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
+				} else {
+					log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
+				}
+				return
+			}
 			if time.Since(lastLineAt) > streamIdleTimeout {
 				idleTimedOut = true
 				log.Printf("gateway: stream idle timeout after %v, terminating", streamIdleTimeout)
@@ -845,7 +845,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 		deliveredContentBytes += n
 	}
 	// 结算:
-	//   - 上游回报的用量已在收到 usage 行时幂等回填(计费已完成);
+	//   - 上游回报的用量在流内节流回填;最后一次未落地的值在这里 flush(S-8);
 	//   - **只要有一侧缺失/为 0**(含"只回报了输入侧":pt>0 且 ct==0 —— N1,
 	//     审计 r3 第四轮)就走 fallback:由 settleStreamFallback 内部只补
 	//     completion 那一半(已上报的 pt/cache 原样带出,**绝不**被估算覆盖);
@@ -853,6 +853,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	//   - 完全没有任何**正文内容**(连接失败/空流/只回一条 error 事件) → 删除
 	//     pending(r7 r7f1-2:闸门是正文内容,不是"转发过任意一行")。
 	// 估算与回填走 settleStreamFallback(与 anthropic 流式**同一个实现**)。
+	reportedPT, reportedCT, reportedCache := usage.pt, usage.ct, usage.cache
 	if usageID > 0 && (reportedPT <= 0 || reportedCT <= 0) {
 		settleIn := streamSettlement{
 			usageID:          usageID,
@@ -877,8 +878,15 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 					usageID, forwardedBytes, deliveredContentBytes, serr)
 			}
 		}
+	} else if uerr := usage.flush(time.Now()); uerr != nil {
+		if !clientGone {
+			abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
+		} else {
+			log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
+		}
 	}
 }
+
 func readLineBounded(br *bufio.Reader, max int) (string, error) {
 	var buf []byte
 	for {

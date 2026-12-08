@@ -227,12 +227,11 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 	// 解析。旧实现逐行解析 data: 行,`event:` 行携带的类型信息被丢掉,正文形态
 	// 一变就被判成"0 正文字节" ⇒ 整条流免单。
 	var contentTracker streamContentTracker
-	var pt, ct, cache int64
-	// searches 统计本条流里成功的 web_search 次数（0085，按次计费）。
-	// settledSearch 记录最近一次成功回填进去的次数，用于收尾时判断
-	// "最后一条 usage 行之后是否又到了新的搜索结果"。
+	// usage 合并上游回报的用量(按侧取最大值)并节流回填(S-8,见 streamUsageSettler);
+	// web_search 次数(0085,按次计费)随同一次回填落地,收尾 flush 兜住"最后一条
+	// usage 行之后才到的搜索结果"。
+	usage := newStreamUsageSettler(a.DB, usageID)
 	var searches searchMeter
-	var settledSearch int64
 	// ptSeen/ctSeen = 收到过**可用**的输入/输出侧计量(>0 才算;r7 r7f1-4)。
 	var ptSeen, ctSeen bool
 
@@ -275,6 +274,15 @@ pump:
 		case r = <-rd.lines:
 			lastLineAt = time.Now()
 		case <-idleTick.C:
+			usage.observeSearch(searches.count())
+			if uerr := usage.maybeSettle(time.Now()); uerr != nil {
+				if !clientGone {
+					abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
+				} else {
+					log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
+				}
+				return
+			}
 			if time.Since(lastLineAt) > streamIdleTimeout {
 				stopReason = "idle_timeout"
 				log.Printf("gateway: anthropic stream idle timeout after %v, terminating", streamIdleTimeout)
@@ -306,20 +314,18 @@ pump:
 						lct = 0 // P1-1:message_start 的 output_tokens 是占位值,输出侧只认 message_delta
 					}
 					if lpt > 0 {
-						pt = lpt
 						ptSeen = true
 					}
 					if lct > 0 {
-						ct = lct
 						ctSeen = true
 					}
 					if lcache > 0 {
-						cache = lcache
 						ptSeen = true // 缓存命中属于输入侧计量
 					}
 					if usageID > 0 {
-						searchNow := searches.count()
-						if uerr := updateUsageTokensSettledWithSearch(a.DB, usageID, pt, ct, cache, searchNow, false); uerr != nil {
+						usage.observe(lpt, lct, lcache)
+						usage.observeSearch(searches.count())
+						if uerr := usage.maybeSettle(time.Now()); uerr != nil {
 							// FIX-05 + G5b:流式回填结算失败 —— SSE 头已发,状态码
 							// 改不了;写一条 error 事件后**终止泵送**。
 							if !clientGone {
@@ -329,7 +335,6 @@ pump:
 							}
 							return
 						}
-						settledSearch = searchNow
 					}
 				}
 			}
@@ -391,6 +396,8 @@ pump:
 	// 删行(r7 r7f1-2:闸门是正文内容,不是"转发过任意一行")。结算失败一律
 	// fail-closed(G5b)。
 	finalSearch := searches.count()
+	usage.observeSearch(finalSearch)
+	pt, ct, cache := usage.pt, usage.ct, usage.cache
 	if usageID > 0 && (pt <= 0 || ct <= 0) {
 		settleIn := streamSettlement{
 			usageID:          usageID,
@@ -414,16 +421,13 @@ pump:
 				abortSettlementFailureStream(c, fl, serr, "anthropic stream fallback")
 			}
 		}
-	} else if usageID > 0 && finalSearch > settledSearch {
-		// 0085：搜索结果在最后一条 usage 行之后才到（或上游压根没报 usage 但搜索
-		// 成功）—— 补一次回填把按次费用落进去。回填按 usage_id 做差额结算，
-		// 重复执行不会重复扣款。
-		if uerr := updateUsageTokensSettledWithSearch(a.DB, usageID, pt, ct, cache, finalSearch, false); uerr != nil {
-			if !clientGone {
-				abortSettlementFailureStream(c, fl, uerr, "anthropic stream search backfill")
-			} else {
-				log.Printf("gateway: search backfill failed after client gone: usage=%d err=%v", usageID, uerr)
-			}
+	} else if uerr := usage.flush(time.Now()); uerr != nil {
+		// S-8:节流期间未落地的上报值在这里结算;0085 的"搜索结果在最后一条 usage 行
+		// 之后才到"也由这次 flush 落进去(回填按 usage_id 做差额结算,重复执行不重复扣款)。
+		if !clientGone {
+			abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
+		} else {
+			log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
 		}
 	}
 }

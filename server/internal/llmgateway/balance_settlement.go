@@ -166,7 +166,7 @@ const settlementBackfillAttempts = 3
 // settlementBackfillBackoff 是重试间隔基数(第 n 次重试前等 n×基数)。
 const settlementBackfillBackoff = 40 * time.Millisecond
 
-// updateUsageTokensSettled 回填 usage 并结算。回填结算在本设计里是**幂等**的
+// updateUsageTokensSettledWithSearch 回填 usage 并结算。回填结算在本设计里是**幂等**的
 // (settleUsageCostTx 按 usage_id 的流水汇总把该行收敛到目标金额:重复执行差额
 // 为 0,不会重复扣款),所以瞬时错误(死锁/连接抖动)可以安全地有限重试 ——
 // 避免 DB 抖动把正常的流式请求误判成失败。余额不足不重试(重试没有意义)。
@@ -176,12 +176,9 @@ const settlementBackfillBackoff = 40 * time.Millisecond
 // 此刻正文早已交付,"余额不够就整笔回滚"对已交付的调用等于零落账零扣费。
 // 欠款如实落账后由 BalanceBlocked 拦下后续请求。非流式插入结算
 // (RecordUsage*)仍保持余额下限。
-func updateUsageTokensSettled(db *sql.DB, id, promptTokens, completionTokens, cacheTokens int64, estimated bool) error {
-	return updateUsageTokensSettledWithSearch(db, id, promptTokens, completionTokens, cacheTokens, 0, estimated)
-}
-
-// updateUsageTokensSettledWithSearch 是 updateUsageTokensSettled 的带 web_search
-// 次数版本（0085）。按次费用与 token 在同一次回填里结算，走同一条差额收敛路径。
+//
+// web_search 次数（0085）与 token 在同一次回填里结算，走同一条差额收敛路径
+// （chat 路径传 0）。流内调用经 streamUsageSettler 节流（S-8）。
 func updateUsageTokensSettledWithSearch(db *sql.DB, id, promptTokens, completionTokens, cacheTokens, searchRequests int64, estimated bool) error {
 	var err error
 	for attempt := 1; attempt <= settlementBackfillAttempts; attempt++ {

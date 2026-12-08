@@ -160,9 +160,11 @@ type Store struct {
 	opt  Options
 	root string
 
-	// lockMu 保护 locks 表本身；每个会话一把独立的 mutex（见 lockSession）。
-	lockMu sync.Mutex
-	locks  map[string]*sessionLock
+	// lockMu 保护 locks / pubLocks 两张表本身；每个会话一把独立的 mutex（见 lockSession），
+	// 每个发起者一把开会话 mutex（见 lockPublisher）。
+	lockMu   sync.Mutex
+	locks    map[string]*sessionLock
+	pubLocks map[string]*sessionLock
 
 	// doneMu 保护"已完成会话 → 成功响应体"的幂等重放缓存。
 	doneMu    sync.Mutex
@@ -196,10 +198,11 @@ func New(opt Options) *Store {
 		opt.Logger = log.Printf
 	}
 	return &Store{
-		opt:   opt,
-		root:  filepath.Join(opt.DataRoot, limits.AppsDirName, DirName),
-		locks: map[string]*sessionLock{},
-		done:  map[string]completedEntry{},
+		opt:      opt,
+		root:     filepath.Join(opt.DataRoot, limits.AppsDirName, DirName),
+		locks:    map[string]*sessionLock{},
+		pubLocks: map[string]*sessionLock{},
+		done:     map[string]completedEntry{},
 	}
 }
 
@@ -399,11 +402,24 @@ func (s *Store) lockSession(id string) func() {
 	if !ValidID(id) {
 		return func() {}
 	}
+	return s.lockKeyed(s.locks, id)
+}
+
+// lockPublisher 是"开会话"的每发起者互斥（AUDIT-2026-12-08 W-4）：Create 的
+// "统计该用户已有会话 → 建目录写 meta"必须是一个临界区，否则并发 Create 各自读到
+// 旧计数、全部通过，会话数与磁盘配额两道闸门都能被绕过（实测 32 并发成功 15 个）。
+// 只按发起者串行：不同用户的开会话互不影响。
+func (s *Store) lockPublisher(publisher string) func() {
+	return s.lockKeyed(s.pubLocks, publisher)
+}
+
+// lockKeyed 是按键互斥 + 无人使用即回收表项的共用实现。
+func (s *Store) lockKeyed(table map[string]*sessionLock, key string) func() {
 	s.lockMu.Lock()
-	lk := s.locks[id]
+	lk := table[key]
 	if lk == nil {
 		lk = &sessionLock{}
-		s.locks[id] = lk
+		table[key] = lk
 	}
 	lk.waiters++
 	s.lockMu.Unlock()
@@ -413,11 +429,11 @@ func (s *Store) lockSession(id string) func() {
 		lk.mu.Unlock()
 		s.lockMu.Lock()
 		lk.waiters--
-		// 无人持有且无人在等 ⇒ 回收表项（锁表因此只与"同时在用的会话数"同阶）。
+		// 无人持有且无人在等 ⇒ 回收表项（锁表因此只与"同时在用的键数"同阶）。
 		// 回收与新建都在 lockMu 之下，且等待者计数在加锁**之前**已 +1 ⇒
 		// 不存在"新来的拿到新锁、旧的等待者拿到旧锁"的双持有窗口。
 		if lk.waiters <= 0 {
-			delete(s.locks, id)
+			delete(table, key)
 		}
 		s.lockMu.Unlock()
 	}
@@ -504,6 +520,9 @@ func (s *Store) Create(publisher string, in CreateInput) (*Session, *apperr.Erro
 			WithHint("请增大 chunk_bytes（每片 ≤ " + humanBytes(limits.UploadChunkMaxBytes) + "）")
 	}
 
+	// 统计与建目录在同一临界区（W-4，见 lockPublisher）。
+	releasePub := s.lockPublisher(publisher)
+	defer releasePub()
 	now := s.now()
 	// 每用户并发会话数与磁盘配额：先回收该用户**已过期**的会话，再判定。
 	// 顺序有语义：过期会话不该继续占着槽位（那会让"等 30 分钟"变成唯一的自救方式）。
@@ -550,8 +569,7 @@ func (s *Store) Create(publisher string, in CreateInput) (*Session, *apperr.Erro
 	//     ">8 MiB 走分片 + 续传"，而每个用户的编译并发恒为 1 ⇒ 大会话本来就是串行用的），
 	//     而一条真的会触发的闸门能防住"循环开会话占盘"。
 	//
-	// 已知边界（如实记录）：Create 不是原子的（两个并发 Create 可能各读到旧值，都通过判定），
-	// 瞬时上界因此最多超出一笔（+WasmMaxBytes）。会话数闸门有同样的性质。
+	// 并发：同一发起者的 Create 由 lockPublisher 串行（W-4），两道闸门都是严格上界。
 	quota := int64(limits.UploadDiskQuotaPerUserBytes)
 	if reserved+in.TotalBytes > quota {
 		return nil, apperr.Newf(apperr.CodeBodyTooLarge,

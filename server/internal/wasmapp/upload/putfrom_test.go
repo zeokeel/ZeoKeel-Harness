@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/zeokeel/zeokeel-harness/server/internal/limits"
 	"github.com/zeokeel/zeokeel-harness/server/internal/wasmapp/apperr"
 )
 
@@ -57,5 +59,37 @@ func TestPutFromSizeMismatchLeavesNoTrace(t *testing.T) {
 	}
 	if view, oerr := ts.s.Open("alice", sess.UploadID); oerr != nil || len(view.Received) != 0 {
 		t.Fatalf("会话状态被失败请求污染: %+v %v", view, oerr)
+	}
+}
+
+// AUDIT-2026-12-08 W-4：同一用户并发开会话时，"统计已有会话 → 建目录"必须在同一个
+// 临界区里，否则并发 Create 各自读到旧计数、全部通过，会话数与磁盘配额闸门被绕过。
+func TestConcurrentCreateRespectsPerUserCaps(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		ts := newTestStore(t)
+		const n = 32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		ok := 0
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := ts.s.Create("alice", CreateInput{AppID: "demo-app", Version: "1.0.0", TotalBytes: 64 << 10, ChunkBytes: 64 << 10})
+				if err == nil {
+					mu.Lock()
+					ok++
+					mu.Unlock()
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if ok != limits.UploadSessionsPerUser {
+			t.Fatalf("第 %d 轮：并发 Create 成功 %d 个，want 恰好 %d（会话数闸门被竞态绕过）",
+				round, ok, limits.UploadSessionsPerUser)
+		}
 	}
 }

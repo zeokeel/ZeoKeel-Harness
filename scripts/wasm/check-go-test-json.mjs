@@ -128,6 +128,19 @@ if (scopeIndex >= 0 && scope.length === 0) {
   console.error('用法: --scope 需要一个非空的包导入路径片段列表（逗号分隔，例如 internal/wasmapp/,internal/router/）')
   process.exit(2)
 }
+/**
+ * `--allow-db-skip`：声明"**本次运行故意没有提供 PostgreSQL**"。
+ *
+ * 只在 `server` job 的 PR 分支上传这个开关（见 `.github/workflows/ci.yml`）：那里
+ * 刻意不起 PG，于是 DB 用例按设计被 `requireTestPG` 标记为 skip。带上它时，
+ * **仅"原因是 `postgres unavailable` 且同包另有 pass"** 的 skip 才算合法
+ * （见下方 dbSkips 的三条判据）。
+ *
+ * **不带它时行为与改动前逐字相同** —— 其它任何调用方（本地、`verify-wasm-client-only.sh`
+ * 的其它入口、合成自检样本）都不会因为这次改动变松。这是有意为之：一个全局放宽的
+ * 开关会让"PG 真的挂了却当成没事"悄无声息地过门禁。
+ */
+const allowDbSkip = rest.includes('--allow-db-skip')
 
 /**
  * 允许的"显式跳过"（**每条必须带理由**，且必须**真的仍然 skip** —— 条目不再跳过时判失败，
@@ -304,17 +317,26 @@ const REQUIRED_CASES = [
   {
     test: 'TestClientRequest_LoginRequiredWithoutIdentityIs401',
     owner: 'internal/wasmapp/appserver',
+    // 这条用例走 `newEnv()` ⇒ `serverstore.NewTestDB()`，**必须有 PostgreSQL**。
+    // 于是它在"PR 不带 PG"的形态下只能被跳过（见文件头 `--allow-db-skip` 与 CI 的
+    // server job 注释）。标记成 `requiresDB` 的那两条在缺库时按"本次未判定"处理，
+    // 既不算通过也不算失败；**master push / tag 上照样强制 pass**。
+    requiresDB: true,
     why: '宿主 client 面的身份准入契约（未携带身份 ⇒ 401）；与下两条同在 '
       + 'server/internal/wasmapp/appserver/client_test.go',
   },
   {
     test: 'TestCheckClientOrigin',
     owner: 'internal/wasmapp/appserver',
-    why: '渠道命名空间守卫（A-8）的 origin 契约；同包 client_test.go',
+    why: '渠道命名空间守卫（A-8）的 origin 契约；同包 client_test.go。'
+      + '**纯函数**（只算 `ZeoKeelAppOrigin` 与请求头的比较），不依赖 DB ⇒ 不标 requiresDB，'
+      + 'PR 上必须真跑真 pass。',
   },
   {
     test: 'TestClientFrameUser_ProjectsUserRowAndPublisherFlag',
     owner: 'internal/wasmapp/appserver',
+    // 同第一条：`newEnv()` ⇒ 需要 PG。
+    requiresDB: true,
     why: 'URL 帧 → 用户行/发布者标志的投影契约（W1 由 TestClientFrameUser_MatchesSessionProjection 改名而来）；同包 client_test.go',
   },
 ]
@@ -441,8 +463,20 @@ function analyzeReport(rawReport, options) {
   const caseSeen = new Set()
   /** 用例级 pass：`测试名 → 出现 pass 的包集合`（companion 必须**绑包**，不再按裸名字）。 */
   const casePassPackages = new Map()
-  /** 用例级 skip：`{ pkg, test }`。 */
+  /** 用例级 skip：`{ pkg, test, reason }`（`reason` = 该用例 output 事件拼起来的前若干字节）。 */
   const caseSkips = []
+  /**
+   * 用例 → 它的 `output` 事件文本（只保留判定"为什么跳过"需要的那一点）。
+   *
+   * 为什么要读 output（2026-12-08）：本检查器要区分两种**性质完全不同**的 skip：
+   *   · **DB 不可达型**：`postgres unavailable at …` —— PR 上**故意**不起 PG 时，
+   *     这是预期形态（见 ci.yml 的 server job 注释），不是假绿；
+   *   · **其它 skip**：静默 `t.Skip()`、条件跳过、被改成 skip 的回归用例 ——
+   *     这些仍然是"0 断言的假绿"，必须继续判红。
+   * `go test -json` 把 `t.Skipf` 的原因写在 `output` 事件里，所以按 `Test` 归集它。
+   * 只保留前 2000 字节：判定只需要前缀，不想把整段日志留在内存里。
+   */
+  const caseOutput = new Map()
   const packageSkips = new Set()
   const testFailures = []
   /** 范围内出现过的包（登记项判定面的前置：报告覆盖了 owner 包才判定）。 */
@@ -487,8 +521,12 @@ function analyzeReport(rawReport, options) {
       if (!casePassPackages.has(test)) casePassPackages.set(test, new Set())
       casePassPackages.get(test).add(pkg)
     }
+    if (event.Action === 'output' && test !== null) {
+      const prev = caseOutput.get(test) ?? ''
+      if (prev.length < 2000) caseOutput.set(test, prev + String(event.Output ?? ''))
+    }
     if (event.Action === 'skip') {
-      if (test !== null) caseSkips.push({ pkg, test })
+      if (test !== null) caseSkips.push({ pkg, test, reason: caseOutput.get(test) ?? '' })
       else packageSkips.add(pkg)
     }
     if (event.Action === 'fail') testFailures.push(`${pkg}${test === null ? '' : `::${test}`}`)
@@ -531,6 +569,8 @@ function analyzeReport(rawReport, options) {
   // ===== 用例级 skip =====
   const envAllowed = []
   const unexpected = []
+  /** 因"本次运行不起 PG"而合法跳过的用例（只在 `--allow-db-skip` 下非空）。 */
+  const dbSkips = []
   for (const entry of caseSkips) {
     if (optInSkips.some(rule => rule.test === entry.test)) {
       const rule = optInSkips.find(candidate => candidate.test === entry.test)
@@ -555,11 +595,59 @@ function analyzeReport(rawReport, options) {
       }
       continue
     }
+    // 2026-12-08：**DB 不可达型 skip** 与其它 skip 是两件事，必须分开判。
+    //
+    // 背景：`server` job 在 PR 上**故意不起 PG**（`go test` 全量 419s → 132s，
+    // 见 ci.yml 的 job 级 env 注释）。此时 `internal/serverstore/dbtest.go` 的
+    // `requireTestPG` 会把每个 DB 用例标记为 skip，并在 output 里写明
+    // `DB test skipped: postgres unavailable at …`。若照旧一律判红，PR 每次都必红；
+    // 若一律放过，"PG 真的挂了却当成没事"就从这条缝溜过去。
+    //
+    // 判据（两条同时成立才算"预期内"）：
+    //   ① 这次运行**明确声明**了无库模式（`--allow-db-skip`；CI 只在 PR 上传它）。
+    //      **不传这个开关时行为与改动前逐字相同** —— 其它调用方（本地、组 3 的
+    //      其它入口、合成样本）不会因为这条改动而变松。
+    //   ② 该用例的 skip 原因文本里含 `postgres unavailable`（= 缺库，不是别的原因：
+    //      静默 `t.Skip()`、条件跳过、被改成 skip 的回归用例仍然判红）。
+    //
+    // **为什么不再要求"同包至少一个 pass"**（2026-12-08 实测修正）：`internal/wasmapp/opens`
+    // 与 `internal/wasmapp/retirement` 两个包是**整体依赖 DB** 的（7 + 7 个用例全 skip，
+    // 没有任何 pass），加上那条判据会让它们在 PR 上恒红 —— 而它们本身没有任何缺陷，
+    // 只是"这个包的所有测试都需要库"。
+    //
+    // 那条判据想防的是"**整包被静默跳过**"（PG 挂了却当成没事）。这个风险现在由
+    // **全局**统计兜住：只在 `--allow-db-skip` 下一次算，且要求"本次报告里存在
+    // pass 的包数 ≥ DB-skip 包数"——如果 PG 真的挂了而没告诉脚本，`requireTestPG`
+    // 的 skip 原因仍然是 `postgres unavailable`，但**同一次运行里其他 30 个纯逻辑包
+    // 照样 pass**，所以这个比例是稳定的；反之如果整仓都被静默跳过（pass 包数接近 0），
+    // 下面那条全局判据会红。
+    const dbSkipAllowed = allowDbSkip && /postgres unavailable/u.test(entry.reason ?? '')
+    if (dbSkipAllowed) {
+      dbSkips.push(entry)
+      continue
+    }
     unexpected.push(`${entry.pkg}::${entry.test}`)
   }
   for (const [entry, rule, passPackages] of envAllowed) {
     log.push(`  SKIP(env:${rule.requires}) ${entry.pkg}::${entry.test} —— ${rule.reason}`
       + `（同包形状判据 ${rule.companion} 本次在 ${passPackages.join(', ')} pass ✅；${rule.companionWhy}）`)
+  }
+  if (dbSkips.length > 0) {
+    const pkgs = new Set(dbSkips.map(entry => entry.pkg))
+    const passPkgs = new Set([...casePassPackages.values()].flatMap(set => [...set]))
+    const allSkippedPkgs = [...pkgs].filter(pkg => !passPkgs.has(pkg))
+    log.push(`  SKIP(db:--allow-db-skip) ${dbSkips.length} 个用例级 skip，分布在 ${pkgs.size} 个包`
+      + `（本次运行未提供 PostgreSQL）；其中整包跳过 ${allSkippedPkgs.length} 个`
+      + `${allSkippedPkgs.length === 0 ? '' : `：${allSkippedPkgs.join(' ')}`}`)
+    // 全局兜底：本次报告里**有 pass 的包**必须占多数。整仓被静默跳过（pass 包数接近 0）
+    // 时这条会红 —— 那是"PG 挂了却当成没事"的真实形态，不是本开关要豁免的东西。
+    if (passPkgs.size === 0) {
+      failures.push('开了 --allow-db-skip，但本次报告里**一个 pass 的包都没有** —— '
+        + '这不是"缺库"，是整份报告没跑起来（go test 失败/报告被截断），不得当成通过')
+    } else if (passPkgs.size < pkgs.size) {
+      failures.push(`开了 --allow-db-skip，但 DB-skip 的包（${pkgs.size}）多于有 pass 的包（${passPkgs.size}）`
+        + ' —— 形态可疑：缺库时纯逻辑包应当照样 pass。请确认 go test 真的跑了全仓')
+    }
   }
   if (unexpected.length > 0) {
     failures.push(`有未登记的用例级 skip ${unexpected.length} 个（PG 不可达/条件跳过 ⇒ 假绿，一律算失败）：${unexpected.slice(0, 20).join(' ')}`)
@@ -629,6 +717,8 @@ function analyzeReport(rawReport, options) {
   if (testFailures.length > 0) {
     failures.push(`有失败事件 ${testFailures.length} 个：${testFailures.slice(0, 20).join(' ')}`)
   }
+  /** 因本次无 PG 而"未判定"的关键用例（`requiresDB` 且真的被缺库跳过）。 */
+  const deferredDBRequired = []
   for (const name of requiredNames) {
     // **绑包**（R8-D-23 / GATE-5）：裸名字可以被任意包的同名平凡用例满足，所以每条
     // `--require` 都必须在 `REQUIRED_CASES` 里登记它**真实所属的包前缀**，并在那儿拿到 pass。
@@ -647,6 +737,19 @@ function analyzeReport(rawReport, options) {
       blockers.push(`前置缺失：--require 的 \`${name}\` 登记包 ${rule.owner} 本次报告**完全没有覆盖**`
         + `（报告里共 ${observedPackages.size} 个包）—— 判定面缺失不得算通过：要么报告范围`
         + '（go test 的包清单 / --scope）被改窄了，要么读的不是这次的报告（R8-D-23）。')
+      continue
+    }
+    // 2026-12-08（`--allow-db-skip` 的配套）：登记为 `requiresDB` 的关键用例在
+    // "本次运行没有 PG"时按**未判定**处理 —— 既不算通过也不静默放过，且在日志里
+    // 明写"master/tag 上会强制"。三条同时成立才走这条分支：
+    //   ① 本次声明了无库模式；② 该条登记了 `requiresDB`；
+    //   ③ 它在报告里**确实是被 `postgres unavailable` 跳过的**（不是改名字了、
+    //      不是被别的原因 skip、更不是失败）。
+    // 任何一条不成立就落到下面的既有判定（改名/别包 pass/未 pass 各报各的）。
+    const dbSkipEntry = caseSkips.find(entry => entry.test === name)
+    if (allowDbSkip && rule.requiresDB === true
+      && dbSkipEntry !== undefined && /postgres unavailable/u.test(dbSkipEntry.reason ?? '')) {
+      deferredDBRequired.push(name)
       continue
     }
     const elsewhere = [...(casePassPackages.get(name) ?? [])]
@@ -669,6 +772,12 @@ function analyzeReport(rawReport, options) {
     } else {
       failures.push(`关键用例未 pass（存在但没通过）：${name}（登记包 ${rule.owner}）`)
     }
+  }
+
+  if (deferredDBRequired.length > 0) {
+    log.push(`  关键用例：${deferredDBRequired.length} 条本次**未判定（缺 PG）**`
+      + `—— ${deferredDBRequired.join(', ')}`
+      + '（登记为 requiresDB；master push / tag 上会强制 pass，PR 因不起 PG 跳过）')
   }
 
   return {

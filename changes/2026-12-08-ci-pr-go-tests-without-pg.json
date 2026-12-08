@@ -1,0 +1,44 @@
+{
+  "id": "2026-12-08-ci-pr-go-tests-without-pg",
+  "status": "implemented",
+  "intent": {
+    "zh": "Go server job 的 10m11s 里，419s 花在 go test 上，而其中约 4.8 分钟只是 466 个建库点的模板库克隆与迁移开销（本地实测：无 PG 时全量 go test 132s、1676 个用例通过、1784 个 DB 用例按设计 skip、EXIT=0；有 PG 时 419s）。PR 阶段真正需要的是「逻辑对不对」的快速反馈，SQL 面（事务/并发/分区/账本不变量）留到 master push 与 tag 上全量跑——判据一个不删，只换触发面。",
+    "en": "Of the Go server job's 10m11s, 419s went to go test, and roughly 4.8 minutes of that was just template-DB cloning and migration overhead across 466 test-DB call sites (measured locally: without PG the full suite takes 132s, 1676 tests pass, 1784 DB tests skip by design, EXIT=0; with PG it takes 419s). PRs need fast feedback on logic correctness; the SQL surface (transactions, concurrency, partitions, ledger invariants) moves to master push and tag runs. No judgement is deleted — only its trigger surface changes."
+  },
+  "modules": [
+    ".github/workflows/ci.yml",
+    "scripts/wasm/check-go-test-json.mjs",
+    "server/internal/serverstore/dbtest.go",
+    "server/internal/serverstore/audit_r15s_g01_default_model_prune_test.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "PR run 上 `Go server` job 不出现 `Start PostgreSQL` 步骤（skipped），`Go tests` 步骤耗时从约 419s 降到约 150s，`check-go-test-json` 输出「关键用例：2 条本次未判定（缺 PG）」且整体 `go test 报告检查通过 ✅`。",
+      "evidence": "manual",
+      "command": "gh run view <PR run id> --log | grep -E 'Start PostgreSQL|go test 报告检查通过|未判定（缺 PG）'"
+    },
+    {
+      "criterion": "master push / tag run 上 `Start PostgreSQL` 真跑，`check-go-test-json` **不带** `--allow-db-skip`（判据与改动前逐字相同），且三条关键用例全部真 pass。",
+      "evidence": "manual",
+      "command": "gh run view <master run id> --log | grep -E 'postgres ready|关键用例全部 pass'"
+    },
+    {
+      "criterion": "无 PG 时全仓 `go test ./... -count=1 -p 4` EXIT=0（1676 pass / 1784 skip / 0 fail）；`TestR15SG01DefaultModelClearedByEveryPrunePath` 改为整体 skip 而不是报「夹具失效：只收集到 0/4 条路径」。",
+      "evidence": "test",
+      "command": "cd server && go test -tags=skills,apps,connectors ./... -count=1 -p 4 ; echo EXIT=$?"
+    },
+    {
+      "criterion": "判据仍有牙：把 `TestCheckClientOrigin` 改名后 `check-go-test-json` 必须 exit 1 并点名「关键用例在报告里不存在」；不带 `--allow-db-skip` 时 528 个 DB skip 仍判红。",
+      "evidence": "guard",
+      "command": "node scripts/wasm/check-go-test-json.mjs <mutated-report> --scope … --allow-db-skip --require …"
+    },
+    {
+      "criterion": "`node scripts/check-root-guards.mjs` 输出 `VERDICT PASS guards=20`；`node scripts/check-workflows.mjs` exit 0。",
+      "evidence": "guard",
+      "command": "node scripts/check-root-guards.mjs && node scripts/check-workflows.mjs"
+    }
+  ],
+  "risk": "PR 上 1784 个 DB 用例（含 2 条关键契约用例：`TestClientRequest_LoginRequiredWithoutIdentityIs401`、`TestClientFrameUser_ProjectsUserRowAndPublisherFlag`）不执行，只在 master push / tag 上强制。若 master 长期不跑（例如长期只在 PR 上迭代），SQL 层回归的暴露会延后到合并时。缓解：这两条标记为 `requiresDB` 的关键用例在 PR 上记「本次未判定」，日志明写；不标记的 `TestCheckClientOrigin`（纯函数）PR 上必须真 pass。若 `--allow-db-skip` 被误传给有 PG 的运行，判据会变松——但那时 skip 根本不会发生，因此没有实际效果。",
+  "rollback": "`git revert` 本次提交即可：PR 重新起 PG、`check-go-test-json` 回到零 skip 语义、`RequireTestPGOrSkip` 成为未被调用的辅助函数（无害）。无数据/迁移影响。",
+  "verification": []
+}

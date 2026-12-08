@@ -74,6 +74,10 @@ func r15sRunPrunePath(t *testing.T, prune func(t *testing.T, db *sql.DB, provide
 // TestR15SG01DefaultModelClearedByEveryPrunePath 是核心判据：四条路径的终态必须
 // 完全一致，且"模型行已消失 ⇒ default_model 必须已被清空"。
 func TestR15SG01DefaultModelClearedByEveryPrunePath(t *testing.T) {
+	// 无库时**整体跳过**：本测试的形状是"收集每条剪枝路径的终态，再在父层断言
+	// 彼此一致"。子测试被逐用例跳过时收集不到终态，父层会把"缺库"报成
+	// "夹具失效：只收集到 0/4 条路径"（2026-12-08 实测）。见 RequireTestPGOrSkip。
+	RequireTestPGOrSkip(t)
 	paths := []struct {
 		name  string
 		prune func(t *testing.T, db *sql.DB, providerID, modelID int64)

@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path"
@@ -164,7 +165,7 @@ func upload(db *sql.DB) gin.HandlerFunc {
 		}
 		// 覆盖时保持既有 enabled 状态：管理员停用一个插件后上传新版，不应该
 		// 静默把它重新打开（"停用"是全局开关，不是上传的副作用）。
-		if existing, err := serverstore.GetClientPlugin(db, id); err == nil {
+		if existing, err := getPluginMeta(db, id); err == nil {
 			p.Enabled = existing.Enabled
 		} else if !errors.Is(err, serverstore.ErrNotFound) {
 			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
@@ -183,7 +184,7 @@ func upload(db *sql.DB) gin.HandlerFunc {
 		}
 		_ = serverstore.AuditLog(db, adminUsername(c), "client_plugin_upload", id)
 		// 重新读一遍拿 now() 的 updated_at。
-		stored, err := serverstore.GetClientPlugin(db, id)
+		stored, err := getPluginMeta(db, id)
 		if err != nil {
 			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
 			return
@@ -209,7 +210,9 @@ func setEnabled(db *sql.DB) gin.HandlerFunc {
 			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "更新失败")
 			return
 		}
-		_ = serverstore.AuditLog(db, adminUsername(c), "client_plugin_enabled", c.Param("id"))
+		// A-3：审计带上新值 —— 只写 id 时，"启用"与"停用"在审计里无法区分。
+		_ = serverstore.AuditLog(db, adminUsername(c), "client_plugin_enabled",
+			fmt.Sprintf("%s enabled=%t", c.Param("id"), *req.Enabled))
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	}
 }
@@ -232,24 +235,103 @@ func remove(db *sql.DB) gin.HandlerFunc {
 
 // bundle streams one .tgz to an authenticated employee. There is no per-user
 // assignment: every logged-in client may fetch every enabled row.
+//
+// AUDIT-2026-12-08 A-4：修前每次下载都把 ≤24 MiB 的 bytea 整行读进内存，没有
+// 缓存、ETag 与并发闸 —— 新版本上线后全部在线客户端同时拉取（50 并发约 2–4 GB）。
+// 现在：先读不含 content 的元数据判定可见性；ETag = sha256，命中 If-None-Match
+// 直接 304（不读 content）；content 按 sha256 进程内缓存（内容寻址，永不过期，
+// 总字节有上限），未命中时同一 sha 的并发加载合并为一次、不同 sha 的加载受
+// 并发闸约束；发送走 http.ServeContent（Range / 条件请求一并支持）。
 func bundle(db *sql.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		p, err := serverstore.GetClientPlugin(db, c.Param("id"))
+		p, err := getPluginMeta(db, c.Param("id"))
 		if err != nil {
-			serverauth.WriteError(c, http.StatusNotFound, "NOT_FOUND", "插件不存在")
+			if errors.Is(err, serverstore.ErrNotFound) {
+				serverauth.WriteError(c, http.StatusNotFound, "NOT_FOUND", "插件不存在")
+				return
+			}
+			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
 			return
 		}
 		if !p.Enabled || p.Version != c.Param("version") {
 			serverauth.WriteError(c, http.StatusNotFound, "NOT_FOUND", "插件不存在或版本已更新")
 			return
 		}
+		etag := `"` + p.Sha256 + `"`
 		c.Header("X-Checksum-Sha256", p.Sha256)
-		c.Data(http.StatusOK, "application/gzip", p.Content)
+		c.Header("ETag", etag)
+		if etagMatches(c.GetHeader("If-None-Match"), etag) {
+			c.Status(http.StatusNotModified)
+			return
+		}
+		content, err := bundles.get(c.Request.Context(), p.Sha256, func() ([]byte, error) {
+			return loadPluginContent(db, p.ID, p.Sha256)
+		})
+		if err != nil {
+			if errors.Is(err, serverstore.ErrNotFound) {
+				serverauth.WriteError(c, http.StatusNotFound, "NOT_FOUND", "插件不存在或版本已更新")
+				return
+			}
+			if c.Request.Context().Err() != nil {
+				return // 客户端已断开：不再写响应
+			}
+			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "读取插件失败")
+			return
+		}
+		c.Header("Content-Type", "application/gzip")
+		http.ServeContent(c.Writer, c.Request, p.ID+"-"+p.Version+".tgz", p.UpdatedAt, bytes.NewReader(content))
 	}
 }
 
+// etagMatches 实现 If-None-Match 的弱比较（RFC 9110 §13.1.2）：`*` 或列表中任一
+// 实体标签（去掉 W/ 前缀）与当前 ETag 相同即命中。
+func etagMatches(header, etag string) bool {
+	for _, tok := range strings.Split(header, ",") {
+		tok = strings.TrimPrefix(strings.TrimSpace(tok), "W/")
+		if tok == "*" || tok == etag {
+			return true
+		}
+	}
+	return false
+}
+
+// pluginMetaColumns 与 serverstore 的 clientPluginColumns 同列（那份未导出）；
+// 这里只读元数据，**不选 content**（A-4：upload 修前为了取 enabled/updated_at
+// 整行读了两次 bytea）。
+const pluginMetaColumns = "id, package_name, display_name, description, version, sha256, size, enabled, updated_by, updated_at"
+
+// getPluginMeta 读一行插件元数据（不含 content）。client_plugins 不属于 usage 族，
+// 与 serverstore/client_plugins.go 一样走池上直接查询（不需要钉 search_path）。
+func getPluginMeta(db *sql.DB, id string) (*serverstore.ClientPlugin, error) {
+	var p serverstore.ClientPlugin
+	err := db.QueryRow("SELECT "+pluginMetaColumns+" FROM client_plugins WHERE id = ?", id).Scan(
+		&p.ID, &p.PackageName, &p.DisplayName, &p.Description,
+		&p.Version, &p.Sha256, &p.Size, &p.Enabled, &p.UpdatedBy, &p.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, serverstore.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// loadPluginContent 读 content；带 sha256 谓词 ⇒ 元数据与内容之间行被覆盖时
+// 返回 ErrNotFound，而不是把新版本的字节缓存到旧 sha 名下。
+func loadPluginContent(db *sql.DB, id, sha string) ([]byte, error) {
+	var content []byte
+	err := db.QueryRow("SELECT content FROM client_plugins WHERE id = ? AND sha256 = ?", id, sha).Scan(&content)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, serverstore.ErrNotFound
+	}
+	return content, err
+}
+
+// adminUsername 取**管理会话**的操作人（A-3）。修前读的是员工面上下文键
+// （serverauth.CurrentUser），管理面路由上恒为 nil ⇒ "向全员桌面下发插件代码"
+// 的上传/启停/删除审计操作人恒为空，updated_by 也恒为空。
 func adminUsername(c *gin.Context) string {
-	if u := serverauth.CurrentUser(c); u != nil {
+	if u := serverauth.AdminUser(c); u != nil {
 		return u.Username
 	}
 	return ""

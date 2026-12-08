@@ -149,33 +149,9 @@ func (a *API) handleChatCompletions(c *gin.Context) {
 	var respSecrets []string   // 成功 provider 的官方 key(响应脱敏用)
 	var chosenProviderID int64 // 实际命中的 provider(计费取价用,P1-6)
 	for i := range ups {
-		body := outbound
-		if ups[i].Channel != "" {
-			if ch, ok := channels.Get(ups[i].Channel); ok {
-				ov, rm := ch.RequestOverrides(req.Model)
-				if raw2, err := a.applyChannelOverrides(body, ov, rm); err == nil {
-					body = raw2
-				} else if a.rejectBusyBodyEdit(c, usageID, err) {
-					return
-				}
-			}
-		}
-		if defaultParams != "" {
-			if raw2, err := a.applyMaxTokensDefault(body, defaultParams); err == nil {
-				body = raw2
-			} else if a.rejectBusyBodyEdit(c, usageID, err) {
-				return
-			}
-		}
-		// P1-1 (metering): every streaming request must ask the upstream for
-		// usage in the final SSE chunk, otherwise the pending usage row can
-		// never be backfilled and metering is silently bypassed.
-		if req.Stream {
-			if raw2, err := a.applyStreamUsageRequest(body); err == nil {
-				body = raw2
-			} else if a.rejectBusyBodyEdit(c, usageID, err) {
-				return
-			}
+		body, ok := a.prepareCandidateBody(c, usageID, &ups[i], req.Model, outbound, defaultParams, req.Stream)
+		if !ok {
+			return
 		}
 		resp, err = a.forward(c, &ups[i], body, req.Stream)
 		if a.rejectForwardError(c, usageID, err) {
@@ -290,27 +266,83 @@ func maxOutputFromDefaultParams(params string) (int64, bool, error) {
 	return p.MaxOutput, true, nil
 }
 
-// applyMaxTokensDefault:客户端未传 max_tokens 时,从模型 default_params.max_output 注入。
-// 无 default_params/解析失败时原样返回。支持 max_completion_tokens 模型的同语义双键
-// (审计2026-L17:注入 max_tokens 与既有 max_completion_tokens 冲突)。
-func (a *API) applyMaxTokensDefault(raw []byte, defaultParams string) ([]byte, error) {
-	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
-		if _, ok := body["max_tokens"]; ok {
+// prepareCandidateBody 为一个候选 provider 产出出站体:渠道 override、max_tokens 缺省、
+// 流式 include_usage、顶层 `dsh_` 私有字段剔除,**合在一次 map 往返里**完成。
+//
+// AUDIT-2026-12-08 S-10:修复前三个编辑各自整体解码/重编码一次,forward 里的净化再来
+// 一次(550KB 体约 8.5ms,failover 时每个候选重复)。现在一次往返;没有任何改动时
+// 返回原字节(零重编码),forward 的净化走快路径(sanitizeOutboundBody)。
+// 各步骤的语义与顺序与修复前逐字一致(override → max_tokens → include_usage),
+// 每个候选仍从 outbound 出发(failover 不得带上前一个渠道的参数)。
+//
+// 返回 ok=false 表示已写出响应(内存闸门打满 ⇒ 503),调用方必须立即 return。
+// 体不是 JSON 对象时原样返回(与修复前"编辑失败即保持原体"一致,forward 的净化
+// 是最后一道 fail-closed 闸门)。
+func (a *API) prepareCandidateBody(c *gin.Context, usageID int64, up *Upstream, model string, outbound outboundBody, defaultParams string, stream bool) (outboundBody, bool) {
+	var ov map[string]any
+	var rm []string
+	hasChannel := false
+	if up.Channel != "" {
+		if ch, ok := channels.Get(up.Channel); ok {
+			ov, rm = ch.RequestOverrides(model)
+			hasChannel = true
+		}
+	}
+	if !hasChannel && defaultParams == "" && !stream {
+		return outbound, true
+	}
+	var stripped []string
+	out, err := rewriteJSONObjectBody(a.db(), outbound, func(body map[string]any) error {
+		changed := false
+		if hasChannel && mutateChannelOverrides(body, ov, rm) {
+			changed = true
+		}
+		if defaultParams != "" && mutateMaxTokensDefault(body, defaultParams) {
+			changed = true
+		}
+		// P1-1 (metering): every streaming request must ask the upstream for
+		// usage in the final SSE chunk, otherwise the pending usage row can
+		// never be backfilled and metering is silently bypassed.
+		if stream && mutateStreamUsageRequest(body) {
+			changed = true
+		}
+		if !changed {
 			return errBodyNoChange
 		}
-		if _, ok := body["max_completion_tokens"]; ok {
-			return errBodyNoChange
-		}
-		v, ok, err := maxOutputFromDefaultParams(defaultParams)
-		if err != nil || !ok {
-			return errBodyNoChange
-		}
-		body["max_tokens"] = v
+		// 既然要重编码,顺手剔除私有扩展字段(P0-4),forward 的净化就不必再往返一次。
+		stripped = removeUpstreamExtensions(body)
 		return nil
 	})
+	switch {
+	case err == nil:
+		logStrippedExtensions(stripped)
+		return outboundBody(out), true
+	case a.rejectBusyBodyEdit(c, usageID, err):
+		return nil, false
+	default:
+		return outbound, true
+	}
 }
 
-// applyStreamUsageRequest injects stream_options.include_usage=true into a
+// mutateMaxTokensDefault:客户端未传 max_tokens 时,从模型 default_params.max_output 注入。
+// 无 default_params/解析失败时不改。支持 max_completion_tokens 模型的同语义双键
+// (审计2026-L17:注入 max_tokens 与既有 max_completion_tokens 冲突)。返回是否改动。
+func mutateMaxTokensDefault(body map[string]any, defaultParams string) bool {
+	if _, ok := body["max_tokens"]; ok {
+		return false
+	}
+	if _, ok := body["max_completion_tokens"]; ok {
+		return false
+	}
+	v, ok, err := maxOutputFromDefaultParams(defaultParams)
+	if err != nil || !ok {
+		return false
+	}
+	body["max_tokens"] = v
+	return true
+}
+
+// mutateStreamUsageRequest injects stream_options.include_usage=true into a
 // streaming chat request (P1-1, metering gap). Without it, upstreams omit the
 // final usage chunk in SSE responses by default, so the streaming path could
 // never backfill tokens — quota/budget enforcement was silently bypassed for
@@ -320,31 +352,32 @@ func (a *API) applyMaxTokensDefault(raw []byte, defaultParams string) ([]byte, e
 // include_usage=false 并原样转发,而上游按 OpenAI 规范就不发 usage chunk ⇒
 // 收尾只能走字节估算(prompt 侧恒记 0,completion 侧被 maxEstimatedCompletionTokens
 // 截顶),被计费方可以一行 JSON 精确关掉自己的计量表。现在无条件写 true
-// (客户端已给的其它 stream_options 键保留),与 P1-1 的本意一致。
-func (a *API) applyStreamUsageRequest(raw []byte) ([]byte, error) {
-	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
-		stream, _ := body["stream"].(bool)
-		if !stream {
-			return errBodyNoChange // 非流式请求不改体
-		}
-		if m, isMap := body["stream_options"].(map[string]any); isMap {
-			m["include_usage"] = true
-			return nil
-		}
-		body["stream_options"] = map[string]any{"include_usage": true}
-		return nil
-	})
+// (客户端已给的其它 stream_options 键保留),与 P1-1 的本意一致。返回是否改动。
+func mutateStreamUsageRequest(body map[string]any) bool {
+	stream, _ := body["stream"].(bool)
+	if !stream {
+		return false // 非流式请求不改体
+	}
+	if m, isMap := body["stream_options"].(map[string]any); isMap {
+		m["include_usage"] = true
+		return true
+	}
+	body["stream_options"] = map[string]any{"include_usage": true}
+	return true
 }
 
-// applyChannelOverrides 深合并 overrides 进请求体,并删除 removeKeys 中的键。
-func (a *API) applyChannelOverrides(raw []byte, overrides map[string]any, removeKeys []string) ([]byte, error) {
-	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
-		for _, k := range removeKeys {
+// mutateChannelOverrides 删除 removeKeys 中的键,并把 overrides 深合并进请求体。
+// 返回是否改动(删掉了已有键,或有 override 要合并)。
+func mutateChannelOverrides(body map[string]any, overrides map[string]any, removeKeys []string) bool {
+	changed := len(overrides) > 0
+	for _, k := range removeKeys {
+		if _, ok := body[k]; ok {
 			delete(body, k)
+			changed = true
 		}
-		deepMerge(body, overrides)
-		return nil
-	})
+	}
+	deepMerge(body, overrides)
+	return changed
 }
 
 // deepMerge 将 src 合并进 dst(嵌套 map 递归合并,标量覆盖)。

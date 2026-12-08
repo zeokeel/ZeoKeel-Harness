@@ -25,8 +25,9 @@ import (
 //  1. **放大**：`map[string]any` 往返的瞬时内存是请求体字节的数倍（实测见
 //     `TestBodyRewritePeakAmplification`），而请求体上限是 64MiB，且解析发生在限流/余额
 //     闸门**之前** —— 并发叠加时 RSS 会被单方面推高；
-//  2. **次数**：同一份体在候选 provider 循环里还会被 `applyChannelOverrides` /
-//     `applyMaxTokensDefault` / `applyStreamUsageRequest` 各自再整体往返一次。
+//  2. **次数**：同一份体在候选 provider 循环里曾被渠道 override / max_tokens 缺省 /
+//     include_usage 各自再整体往返一次（AUDIT-2026-12-08 S-10 起合并为
+//     prepareCandidateBody 的一次往返）。
 //
 // 本文件的三个不变量：
 //   - 所有"整 body map 往返"只走 `rewriteJSONObjectBody` 一个实现（放大的唯一来源）；

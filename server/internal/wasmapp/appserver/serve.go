@@ -1,6 +1,7 @@
 package appserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -226,7 +227,11 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 		s.writeBodyTooLarge(w, r, r.ContentLength)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, edge.MaxBodyBytes())
+	// 已在内存里的请求体（客户端信封解码结果，见 NewPreloadedBody）不再包 MaxBytesReader：
+	// 包了就认不出来，readRequestBody 只能再复制一份（W-5）。它的上限由 readRequestBody 判。
+	if _, preloaded := r.Body.(*preloadedBody); !preloaded {
+		r.Body = http.MaxBytesReader(w, r.Body, edge.MaxBodyBytes())
+	}
 
 	// ===== ⑦ 静态资源（§4.2 / §4.6 响应缓存）=====
 	// 命中"本版本抽取出的资源"就由宿主直接服务（缓存键 app_id + version + path）；
@@ -618,6 +623,12 @@ func readRequestBody(r *http.Request) ([]byte, *apperr.Error) {
 	if r == nil || r.Body == nil {
 		return nil, nil
 	}
+	if pb, ok := r.Body.(*preloadedBody); ok {
+		if int64(len(pb.b)) > limits.AppRequestBodyMaxBytes {
+			return nil, bodyTooLargeError(limits.AppRequestBodyMaxBytes)
+		}
+		return pb.b, nil
+	}
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -633,6 +644,23 @@ func readRequestBody(r *http.Request) ([]byte, *apperr.Error) {
 		return nil, bodyTooLargeError(limits.AppRequestBodyMaxBytes)
 	}
 	return data, nil
+}
+
+// preloadedBody 是"已经整体在内存里"的请求体（客户端信封解码结果）。
+type preloadedBody struct {
+	*bytes.Reader
+	b []byte
+}
+
+func (*preloadedBody) Close() error { return nil }
+
+// NewPreloadedBody 把已在内存里的请求体交给管线，管线直接使用这份字节而不再复制。
+//
+// 为什么要有它（AUDIT-2026-12-08 W-5）：调度器按 len(body) 记排队内存账；若管线再
+// io.ReadAll 一遍，同一请求在排队期间就有两份等长副本，记账系统性少记。调用方交出
+// b 之后不得再修改它。
+func NewPreloadedBody(b []byte) io.ReadCloser {
+	return &preloadedBody{Reader: bytes.NewReader(b), b: b}
 }
 
 func bodyTooLargeError(limit int64) *apperr.Error {

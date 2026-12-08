@@ -191,13 +191,13 @@ const REGISTERED_GUARD_ENTRIES = new Map([
   // 预算登记表** `CI_JOB_BUDGET_MINUTES = { server: 60 }` —— 预算被静默削低（60→45，
   // 此前 exit 0）现在当场判红，合成负例 `b14-timeout-budget-below-registered` 是这条
   // 判据的钉子。⇒ 该守卫脚本内容变了，摘要按本表上方的纪律在同一批里复算更新。
-  ['check:workflows', { script: 'node scripts/check-workflows.mjs', argvTail: [], digest: '7d5847a9f65302d76096aa66f5dc362d2fdaa34b842ff106f2c824e314405e2e' }],
+  ['check:workflows', { script: 'node scripts/check-workflows.mjs', argvTail: [], digest: '90c7da69abd7d284f9c63ae1d5830f56c51bd54a4c72e89e4013252c42892620' }],
   // 2026-10-26（渠道品牌字节判据）：`check-channel-json.mjs` 新增"公共渠道素材必须是
   // brands/official/* 的逐字节副本"⇒ 本守卫的夹具跟着改（1. SVG 扫描用例改用品牌渠道、
   // 2. 官方模板夹具补 logo-dark.svg）⇒ 脚本内容变了，摘要按 `sha256sum` 复算同步。
   // 2026-11-03：渠道目录数下限 2→3→4（私有渠道仓补齐品牌渠道）改到本守卫的判据说明与
   // 夹具注释 ⇒ 摘要按 `node scripts/check-guard-parser-integrity.mjs --print-digests` 复算同步。
-  ['check:ci-scripts', { script: 'node scripts/verify-ci-scripts.mjs', argvTail: [], digest: '8889852551c68651c41858bf81623c0987d95584d7d5d9c184abd6c4f3151e07' }],
+  ['check:ci-scripts', { script: 'node scripts/verify-ci-scripts.mjs', argvTail: [], digest: '8cba743bf49b106b22e14de80ad0061b22e973d4a04a55563b2cd385fb69ac2b' }],
   ['check:patch-resolutions', { script: 'node scripts/verify-patch-resolutions.mjs', argvTail: [], digest: '6dcde2281311235a57722608d91e6a1fa59734411ad65cda76ea2bdc43145c83' }],
   ['check:patch-pin', { script: 'node scripts/check-patch-pin.mjs', argvTail: [], digest: '032f939468b5e77f74b2cf8996a9115f45f9441787fbd4744223fc8b7f21a524' }],
   ['check:patches', { script: 'node scripts/verify-patches.mjs', argvTail: [], digest: 'f83e7255215c990a455ae8f0ba1fed01030f39b157b0c3f0cbb3e44dc00c9d67' }],

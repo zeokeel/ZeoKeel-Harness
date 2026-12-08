@@ -5433,22 +5433,31 @@ const REGISTERED_JOBS = [
     file: 'ci.yml',
     job: 'desktop-linux',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'Linux 安装包(AppImage/deb)+ 客户端 e2e:交付物 job,必须是同一个 fail-safe 形态',
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')",
+    why: 'Linux 安装包(AppImage)+ 客户端 e2e:**只在 tag 上跑**(2026-12-08,用户拍板 '
+      + '"PR 不需要可下载安装包")。PR 上的那份产物没有任何消费者 —— release job 的 '
+      + '`pattern: desktop-*` 只从 tag run 取。tag 上仍保留 docs-only 的 fail-safe 合取项: '
+      + '分类器失败(输出为空)时照跑,宁可多打包不可漏打包。'
+      + '登记形态逐字比对,新增合取项/换顺序都红。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-windows',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'Windows 安装包(NSIS):交付物 job,必须是同一个 fail-safe 形态',
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')",
+    why: 'Windows 安装包(NSIS)+ 静默安装验证:**只在 tag 上跑**(2026-12-08)。'
+      + '本 job 里只有 NSIS 打包与 P6 静默安装验证必须真 Windows,两者与打包同生命周期,'
+      + '所以随打包一起只在 tag 上出现。tag 上保留 docs-only 的 fail-safe 合取项。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-macos',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'macOS DMG(含签名+公证):交付物 job,必须是同一个 fail-safe 形态',
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')",
+    why: 'macOS DMG(签名+公证+staple)与原地更新帮手判据:**只在 tag 上跑**(2026-12-08,'
+      + '用户原话"PR 不需要预检 mac,只有发版才用 mac")。发版前的手工校验走 '
+      + '`macos-preflight`(workflow_dispatch),那是独立 job,不依赖本 job 的 `if:`。'
+      + 'tag 上保留 docs-only 的 fail-safe 合取项。',
   },
   {
     file: 'ci.yml',

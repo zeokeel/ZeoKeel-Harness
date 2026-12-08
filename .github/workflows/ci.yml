@@ -49,6 +49,29 @@ env:
 #   每个 push/PR 提交都产出:三平台安装包 + server 二进制(Artifacts 可下载),
 #   PR 由 pr-summary 评论指引;tag 走 mac 签名 + release job 发布。
 # ============================================================================
+# 2026-12-08 修订(PR 不再产出安装包 / mac 只在发版跑):
+#   上面 2026-09-06 那条"每个提交都产出三平台安装包"的**产品承诺已废除**
+#   (用户 2026-12-08 拍板:PR 不需要可下载安装包)。现行形态:
+#
+#   PR / 分支推送:changes → gate-guards → gate → server → webadmin-variants → pr-summary
+#                  (不跑任何桌面打包;没有 mac/Windows runner)
+#   tag 推送     :以上 + desktop-linux / desktop-windows / desktop-macos + release
+#   手动预检     :workflow_dispatch 的 `macos-preflight`(发版前手工校验 mac 判据)
+#
+#   这样安排的理由(每一条都可以被复核):
+#     · PR 上的安装包**没有消费者**:`release` job 的 `download-artifact` 用的是
+#       `pattern: desktop-*`,而它只在 tag run 上执行;PR 上的安装包只有 pr-summary
+#       贴一条链接(human 用,不是判据)。
+#     · 平台专属的**真判据**与打包同生命周期:客户端 e2e 要真包、Windows 静默安装
+#       验证要真 Setup.exe、macOS 原地更新帮手要真 ditto/codesign ⇒ 它们留在各平台
+#       job 里、随打包一起只出现在 tag 上。
+#     · 由此,PR 上不再占用 mac / Windows runner,排队问题从"每个 PR 一次"变成
+#       "每次发版一次";发版前需要额外确认时用手动预检,不必真的打 tag。
+#
+#   **不再有非 tag 分支**:三个 desktop job 里的 `!startsWith(refs/tags/v)` 死分支
+#   已删除;artifact 出口的 tag 守卫**保留**(第二道门,见 desktop-linux 里的注释)。
+#   登记处:REGISTERED_JOBS(check-workflows.mjs)。
+# ============================================================================
 
 jobs:
   # 2026-09-17:只改文档(docs/、site/、任意 *.md)时跳过全部重活。
@@ -1239,7 +1262,14 @@ jobs:
   desktop-linux:
     name: Desktop (Linux)
     needs: [changes, gate]
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-08:**只在 tag 上打包**(用户定策,见文件头「2026-12-08 修订」)。
+    # PR / 分支推送不再产出安装包:那份产物**没有任何消费者**(release job 的
+    # `pattern: desktop-*` 只从 tag run 取,PR 上仅 pr-summary 贴链接)—— 它占用
+    # 的是一个 ubuntu runner 的完整打包时长,换来的只是"可下载"。
+    # 本 job 里的客户端 e2e(Xvfb 起真包)**随之只在 tag 上跑**:它与打包同生命周期
+    # (e2e 跑的就是刚打出来的 AppImage),PR 侧没有独立的 e2e 面可保留。
+    # 登记值在 check-workflows.mjs 的 REGISTERED_JOBS(逐字)。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1388,18 +1418,16 @@ jobs:
       # 非 tag 时只上传 official;否则一个形如 `v9.9.9` 的**分支名**就能让客户品牌
       # 安装包进入匿名可读的 artifact。只改 `scripts/ci-channels.sh` 不足以兜住
       # "别的调用方往 client-assets/ 放东西",artifact 出口自己也要有门。
+      #
+      # 2026-12-08:本 job 改成**只在 tag 上跑**,于是"非 tag 只传 official"那条分支
+      # 已成死代码并已删。上面这条同源守卫**仍然保留** —— 它是按 `github.ref` 判的,
+      # 而 `refs/tags/v` 的前缀判定不依赖 job 的 `if:`;留着它等于第二道门:
+      # 将来若有人把本 job 的 `if:` 放宽回 PR,artifact 出口不会跟着失守。
       - uses: actions/upload-artifact@v7
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         with:
           name: desktop-Linux
           path: client-assets/**
-          if-no-files-found: error
-      # 非 tag(PR/分支)也要有可下载产物:只传 official 那一份(品牌产物不在里面)。
-      - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        with:
-          name: desktop-Linux
-          path: client-assets/official/**
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always()
@@ -1411,7 +1439,10 @@ jobs:
   desktop-windows:
     name: Desktop (Windows installer)
     needs: [changes, gate]
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-08:同 desktop-linux —— **只在 tag 上打包**(PR 不产出安装包)。
+    # 本 job 里唯一"只有 Windows 能做"的是 NSIS 打包与静默安装验证(P6),两者
+    # 都与打包同生命周期,所以一起只在 tag 上跑。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
     runs-on: windows-latest
     # 正式 tag 上本 job 要**顺序**打包全部渠道（4 个）+ 品牌渠道的 R2 中转。
     # 2026-10-08 v2.8.2 正式 tag 实测：渠道 1 = 21m49s、渠道 2 = 22m41s，渠道 3 在第
@@ -1560,12 +1591,6 @@ jobs:
           name: desktop-Windows-installer
           path: client-assets/**
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        with:
-          name: desktop-Windows-installer
-          path: client-assets/official/**
-          if-no-files-found: error
 
   # macOS 单 job 三态:正式 tag(纯 vX.Y.Z)打包+签名+公证(可重试);预发 tag
   # (vX.Y.Z-*,如 beta/rc)只签名不公证——Releases 页面可见、真机可装(首次
@@ -1577,7 +1602,11 @@ jobs:
   desktop-macos:
     name: Desktop (macOS)
     needs: [changes, gate]
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-08:**只在 tag 上跑**(用户定策"PR 不需要预检 mac,只有发版才用 mac")。
+    # 见文件头「2026-12-08 修订」与 changes/2026-12-08-ci-pr-no-installers-and-mac-on-tag.json。
+    # 发版前的手工校验走 `macos-preflight` job(workflow_dispatch),那条通道**不**依赖
+    # 本 job 的 `if:`。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
     runs-on: macos-15
     # 330 → 360(GitHub 托管 runner 上限):正式 tag 上官方与每个渠道各自排队公证,
     # 共享同一份 job 预算(渠道数一多就要改成按序号矩阵拆 job,见 release runbook)。
@@ -1753,9 +1782,6 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-') }}
         run: yarn workspace dsh-plugin-desktop dist:mac:dmg --no-prebuild
       # ==== 非正式分支(PR/分支):未签名冒烟,不进签名公证 ====
-      - name: Build unsigned smoke DMG
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: yarn workspace dsh-plugin-desktop dist:mac-smoke --no-prebuild --no-gates
       # ==== 渠道化(tag 时):官方已由上面三步构建完毕,这里只做品牌渠道 ====
       #
       # 正式 tag 上渠道与官方走**同一条签名+公证+staple 链**(2026-09-11 修复)。
@@ -1853,12 +1879,6 @@ jobs:
         with:
           name: desktop-macOS
           path: client-assets/**
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        with:
-          name: desktop-macOS
-          path: packages/host/desktop/dist/mac-smoke/*.dmg
           if-no-files-found: error
 
   # 发布(2026-09-10 改版):GitHub Release **仍然发布**,但内容物从"客户端安装包"
@@ -2095,28 +2115,63 @@ jobs:
             // 断言:门禁红的 PR 上发「全部通过 + 可下载产物」= 把"可以合并"这个错误
             // 信号交给评审人,并列出根本不存在的 artifact。
             // 每个 job 的 artifact 名与它同源(artifact 只在那个 job 成功时才存在)。
+            //
+            // 2026-12-08:三个 desktop job 改成**只在 tag 上跑**,PR 上它们的结果恒为
+            // `skipped`。于是这里必须把"判据 job"与"仅 tag 产物的 job"分开算:
+            //   · `gatedJobs` = PR 上真的承担门禁的 job(它们 skipped 才是异常);
+            //   · `tagOnlyJobs` = 仅 tag 产出安装包的 job(PR 上 skipped 是**正常态**,
+            //     既不进"未通过"清单,也不进产物清单)。
+            // 只把 desktop-* 从两张表里摘掉而不做这个区分,会让每个 PR 都显示
+            // "⚠️ CI 未通过:desktop-linux — skipped" —— 那是把正常态误报成故障。
             const jobResults = {
               gate: '${{ needs.gate.result }}',
               server: '${{ needs.server.result }}',
-              'desktop-linux': '${{ needs.desktop-linux.result }}',
-              'desktop-windows': '${{ needs.desktop-windows.result }}',
-              'desktop-macos': '${{ needs.desktop-macos.result }}',
             }
             const artifacts = {
               server: '`zeokeel-server-linux-amd64` — Go 服务端二进制',
-              'desktop-linux': '`desktop-Linux` — AppImage（含 `e2e-report` 客户端 E2E 结果）',
-              'desktop-windows': '`desktop-Windows-installer` — NSIS Setup',
-              'desktop-macos': '`desktop-macOS` — DMG',
             }
             const platforms = {
               server: 'Server',
-              'desktop-linux': 'Desktop (Linux)',
-              'desktop-windows': 'Desktop (Windows)',
-              'desktop-macos': 'Desktop (macOS)',
             }
-            const notSuccess = Object.entries(jobResults).filter(([, result]) => result !== 'success')
-            const okArtifacts = Object.keys(artifacts).filter(job => jobResults[job] === 'success')
-            const artifactLines = okArtifacts.map(job => `- ${platforms[job]}: ${artifacts[job]}`)
+            // 仅 tag 产物(PR 上 `skipped` 属正常;tag 上若失败,`release` job 会因
+            // `needs` 一并失败,不会静默少平台)。
+            // 注意 `needs.<job>.result` 必须写在双花括号表达式里(表达式先于脚本求值),
+            // 所以这三条既进"未通过"清单(仅当**不是** skipped 时)也进产物清单。
+            const tagOnlyJobs = {
+              'desktop-linux': {
+                artifact: '`desktop-Linux` — AppImage（含 `e2e-report` 客户端 E2E 结果）',
+                result: '${{ needs.desktop-linux.result }}',
+              },
+              'desktop-windows': {
+                artifact: '`desktop-Windows-installer` — NSIS Setup',
+                result: '${{ needs.desktop-windows.result }}',
+              },
+              'desktop-macos': {
+                artifact: '`desktop-macOS` — DMG',
+                result: '${{ needs.desktop-macos.result }}',
+              },
+            }
+            const isPrRun = context.eventName === 'pull_request'
+            // `skipped` 在 PR 上是这三个 job 的正常态 ⇒ 不进"未通过";一旦是
+            // failure/cancelled,它就是真故障,必须如实列出。
+            const tagOnlyFailures = Object.entries(tagOnlyJobs)
+              .filter(([, entry]) => entry.result !== 'success' && entry.result !== 'skipped')
+            const notSuccess = [
+              ...Object.entries(jobResults).filter(([, result]) => result !== 'success'),
+              ...tagOnlyFailures.map(([job, entry]) => [job, entry.result]),
+            ]
+            const okArtifacts = [
+              ...Object.keys(artifacts).filter(job => jobResults[job] === 'success'),
+              ...Object.entries(tagOnlyJobs).filter(([, entry]) => entry.result === 'success').map(([job]) => job),
+            ]
+            const artifactLines = okArtifacts.map(job => `- ${platforms[job] ?? job}: ${artifacts[job] ?? tagOnlyJobs[job].artifact}`)
+            // PR 上三平台产物不存在的说明(信息面,不让评审人以为"漏了")。
+            const tagOnlyNote = isPrRun
+              ? [
+                  '> 安装包（Linux / Windows / macOS）只随 **发版 tag** 产出，PR 不打包。',
+                  '> 发版前需要手工校验 macOS 判据时，用 `workflow_dispatch` 手动触发 `macos-preflight` job。',
+                ]
+              : []
             const body = docsOnly
               ? [
                   marker,
@@ -2131,11 +2186,12 @@ jobs:
                   marker,
                   '## CI 编译产物',
                   '',
-                  '本次提交的门禁（gate + server + 三平台打包）全部通过，可下载产物：',
+                  '本次提交的门禁（gate + server）全部通过，可下载产物：',
                   '',
                   ...artifactLines,
                   '',
                   `下载入口：[Actions 运行页 → Artifacts](${runUrl}#artifacts)`,
+                  ...(tagOnlyNote.length > 0 ? ['', ...tagOnlyNote] : []),
                 ].join('\n')
               : [
                   marker,
@@ -2151,6 +2207,7 @@ jobs:
                   ...artifactLines,
                   '',
                   `下载入口：[Actions 运行页 → Artifacts](${runUrl}#artifacts)（失败 job 的诊断见运行页对应 job 的日志）`,
+                  ...(tagOnlyNote.length > 0 ? ['', ...tagOnlyNote] : []),
                 ].join('\n')
             const comments = await github.rest.issues.listComments({
               owner: context.repo.owner,

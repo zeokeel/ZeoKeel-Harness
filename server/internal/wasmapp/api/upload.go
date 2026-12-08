@@ -411,7 +411,7 @@ func (h *Handlers) uploadComplete(c *gin.Context) {
 		writeErrWithRetry(c, rerr, after)
 		return
 	}
-	defer h.opt.Compiler.ReleaseUpload(u.ID) // 失败路径也要释放并发占位
+	defer h.holdUpload(c, u)() // 失败路径也要释放并发占位（编译在跑时交给任务释放，见 holdUpload）
 
 	p, berr := bindJSONLimited[uploadPayload](c, uploadCompleteBodyMaxBytes, "complete")
 	if berr != nil {

@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -558,7 +560,7 @@ func (h *Handlers) compileModule(c *gin.Context, appID string, wasm []byte) (*co
 	sharedCtx := c.Request.Context()
 	ctx, cancel := budgetCtx(sharedCtx, h.budgets().CompileTimeout())
 	defer cancel()
-	res, cerr := h.opt.Compiler.Compile(ctx, name)
+	res, cerr := h.opt.Compiler.CompileReleasing(ctx, name, handOffUpload(c))
 	if cerr != nil {
 		if budgetErr := publishBudgetFailure(sharedCtx, publishBudgetOf(sharedCtx), "compile"); budgetErr != nil {
 			return nil, budgetErr.WithCause(cerr)
@@ -924,7 +926,7 @@ func (h *Handlers) validate(c *gin.Context) {
 		writeErrWithRetry(c, rerr, after)
 		return
 	}
-	defer h.opt.Compiler.ReleaseUpload(u.ID) // 必须在 defer：失败路径也要释放并发占位
+	defer h.holdUpload(c, u)() // 必须在 defer：失败路径也要释放并发占位（编译在跑时交给任务释放，见 holdUpload）
 
 	p, berr := bindJSONLimited[uploadPayload](c, limits.UploadBodyMaxBytes, "validate")
 	if berr != nil {
@@ -1113,7 +1115,7 @@ func (h *Handlers) publish(c *gin.Context) {
 		writeErrWithRetry(c, rerr, after)
 		return
 	}
-	defer h.opt.Compiler.ReleaseUpload(u.ID) // 必须在 defer：失败路径也要释放并发占位
+	defer h.holdUpload(c, u)() // 必须在 defer：失败路径也要释放并发占位（编译在跑时交给任务释放，见 holdUpload）
 
 	p, berr := bindJSONLimited[uploadPayload](c, limits.UploadBodyMaxBytes, "publish")
 	if berr != nil {
@@ -1683,8 +1685,8 @@ func detachCtx(c *gin.Context) context.Context {
 
 // acquireUpload 施加上传频率闸门（§4.3：每用户 30 次/小时 + 同时 1 次编译中）。
 //
-// 返回错误时**调用方不得**调用 ReleaseUpload（占位根本没拿到）；成功时调用方必须
-// `defer Compiler.ReleaseUpload(u.ID)` —— 测试钉死"失败路径也释放"，否则一次编译
+// 返回错误时**调用方不得**登记/释放占位（占位根本没拿到）；成功时调用方必须
+// `defer h.holdUpload(c, u)()` —— 测试钉死"失败路径也释放"，否则一次编译
 // 失败就会把这个用户永久卡在"同时 1 次编译中"上。
 func (h *Handlers) acquireUpload(u *serverstore.User) (time.Duration, *apperr.Error) {
 	ok, retryAfter := h.opt.Compiler.AllowUpload(u.ID, h.now())
@@ -1702,6 +1704,48 @@ func (h *Handlers) acquireUpload(u *serverstore.User) (time.Duration, *apperr.Er
 		WithDetail("retry_after_seconds", int(retryAfter.Seconds())).
 		WithHint("限流只按用户计数、**不**因失败返还：试错次数本身就是限流对象")
 	return retryAfter, e
+}
+
+// uploadLeaseKey 是本请求"上传并发占位"在 gin 上下文里的键（见 holdUpload）。
+const uploadLeaseKey = "wasmapp.upload_lease"
+
+// uploadLease 是 acquireUpload 拿到的"同时 1 次编译中"占位：恰好释放一次，
+// 释放者要么是请求收尾（没交出去时），要么是编译任务本身（交出去之后）。
+type uploadLease struct {
+	release func()
+	once    sync.Once
+	handed  atomic.Bool
+}
+
+func (l *uploadLease) releaseOnce() { l.once.Do(l.release) }
+
+// holdUpload 把 acquireUpload 成功拿到的占位登记到本请求，返回请求收尾时调用的释放函数。
+//
+// 为什么不直接 defer ReleaseUpload（AUDIT-2026-12-08 W-13）：客户端断开后 Compile 立即
+// 返回、编译仍在后台跑；收尾若照常释放，同一用户就能"断开 → 重发"叠起任意多个在跑的
+// 编译。compileModule 经 handOffUpload 把占位交给编译任务，任务结束时才释放；
+// 收尾函数见到已交出就什么都不做。
+func (h *Handlers) holdUpload(c *gin.Context, u *serverstore.User) func() {
+	l := &uploadLease{release: func() { h.opt.Compiler.ReleaseUpload(u.ID) }}
+	c.Set(uploadLeaseKey, l)
+	return func() {
+		if !l.handed.Load() {
+			l.releaseOnce()
+		}
+	}
+}
+
+// handOffUpload 把本请求的占位交给编译任务；没有占位（或已交出）时返回 nil。
+func handOffUpload(c *gin.Context) func() {
+	v, ok := c.Get(uploadLeaseKey)
+	if !ok {
+		return nil
+	}
+	l, _ := v.(*uploadLease)
+	if l == nil || !l.handed.CompareAndSwap(false, true) {
+		return nil
+	}
+	return l.releaseOnce
 }
 
 // isAdmin 是平台兜底判定（§8/R23：super_admin 可接管处置任何应用）。

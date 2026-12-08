@@ -165,7 +165,7 @@ func upload(db *sql.DB) gin.HandlerFunc {
 		}
 		// 覆盖时保持既有 enabled 状态：管理员停用一个插件后上传新版，不应该
 		// 静默把它重新打开（"停用"是全局开关，不是上传的副作用）。
-		if existing, err := getPluginMeta(db, id); err == nil {
+		if existing, err := serverstore.GetClientPluginMeta(db, id); err == nil {
 			p.Enabled = existing.Enabled
 		} else if !errors.Is(err, serverstore.ErrNotFound) {
 			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
@@ -184,7 +184,7 @@ func upload(db *sql.DB) gin.HandlerFunc {
 		}
 		_ = serverstore.AuditLog(db, adminUsername(c), "client_plugin_upload", id)
 		// 重新读一遍拿 now() 的 updated_at。
-		stored, err := getPluginMeta(db, id)
+		stored, err := serverstore.GetClientPluginMeta(db, id)
 		if err != nil {
 			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
 			return
@@ -244,7 +244,7 @@ func remove(db *sql.DB) gin.HandlerFunc {
 // 并发闸约束；发送走 http.ServeContent（Range / 条件请求一并支持）。
 func bundle(db *sql.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		p, err := getPluginMeta(db, c.Param("id"))
+		p, err := serverstore.GetClientPluginMeta(db, c.Param("id"))
 		if err != nil {
 			if errors.Is(err, serverstore.ErrNotFound) {
 				serverauth.WriteError(c, http.StatusNotFound, "NOT_FOUND", "插件不存在")
@@ -265,7 +265,7 @@ func bundle(db *sql.DB) gin.HandlerFunc {
 			return
 		}
 		content, err := bundles.get(c.Request.Context(), p.Sha256, func() ([]byte, error) {
-			return loadPluginContent(db, p.ID, p.Sha256)
+			return serverstore.GetClientPluginContent(db, p.ID, p.Sha256)
 		})
 		if err != nil {
 			if errors.Is(err, serverstore.ErrNotFound) {
@@ -293,38 +293,6 @@ func etagMatches(header, etag string) bool {
 		}
 	}
 	return false
-}
-
-// pluginMetaColumns 与 serverstore 的 clientPluginColumns 同列（那份未导出）；
-// 这里只读元数据，**不选 content**（A-4：upload 修前为了取 enabled/updated_at
-// 整行读了两次 bytea）。
-const pluginMetaColumns = "id, package_name, display_name, description, version, sha256, size, enabled, updated_by, updated_at"
-
-// getPluginMeta 读一行插件元数据（不含 content）。client_plugins 不属于 usage 族，
-// 与 serverstore/client_plugins.go 一样走池上直接查询（不需要钉 search_path）。
-func getPluginMeta(db *sql.DB, id string) (*serverstore.ClientPlugin, error) {
-	var p serverstore.ClientPlugin
-	err := db.QueryRow("SELECT "+pluginMetaColumns+" FROM client_plugins WHERE id = ?", id).Scan(
-		&p.ID, &p.PackageName, &p.DisplayName, &p.Description,
-		&p.Version, &p.Sha256, &p.Size, &p.Enabled, &p.UpdatedBy, &p.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, serverstore.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &p, nil
-}
-
-// loadPluginContent 读 content；带 sha256 谓词 ⇒ 元数据与内容之间行被覆盖时
-// 返回 ErrNotFound，而不是把新版本的字节缓存到旧 sha 名下。
-func loadPluginContent(db *sql.DB, id, sha string) ([]byte, error) {
-	var content []byte
-	err := db.QueryRow("SELECT content FROM client_plugins WHERE id = ? AND sha256 = ?", id, sha).Scan(&content)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, serverstore.ErrNotFound
-	}
-	return content, err
 }
 
 // adminUsername 取**管理会话**的操作人（A-3）。修前读的是员工面上下文键

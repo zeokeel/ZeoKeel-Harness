@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/zeokeel/zeokeel-harness/server/internal/wasmapp/abi"
 	"github.com/zeokeel/zeokeel-harness/server/internal/wasmapp/hostcap"
@@ -88,5 +89,35 @@ func TestAppDBConn_StatsArePerRequest(t *testing.T) {
 	b := &appDBConn{DB: handle.db, handle: handle}
 	if got := b.Stats(); got.Rows != 0 || got.Bytes != 0 {
 		t.Fatalf("新请求 B 尚未读写，计量必须为 0（不得混入句柄累计值），得到 rows=%d bytes=%d", got.Rows, got.Bytes)
+	}
+}
+
+// AUDIT-2026-12-08 W-11：acquire 只处理本应用的那一条句柄。修前它在全局锁下扫描整个池，
+// 并把**别的应用**的空闲句柄就地同步 Retire —— B 的请求替 A 付关库成本。现在别的应用
+// 的空闲句柄留给后台 sweepIdle。
+func TestAppDBPool_AcquireDoesNotRetireOtherAppsInline(t *testing.T) {
+	e := newEnv(t)
+	appA := e.appID("w11-a")
+	appB := e.appID("w11-b")
+	e.publishApp(appSpec{appID: appA, wasm: appBinary(t, "dbapp")})
+	e.publishApp(appSpec{appID: appB, wasm: appBinary(t, "dbapp")})
+	if rec := e.get(appA, "/define?table=t"); rec.Code != http.StatusOK {
+		t.Fatalf("A 应 200，得到 %d", rec.Code)
+	}
+	e.advance(appDBIdleTimeout + time.Minute)
+	if rec := e.get(appB, "/define?table=t"); rec.Code != http.StatusOK {
+		t.Fatalf("B 应 200，得到 %d", rec.Code)
+	}
+	if e.srv.appdbs.lookup(appA) == nil {
+		t.Fatal("B 的请求不应在请求路径上回收 A 的空闲句柄（交给后台 sweepIdle）")
+	}
+	if n, _ := e.srv.appdbs.sweepIdle(); n != 1 {
+		t.Fatalf("后台 sweepIdle 应回收 A 的空闲句柄 1 个，得到 %d", n)
+	}
+	if e.srv.appdbs.lookup(appA) != nil {
+		t.Fatal("sweepIdle 之后 A 的空闲句柄应已回收")
+	}
+	if e.srv.appdbs.lookup(appB) == nil {
+		t.Fatal("刚用过的 B 不应被回收")
 	}
 }

@@ -308,7 +308,7 @@ describe('BR-3 内部等待之和必须留在注册预算内（2026-09-23 审计
     void view
     const started = Date.now()
     const deadline = started + 400 + TOOL_DEADLINE_MARGIN_MS
-    const state = await h.runtime.open(PREV_URL, undefined, false, undefined, deadline)
+    const state = await h.runtime.open(PREV_URL, undefined, false, deadline)
     const elapsed = Date.now() - started
     expect(state.url).toBe(PREV_URL)
     expect(elapsed).toBeLessThan(2_000)

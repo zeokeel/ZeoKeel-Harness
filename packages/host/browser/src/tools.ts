@@ -77,24 +77,6 @@ const INTERACTION_HIT_SCHEMA = {
 } as const
 
 /**
- * 命中身份在**模型面出口**的擦除（R7 P0，2026-09-13）。
- *
- * `selector` 由页面可控的 id/class 拼成（`el.id = <口令>` 时就是 `#<口令>`），与
- * `browser_get_snapshot` 的 `elements[].selector` 是同一条出口规则 —— 后者早已按
- * 值级口径擦除，R15B-01 新增的 `hit` 必须同口径，否则"点一下"就成了口令回传的
- * 新通道。定位本身用的是未擦除的那一份（擦过的选择器当 CSS 选择器会失败），
- * 所以只在**回传**时替换。
- * @param runtime - 浏览器运行时（提供按 tab 的值集合）。
- * @param tabId - 目标标签页。
- * @param hit - 原始命中身份。
- * @returns 擦除后的命中身份（没有可擦内容时原样返回）。
- */
-function safeHit(runtime: BrowserRuntime, tabId: number, hit: BrowserInteractionHit): BrowserInteractionHit {
-  const selector = runtime.redactTabSecrets(tabId, hit.selector, { verbatim: true })
-  return selector === hit.selector ? hit : { ...hit, selector }
-}
-
-/**
  * 一次交互工具（click/type/select/scroll）解析出来的目标。
  *
  * `hit` 是**实际命中**的元素身份（R15B-01）：数字 target 走锚定快照，
@@ -279,10 +261,7 @@ async function assertCredentialOrigin(runtime: BrowserRuntime, tabId: number, co
   if (expected === null) {
     throw browserError('policy', `browser_fill_credentials refused: the stored connector record for ${JSON.stringify(connectorId)} has no usable http(s) site URL, so the injection cannot be bound to an origin. Enter the value with browser_type instead, and ask the user to record the connector's site address (a base-URL field) or declare it in the browser plugin's credentialSites config.`)
   }
-  // 原始 URL 派生（runtime.tabOrigin），**不得**读 tabState() 的脱敏投影：投影会把
-  // 注入过的口令逐字擦成 `****`，口令恰好落在主机名里时（≥8 字符）origin 本身被改写，
-  // 同 origin 的后续注入会被永久误拒并回显畸形主机（2026-09-17 审计 S02-01）。
-  // 与 runtime.fillCredentials 临界区内的 TOCTOU 复核同源。
+  // 与 runtime.fillCredentials 临界区内的 TOCTOU 复核同源（2026-09-17 审计 S02-01）。
   const actual = runtime.tabOrigin(tabId)
   if (actual === null) {
     // 非 http(s) 文档（客户端内部协议、about:、file: …）没有可绑定站点 ⇒ 如实降级：
@@ -291,13 +270,8 @@ async function assertCredentialOrigin(runtime: BrowserRuntime, tabId: number, co
     throw browserError('policy', `browser_fill_credentials refused: this tab has no http(s) origin, while connector ${JSON.stringify(connectorId)} is bound to ${expected}. Credential autofill applies to http(s) sites only — a non-http(s) document has no site a stored credential can be bound to, so nothing was injected. Enter the value with browser_type instead, or navigate the tab to ${expected} first.`)
   }
   if (actual !== expected) {
-    // 比对用 raw origin（runtime.tabOrigin），文案里**一个字节的被观测 origin 都不出现**
-    // （2026-09-17 三轮对抗复核 S02-01 残留）：被观测方是页面影响的不可信侧 —— 页面可以把
-    // 注入过的口令拼进弹窗/跳转主机名（https://<口令>.evil.example），而任何"投影后再回显"
-    // 的写法都挡不住它：URL 解析把主机名折叠成小写（口令 Sup3rSecret 变成 sup3rsecret），
-    // 逐字脱敏是按大小写敏感的 indexOf 匹配；<8 字符的口令又只按整 token 匹配（`.`/`-`/`_`
-    // 都算词字符），于是短口令原样回显。模型只需要知道"不是这个站点"以及该去哪儿，
-    // 所以文案只保留连接器 id 与**用户自己登记**的期望 origin（可信侧）。
+    // 文案只给连接器 id 与用户自己登记的期望 origin：模型需要的是"不是这个站点"与
+    // "该去哪儿"（2026-09-17 S02-01）。
     throw browserError('policy', `browser_fill_credentials refused: this tab is not on the site connector ${JSON.stringify(connectorId)} is bound to (${expected}). Credentials are only injected into their own site — a look-alike page must not receive them; navigate the tab to ${expected} first.`)
   }
   return expected
@@ -523,7 +497,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
       noteAgent(runtime, exec.agent)
       // BR-3（2026-09-23）：deadline 在 dispatch 时刻算好 —— 排队、等用户闸、等槽位
       // 花掉的时间会从"真正加载"的额度里扣掉，内部等待之和不再能超过注册预算。
-      const tab = await runtime.open(url, exec.signal, false, undefined, callDeadline())
+      const tab = await runtime.open(url, exec.signal, false, callDeadline())
       exec.signal.throwIfAborted()
       return { tab: tab.id, url: tab.url, title: tab.title }
     },
@@ -870,7 +844,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
         return {
           ok: true,
           ...(spec.name === 'browser_type' && selected.appliedDelayMs !== undefined ? { appliedDelayMs: selected.appliedDelayMs } : {}),
-          ...(target === undefined ? {} : { hit: safeHit(runtime, tabId, target.hit) }),
+          ...(target === undefined ? {} : { hit: target.hit }),
           ...(spec.name === 'browser_select' && selected.selected !== undefined
             ? { selected: selected.selected, count: selected.count ?? selected.selected.length }
             : {}),
@@ -993,7 +967,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
       const point = await runtime.locateElement(tabId, target.selector, exec.signal)
       await runtime.hoverAt(tabId, point, exec.signal)
       exec.signal.throwIfAborted()
-      return { ok: true, hit: safeHit(runtime, tabId, target.hit) }
+      return { ok: true, hit: target.hit }
     },
   }))
 
@@ -1364,7 +1338,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
       })
       exec.signal.throwIfAborted()
       const scrollOutcome = (outcome.result ?? {}) as { reachedBottom?: boolean, scrollX?: number, scrollY?: number }
-      return { ok: true, ...(resolved === undefined ? {} : { hit: safeHit(runtime, tabId, resolved.hit) }), ...scrollOutcome, ...(outcome.receipt === undefined ? {} : { receipt: outcome.receipt }) }
+      return { ok: true, ...(resolved === undefined ? {} : { hit: resolved.hit }), ...scrollOutcome, ...(outcome.receipt === undefined ? {} : { receipt: outcome.receipt }) }
     },
   }))
 
@@ -1445,7 +1419,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
 
   register(defineTool({
     name: 'browser_get_snapshot',
-    description: '[read] List the numbered interactable elements of your tab (links, buttons, inputs, selects, textareas) plus page header info (url/title). Numbers are the targets for click/type/select/scroll — and they always mean "this snapshot", never a re-numbered live page: after the page navigates, a stale number is refused (stale-snapshot) so you can never act on an element you have not seen. Password fields are listed (number/selector usable) but never expose their value: the text reads the field label or "(password field)". On a tab that received credentials through browser_fill_credentials, the injected values are masked (****) in the element text, url and title — VERBATIM occurrences only (a value the page transformed is not covered). The list is bounded: when it was cut, or when the page contains sub-frames / shadow roots whose content this snapshot does NOT include, `truncated`/`total`/`note` say so — an absent element is not proof it does not exist.',
+    description: '[read] List the numbered interactable elements of your tab (links, buttons, inputs, selects, textareas) plus page header info (url/title). Numbers are the targets for click/type/select/scroll — and they always mean "this snapshot", never a re-numbered live page: after the page navigates, a stale number is refused (stale-snapshot) so you can never act on an element you have not seen. Password fields are listed (number/selector usable) but never expose their value: the text reads the field label or "(password field)". The list is bounded: when it was cut, or when the page contains sub-frames / shadow roots whose content this snapshot does NOT include, `truncated`/`total`/`note` say so — an absent element is not proof it does not exist.',
     parameters: {
       tab: { type: 'integer', description: 'Your tab id (defaults to your active tab).' },
       includeShadow: { type: 'boolean', description: 'Also list elements inside OPEN shadow roots (append-only; their selector uses " >>> "; default false keeps the output identical to before).' },
@@ -1502,23 +1476,9 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
       const { elements, meta, generation } = await runtime.modelSnapshot(tabId, exec.signal, extras)
       exec.signal.throwIfAborted()
       const state = runtime.tabState(tabId)
-      // R7（2026-09-13）P0：`selector` 由页面可控的 id/class 拼成（`el.id = password`
-      // 时就是 `#<口令>`），必须与 text 同口径做值级擦除，否则它是唯一还能逐字回传
-      // 口令的模型面出口。只擦模型看到的这一份：按编号点击走 `resolveTarget` 内部
-      // 的未擦除快照，交互不受影响（拿被擦除的 selector 当 CSS 选择器会失败，
-      // 属可接受代价）。
-      //
-      // R7 续（2026-09-13）：selector 是机器串不是散文，按 verbatim 口径擦——否则
-      // 短口令（`abc123`）在 `#abc123` 里既不是 assignment 也不是带键名的引号值，
-      // 会被散文规则放过，而同一 selector 在交互错误文案里（verbatim）已经打码：
-      // 同一个出口两套口径。verbatim 的整 token 规则不会误伤 `/test-report`。
-      const safeElements = elements.map((element) => {
-        const selector = runtime.redactTabSecrets(tabId, element.selector, { verbatim: true })
-        return selector === element.selector ? element : { ...element, selector }
-      })
       const note = snapshotNote(meta)
       return {
-        elements: safeElements.map((element) => ({
+        elements: elements.map((element) => ({
           ...element,
           ...(element.shadow === true ? { shadow: true } : {}),
           ...(typeof element.frame === 'number' ? { frame: element.frame } : {}),
@@ -1536,7 +1496,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
 
   register(defineTool({
     name: 'browser_get_text',
-    description: '[read] Extract the visible text of your tab, or of one element (CSS selector). Bounded output. On a tab that received credentials through browser_fill_credentials, the injected values are masked (****) in the returned text for the rest of that tab\'s life — VERBATIM occurrences only: text the page derived from the value (base64, reversed, character-split, an image) is not covered, and this tool is not a security boundary against a hostile page.',
+    description: '[read] Extract the visible text of your tab, or of one element (CSS selector). Bounded output.',
     parameters: {
       tab: { type: 'integer', description: 'Your tab id (defaults to your active tab).' },
       selector: { type: 'string', description: 'Optional CSS selector or locator (text=… / role=… / xpath=… / loc=…); without it the whole page text is returned.' },
@@ -1584,7 +1544,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
 
   register(defineTool({
     name: 'browser_screenshot',
-    description: '[read] Capture your tab as an image (JPEG by default; fullPage/clip/format/quality supported). Use sparingly — snapshots and text are cheaper. REFUSED on a tab inside the credential window (after browser_fill_credentials and before that tab navigates): a page can render an injected credential as text or a barcode, and no image redaction can undo that; the window ends on the next navigation of that tab.',
+    description: '[read] Capture your tab as an image (JPEG by default; fullPage/clip/format/quality supported). Use sparingly — snapshots and text are cheaper.',
     parameters: {
       tab: { type: 'integer', description: 'Your tab id (defaults to your active tab).' },
       fullPage: { type: 'boolean', description: 'Capture the whole scrollable page (clear → captureBeyondViewport → restore emulation overrides). Falls back to the viewport with fullPage:false when it cannot.' },
@@ -1728,7 +1688,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
 
   register(defineTool({
     name: 'browser_eval',
-    description: '[write] Run a JavaScript PROGRAM in your tab and return its resolved value (promises are awaited). Statements, assignments, loops, `new` and top-level `await` are allowed; the value of the last expression is returned (or use `return`). Ordinary page work is allowed: DOM reads/writes, sorting/filtering data, focus/click/scroll, fetch/XHR/WebSocket. Refused: navigation (`location.assign/replace/reload`, assigning to `location`/`history`, `history.pushState/replaceState`), `document.write/writeln/open/close`, writes to `document.cookie` / `localStorage` / `sessionStorage`, and `eval`/`Function` — use browser_navigate for navigation. The navigation refusal covers the call itself; a navigation the page schedules for later (e.g. `setTimeout`) is outside this gate. REFUSED on a tab inside the credential window (after browser_fill_credentials and before that tab navigates): while the injected credential is still in the page any read-back can be a channel, so there is no eval at all until the tab navigates — submit the form with browser_click instead. After that window closes eval works again and the returned value is masked against the values injected into that tab (verbatim occurrences only). It is a misuse guardrail, not a security boundary. Helpers: readText(sel)/readAttr(sel,name)/readJson(sel)/readVar(path).',
+    description: '[write] Run a JavaScript PROGRAM in your tab and return its resolved value (promises are awaited). Statements, assignments, loops, `new` and top-level `await` are allowed; the value of the last expression is returned (or use `return`). Ordinary page work is allowed: DOM reads/writes, sorting/filtering data, focus/click/scroll, fetch/XHR/WebSocket. Refused: navigation (`location.assign/replace/reload`, assigning to `location`/`history`, `history.pushState/replaceState`), `document.write/writeln/open/close`, writes to `document.cookie` / `localStorage` / `sessionStorage`, and `eval`/`Function` — use browser_navigate for navigation. The navigation refusal covers the call itself; a navigation the page schedules for later (e.g. `setTimeout`) is outside this gate. It is a misuse guardrail, not a security boundary. Helpers: readText(sel)/readAttr(sel,name)/readJson(sel)/readVar(path).',
     parameters: {
       tab: { type: 'integer', description: 'Your tab id (defaults to your active tab).' },
       expression: { type: 'string', required: true, description: 'The program (statements allowed; top-level await allowed; the last expression value is returned). Refused: location/history navigation, document.write/open/close, cookie/storage writes, eval/Function. Helpers: readText(sel)/readAttr(sel,name)/readJson(sel)/readVar(path).' },
@@ -1749,14 +1709,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
       const tabId = await tabOf(tab)
       const result = await runtime.eval(tabId, expression, frame, exec.signal)
       exec.signal.throwIfAborted()
-      // FIX-03 depth layer (2026-09-12): `runtime.eval` already runs its result
-      // through the value-level secret redactor. Re-applying the same reducer
-      // at the tool boundary is deliberately redundant: the model-facing exit
-      // stays scrubbed even if a future runtime path (or another caller)
-      // returns an unredacted value. It closes the read-back channel only —
-      // `browser_eval` may still `fetch` a value out (not a security boundary;
-      // see the tool description).
-      return { result: runtime.redactTabSecrets(tabId, result) }
+      return { result }
     },
   }))
 
@@ -2041,7 +1994,7 @@ export function applyBrowserTools(ctx: Context, runtime: BrowserRuntime, enabled
 
   register(defineTool({
     name: 'browser_fill_credentials',
-    description: '[control] Fill the login form of your tab with credentials stored for a connector (shown to the user; never submitted automatically). SITE-BOUND: the tab must be on the connector\'s own origin — a tab on any other site (or a connector record without a site URL) is refused, so navigate to the real login page first. http(s) sites only: a non-http(s) document has no origin a stored credential can be bound to, so autofill is refused there (use browser_type for such pages). A stored credential document that exists but cannot be read (unreadable, oversized, not a credential document) is refused as a READ failure — nothing is injected, and this is NOT the same as "no stored credentials": ask the user to repair that record or re-authorize the connector, or type the value with browser_type. IMPORTANT: this opens the tab\'s credential window — from now until that tab navigates, browser_eval and browser_screenshot are refused there (a value still in the page can be read back in ways no masking can undo). Read the page with browser_get_snapshot / browser_get_text, submit with browser_click, and eval/screenshots resume automatically on the next document. The injected value stays masked in every text exit of this tab for the rest of the tab\'s life (page text, titles, URLs, history, downloads) — VERBATIM occurrences only: a page that renders the value transformed (base64, reversed, character-split) is not covered by any value-level rule. Treat this as a bound on accidents, not on a hostile page.',
+    description: '[control] Fill the login form of your tab with credentials stored for a connector (shown to the user; never submitted automatically). SITE-BOUND: the tab must be on the connector\'s own origin — a tab on any other site (or a connector record without a site URL) is refused, so navigate to the real login page first. http(s) sites only: a non-http(s) document has no origin a stored credential can be bound to, so autofill is refused there (use browser_type for such pages). A stored credential document that exists but cannot be read (unreadable, oversized, not a credential document) is refused as a READ failure — nothing is injected, and this is NOT the same as "no stored credentials": ask the user to repair that record or re-authorize the connector, or type the value with browser_type.',
     parameters: {
       tab: { type: 'integer', description: 'Your tab id (defaults to your active tab).' },
       connectorId: { type: 'string', required: true, description: 'The connector id whose stored credentials to use.' },

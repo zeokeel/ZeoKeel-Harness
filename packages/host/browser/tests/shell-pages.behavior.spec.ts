@@ -18,7 +18,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { browserOverlayHtml, browserShellHtml } from '../src/shell-pages.ts'
+import { SSE_HEARTBEAT_MS, SSE_STALE_MS, browserOverlayHtml, browserShellHtml } from '../src/shell-pages.ts'
 
 // 行为断言跑在中文页上（zh 是源语言，页面按 locale 现渲染；英文侧的断言见
 // `shell-pages-locale.spec.ts`）。
@@ -758,8 +758,33 @@ describe('浏览器本地页面：失败必须可见、状态必须真实（2026
       await page.tick(1500)
       expect(stateCalls()).toBe(afterEvent) // 阈值内不轮询（SSE 健康时不打服务端）
 
-      await page.tick(5000) // 超过 SSE_STALE_MS(4000)
+      await page.tick(SSE_STALE_MS + 1500) // 越过 SSE_STALE_MS 至少一个 1.5s 轮询周期
       expect(stateCalls()).toBeGreaterThan(afterEvent)
+    })
+
+    it('B-2（AUDIT-2026-12-08）：只有心跳的健康流不触发兜底轮询（shell + overlay）', async () => {
+      expect(SSE_STALE_MS).toBeGreaterThan(2 * SSE_HEARTBEAT_MS)
+      const shell = openShell((call) => (call.path === 'state' ? { json: shellState() } : undefined))
+      const overlay = openOverlay((call) => {
+        if (call.path === 'state') return { json: overlayState() }
+        if (call.path === 'ops') return { json: { ops: [] } }
+        return undefined
+      })
+      await shell.settle()
+      await overlay.settle()
+      shell.stream().open()
+      overlay.stream().open()
+      const shellState0 = shell.calls.filter((c) => c.path === 'state').length
+      const overlayOps0 = overlay.calls.filter((c) => c.path === 'ops').length
+      // 30s 内只有心跳：旧实现（注释帧 / 无 ping 监听）这里每 1.5s 拉一次。
+      for (let elapsed = 0; elapsed < 30_000; elapsed += SSE_HEARTBEAT_MS) {
+        shell.stream().emit('ping')
+        overlay.stream().emit('ping')
+        await shell.tick(SSE_HEARTBEAT_MS)
+        await overlay.tick(0)
+      }
+      expect(shell.calls.filter((c) => c.path === 'state').length).toBe(shellState0)
+      expect(overlay.calls.filter((c) => c.path === 'ops').length).toBe(overlayOps0)
     })
 
     it('overlay：同样按"最后事件时间"判定（否则胶囊/面板状态会冻结）', async () => {
@@ -781,6 +806,34 @@ describe('浏览器本地页面：失败必须可见、状态必须真实（2026
   /* ---------------------------------------------------------------- *
    * 附加：读面失败不要把界面清空
    * ---------------------------------------------------------------- */
+
+  it('B-8（AUDIT-2026-12-08）：refresh 串行合并，先发后到的旧响应不得覆盖新状态', async () => {
+    const tabsOf = (title: string): Record<string, unknown> => shellState({ tabs: [{ id: 1, visible: true, url: 'https://a.example/', title }] })
+    let release: (() => void) | undefined
+    let stateCalls = 0
+    const page = openShell((call) => {
+      if (call.path !== 'state') return undefined
+      stateCalls++
+      if (stateCalls === 2) {
+        // 第一轮 SSE 刷新：慢、且带的是旧状态。
+        return new Promise<Reply>((resolve) => { release = () => resolve({ json: tabsOf('OLD') }) })
+      }
+      return { json: tabsOf('NEW') }
+    })
+    await page.settle()
+    expect(stateCalls).toBe(1) // 首屏
+    page.stream().emit('tab')
+    page.stream().emit('tab-meta')
+    page.stream().emit('state')
+    await page.settle()
+    // 旧实现：三次并发请求；新实现：一轮在飞 + 合并出的一轮排队。
+    expect(stateCalls).toBe(2)
+    release!()
+    await page.settle()
+    await page.settle()
+    expect(stateCalls).toBe(3)
+    expect(page.doc.querySelector('#tabs .tab')?.textContent).toContain('NEW')
+  })
 
   it('shell：/state 5xx 时保留上一次的 tab 条（不要把界面清成"没有标签页"）', async () => {
     let healthy = true
@@ -894,8 +947,8 @@ describe('浏览器本地页面：失败必须可见、状态必须真实（2026
       page.stream().emit('focus-addr')
       expect(focused(), 'focus-addr 之后').toBe(true)
       controlled = false
-      // 必须跨过 SSE_STALE_MS(4000)：刚收到过信号，1.5s 的那次 tick 不会触发兜底轮询。
-      await page.tick(5000)
+      // 必须跨过 SSE_STALE_MS：刚收到过信号，阈值内的 tick 不会触发兜底轮询。
+      await page.tick(SSE_STALE_MS + 1500)
       expect(focused(), 'tick 之后仍在').toBe(true)
       addr.blur()
       page.stream().emit('focus-addr')

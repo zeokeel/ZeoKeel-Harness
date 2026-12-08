@@ -17,8 +17,8 @@
 import type { BrowserNavigationVerdict } from './types.ts'
 import type { ElectronAdapter, NativeDownloadItem, NativeSession } from './electron-adapter.ts'
 import type { DownloadEntry, RecordActor } from './store.ts'
-import { existsSync, mkdirSync } from 'node:fs'
-import { join, dirname, basename, extname } from 'node:path'
+import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs'
+import { join, basename, extname } from 'node:path'
 
 /** Maximum accepted download size in bytes (2026-10-23 capability unlock: was 100 MB, now 2 GiB). */
 export const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
@@ -51,7 +51,38 @@ function trimWindowsTrailing(value: string): string {
   return end === value.length ? value : value.slice(0, end)
 }
 
-/** Resolve a conflict-free absolute path inside `dir` for `filename`. */
+/**
+ * Claim `candidate` atomically with an empty `O_EXCL` placeholder (AUDIT-2026-12-08
+ * B-9): an `existsSync` probe followed by a later `setSavePath` let two concurrent
+ * downloads of the same name pick the same path and overwrite each other.
+ * @returns true when this call created the placeholder; false when the name is taken.
+ */
+function reservePath(candidate: string): boolean {
+  try {
+    closeSync(openSync(candidate, 'wx'))
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+    throw error
+  }
+}
+
+/**
+ * Remove a reservation placeholder left by a download that never wrote to it
+ * (cancelled / rejected / save path refused). A non-empty file is real content
+ * and is never touched.
+ * @param path - the reserved path.
+ */
+export function releaseDownloadReservation(path: string): void {
+  try {
+    if (statSync(path).size === 0) unlinkSync(path)
+  } catch {
+    // Already gone, or not ours to remove: best effort.
+  }
+}
+
+/** Resolve AND reserve a conflict-free absolute path inside `dir` for `filename`
+ * (the returned path exists as an empty placeholder; see {@link reservePath}). */
 export function resolveDownloadPath(dir: string, filename: string): string {
   try {
     mkdirSync(dir, { recursive: true })
@@ -67,12 +98,15 @@ export function resolveDownloadPath(dir: string, filename: string): string {
   const normalized = `${stem}${ext}`
   let candidate = join(dir, normalized)
   let n = 1
-  while (existsSync(candidate)) {
+  while (!reservePath(candidate)) {
     candidate = join(dir, `${stem}-${String(n)}${ext}`)
     n++
-    if (n > 999) return join(dir, `${stem}-${Date.now()}${ext}`)
+    if (n > 999) {
+      candidate = join(dir, `${stem}-${Date.now()}-${String(process.pid)}${ext}`)
+      reservePath(candidate)
+      return candidate
+    }
   }
-  void dirname
   return candidate
 }
 
@@ -92,53 +126,6 @@ export interface NavigationSurface {
   readonly kind: 'browser-tab' | 'app'
   /** `kind === 'app'` 时的应用源 scheme（不含 `:`）。 */
   readonly appScheme?: string | undefined
-}
-
-/**
- * 判断主机名是否指向**本机地址**（模型不得访问 —— 见 `BrowserRuntime.navigationAllowed`）。
- *
- * 为什么必须这么细（2026-09-21 五轮审计实测）：漏掉的写法**真的会落到本机监听**，
- * 而朴素判据（`host === 'localhost' || host.startsWith('127.')`）两头都错 ——
- * 既漏 `localhost.` / `*.localhost` / `ip6-localhost` / `[::]` / IPv4-mapped 的
- * `[::ffff:127.0.0.1]`，又会把 `127.example.com` 这种**合法公网域名**误判成本机。
- * 覆盖范围：
- *   - IPv4：`127.0.0.0/8`（按**完整四段**匹配）、`0.0.0.0`；
- *   - IPv6：`::1`、`::`（未指定地址连上去就是本机）、IPv4-mapped 的
- *     `::ffff:127.0.0.1` 与 `::ffff:7f00:1` 两种写法；
- *   - 主机名：`localhost`、`localhost.`（尾点归一）、任意 `*.localhost`（RFC 6761 保留，
- *     Chromium 解析到回环）、`ip6-localhost` / `ip6-loopback`（/etc/hosts 惯例）、
- *     `localhost.localdomain`。
- * 纯函数、表驱动可测（`tests/guard.spec.ts`）。
- * @param rawHostname - `URL#hostname`（IPv6 带方括号）。
- * @returns true 表示该主机名是本机目标。
- */
-export function isLocalHostname(rawHostname: string): boolean {
-  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.$/u, '')
-  if (host === '') return false
-  if (host.includes(':')) {
-    if (host === '::1' || host === '::') return true
-    const mapped = /^::ffff:(.+)$/u.exec(host)
-    if (mapped === null) return false
-    const v4 = mapped[1]!
-    if (isLoopbackIPv4(v4)) return true
-    // 十六进制写法 `::ffff:7f00:1`（高 16 位的高字节 = 127）。
-    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(v4)
-    if (hex === null) return false
-    return Number.parseInt(hex[1]!, 16) >> 8 === 127
-  }
-  if (isLoopbackIPv4(host) || host === '0.0.0.0') return true
-  if (host === 'localhost' || host.endsWith('.localhost')) return true
-  return host === 'ip6-localhost' || host === 'ip6-loopback' || host === 'localhost.localdomain'
-}
-
-/** 判断是否是 `127.0.0.0/8` 的**完整 IPv4 字面量**（四段、每段 0–255）。 */
-function isLoopbackIPv4(host: string): boolean {
-  const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host)
-  if (parts === null) return false
-  for (let i = 1; i <= 4; i++) {
-    if (Number.parseInt(parts[i]!, 10) > 255) return false
-  }
-  return Number.parseInt(parts[1]!, 10) === 127
 }
 
 /**
@@ -196,12 +183,10 @@ export function classifyNavigation(rawUrl: string, surface: NavigationSurface = 
   } catch {
     // 相对 URL 会按当前页解析，页面无法借此越出自己的 origin ⇒ 放行。
     //
-    // ⚠️ 但**带 scheme 的绝对 URL 解析失败时必须拒**（2026-09-21 六轮审计 P2-①）：
-    // Node 的 WHATWG 解析器与 Chromium 的**接受面不同** —— 实测
-    // `http://[::ffff:0177.0.0.1]:PORT/` 在 Node 抛错、Chromium 接受并**归一化成回环**
-    // `[::ffff:7f00:1]`。若这里返回 'allow'，闸门等于对该 URL 失效，而 Chromium 照常
-    // 落到本机监听（真机实测模型读到了本机 dev server 的正文）。判据：`^scheme:` 形态
-    // 解析失败 ⇒ deny（保守方向）；纯相对路径才走放行分支。
+    // 带 scheme 的绝对 URL 解析失败时拒（2026-09-21 六轮审计 P2-①）：Node 与 Chromium
+    // 的 WHATWG 接受面不同，Node 读不出 scheme 就无法证明它属于上面的 scheme 允许集，
+    // 而 Chromium 可能把它归一化成任意 scheme。这是 scheme 判定的前提，与主机无关——
+    // 本机/内网主机名在 2026-12-08 后与公网一样放行（智能体 = 员工分身）。
     return looksLikeAbsoluteUrl(rawUrl) ? 'deny' : 'allow'
   }
   if (surface.kind === 'app') {
@@ -389,6 +374,7 @@ export class BrowserGuard {
           item.setSavePath(target)
         } catch (cause) {
           rejected = true
+          releaseDownloadReservation(target)
           item.cancel()
           onDownload(`download failed (save path rejected): ${filename}`)
           if (recordId !== undefined) record?.update(recordId, { status: 'rejected', size: received })
@@ -399,8 +385,9 @@ export class BrowserGuard {
         item.on?.('done', (event, state) => {
           // A size-rejected or failed download must keep 'rejected' — the
           // later 'cancelled' done-event must not overwrite the verdict.
+          const status = rejected ? 'rejected' : state === 'completed' ? 'done' : state === 'cancelled' ? 'cancelled' : 'rejected'
+          if (status !== 'done') releaseDownloadReservation(target)
           if (rejected) return
-          const status = state === 'completed' ? 'done' : state === 'cancelled' ? 'cancelled' : 'rejected'
           if (record !== undefined && recordId !== undefined) {
             record.update(recordId, {
               status,

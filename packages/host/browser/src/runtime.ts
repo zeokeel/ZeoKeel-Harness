@@ -24,22 +24,21 @@ import {
 import { uploadAllowDirs } from './uploads.ts'
 import { CdpSession } from './cdp.ts'
 import { BROWSER_PARTITION, BROWSER_SHELL_TOOLBAR_HEIGHT, type ElectronAdapter, type NativeBrowserWindow, type NativeSession, type NativeView } from './electron-adapter.ts'
-import { BrowserGuard, ensureSessionGuard, isLocalHostname, looksLikeAbsoluteUrl } from './guard.ts'
+import { BrowserGuard, ensureSessionGuard } from './guard.ts'
 import { extractSnapshotWithMeta, extractTextWithMeta, type SnapshotExtractionMeta, SNAPSHOT_DEFAULT_LIMIT, TEXT_DEFAULT_LIMIT } from './snapshot.ts'
 import { locatorProbe, parseTargetSpec } from './locator.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { TabEventBus } from './events.ts'
-import { createProgramBridge, redactProgramConsole, truncateProgramResult, type ProgramRuntime } from './program.ts'
+import { createProgramBridge, capProgramConsole, truncateProgramResult, type ProgramRuntime } from './program.ts'
 import { captureScreenshot, captureScreenshotViaCdp, SCREENSHOT_MAX_BYTES, type ScreenshotOptions } from './shots.ts'
 import { snapshotExtrasProbe, type SnapshotExtrasOptions } from './snapshot.ts'
 import { appSurfaceAllowsUrl, asSurfaceWebContents, surfaceLabel, type BrowserSurface, type SurfaceControlOwner, type SurfaceRegistry, type SurfaceWebContents } from './surface.ts'
 import { TabPool, gateRefusal, type TabReservation } from './pool.ts'
-import { BrowserStore, stripSensitiveText, stripSensitiveUrl, type DownloadEntry, type HistoryEntry, type RecordActor } from './store.ts'
-import { maskContentText, validateEvalExpression, wrapEvalExpression, serializeEvalResult } from './eval-policy.ts'
+import { BrowserStore, type DownloadEntry, type HistoryEntry, type RecordActor } from './store.ts'
+import { validateEvalExpression, wrapEvalExpression, serializeEvalResult } from './eval-policy.ts'
 import { defaultTabQuota } from './capacity.ts'
 import { DOWNLOAD_COMPLETION_TIMEOUT_MS, PROGRAM_MAX_HELPER_CALLS, PROGRAM_SCRIPT_BUDGET_MS, WAIT_FOR_HARD_CAP_MS } from './budgets.ts'
-import { SENSITIVE_KEY_PATTERN, isExactProseSensitiveKey } from './sensitive.ts'
-import { browserError, BrowserError, type BrowserErrorCode } from './errors.ts'
+import { browserError, BrowserError } from './errors.ts'
 import { httpOriginOf } from './credential-site.ts'
 import { isFrameOrderProblem, orderFramesByDom, frameOrderErrorMessage, SRCDOC_URL, type FrameCandidate, type FrameOrderProblem } from './frames.ts'
 import { DEFAULT_HOST_LOCALE, hostCopy, type HostLocale } from '@zeokeel/dsh-host-locale'
@@ -72,6 +71,9 @@ const DEFAULT_LOAD_TIMEOUT_MS = 20_000
  * behavior.
  */
 const CDP_MIN_CALL_BUDGET_MS = 250
+/** Longest in-page `text-appear` wait per CDP call (B-5): long enough to replace
+ * dozens of host polls, short enough that abort/takeover is re-checked often. */
+const TEXT_APPEAR_SLICE_MS = 2_000
 /**
  * Cap on the native `capturePage()` attempt before the renderer-side fallback
  * runs (ms). A hidden window can **hang** that call instead of rejecting it, and
@@ -114,12 +116,9 @@ const SCREENSHOT_MIN_CALL_BUDGET_MS = SCREENSHOT_MIN_LEG_BUDGET_MS + 2 * SCREENS
 /** Op-log ring size. */
 const OP_LOG_LIMIT = 200
 /**
- * Op-log summary caps (F-2, 2026-09-13 round 2).
- *
- * `record(..., summaryLimit)` applies these AFTER the value-level redaction, so
- * a credential that straddles the cut is masked instead of being clipped into a
- * plaintext head fragment. The limits keep the previous model-facing lengths:
- * the navigate summary showed a 200-character URL, and so on.
+ * Op-log summary caps (F-2, 2026-09-13 round 2): plain size bounds applied by
+ * `record(..., summaryLimit)`. The limits keep the previous model-facing
+ * lengths: the navigate summary showed a 200-character URL, and so on.
  */
 const NAVIGATE_SUMMARY_LIMIT = 200 + 'navigate: '.length
 const EVAL_SUMMARY_LIMIT = 60 + 'eval: '.length
@@ -130,7 +129,7 @@ const SELECT_VALUE_SUMMARY_LIMIT = 80
  * op log 里一次点击摘要的上限（R15B-01）。
  *
  * 命中身份会带上模型看到的那段元素文本（`Cancel` 这种），它是页面可控内容，
- * 必须有界；`record` 先做值级擦除再按本上限截断，所以口令不会被切成明文残片。
+ * 必须有界（`record` 按本上限截断）。
  */
 const CLICK_SUMMARY_LIMIT = 'click at (1234, 1234) hit no element (hidden window: DOM dispatch)'.length + 160
 
@@ -193,47 +192,11 @@ const CAPSULE_NOTICE_MAX_MS = 6_000
  * **页面**决定，而 HTML 的元素名没有长度上限（jsdom 实测 50000 字符的 tagName
  * 可被 focus）。该摘要落进内存 op log（OP_LOG_LIMIT=200 是唯一的内存界），并经
  * `/ops` 原样下发给蒙版页的活动面板；同一批页面派生的兄弟摘要（navigate/eval/
- * page_state/select）都显式带上限，这里补齐。上限走 `record(..., summaryLimit)`，
- * 即先脱敏后截断（F-2）。
+ * page_state/select）都显式带上限，这里补齐。上限走 `record(..., summaryLimit)`。
  */
 const PRESS_TARGET_SUMMARY_LIMIT = 64
-/** Cap on the model-facing `wait_for` failure reason (F-2: applied after the
- * redaction — the page/CDP message is cut at the call site otherwise). */
+/** Cap on the model-facing `wait_for` failure reason (page/CDP text is unbounded). */
 const WAIT_FOR_REASON_LIMIT = 240
-/**
- * Upper bound on the ORIGIN-scoped credential-activity window (R7, 2026-09-13
- * round 2 — F-3). R-4's window on the injecting TAB is unchanged: it stays shut
- * until that tab's own main-frame navigation, because the value is physically in
- * that document and eval could read it straight back. The origin-scoped mirror
- * only covers the storage channel (a sibling tab reading localStorage/cookies),
- * and R7 made it last for the whole session — an unrelated tab opened later on
- * the same origin could never eval/screenshot again. It is therefore bounded:
- * the immediate read-back is still refused (the window starts when the value is
- * injected), while the origin cannot be blocked forever. Configurable through
- * `BrowserToolOptions.credentialWindowTtlMs`.
- */
-const CREDENTIAL_ORIGIN_WINDOW_TTL_MS = 5 * 60_000
-/**
- * Hard cap on retained origin credential records (F-4, 2026-09-13 round 2).
- *
- * R7 kept one record — including the cleartext password — for every origin ever
- * filled, for the whole session; the adversarial re-check measured 40 records
- * after 40 fill+close cycles and flagged the unbounded growth (memory AND
- * plaintext residency) as P3. Deleting a record as soon as its last tab closes
- * was rejected on purpose: round-1's `audit-r6-outlets.spec.ts` locks the
- * fail-closed retention (a page can stash the value in localStorage and a LATER
- * tab of that origin then reads it back, so the value set must survive the tab).
- * The retention is therefore BOUNDED instead: past this many records the
- * least-recently-used one whose origin has no live tab is evicted. Eviction
- * order never touches an origin a live tab is showing — that would drop r7c-3's
- * protection — so the effective bound is `max(32, live origins)`.
- */
-const MAX_CREDENTIAL_ORIGIN_RECORDS = 32
-/** Cap on remembered redacted download display paths (R-5): the store keeps the
- * truthful handle, this map only holds the model-facing variant, and the
- * download list itself is pruned by `downloadLimit`. */
-const DOWNLOAD_DISPLAY_PATH_LIMIT = 200
-
 /**
  * Renderer-crash recovery budget (2026-09-23 审计 BR-2).
  *
@@ -285,42 +248,6 @@ interface BrowserTab {
   canGoForward: boolean
   disposers: Array<() => void>
   /**
-   * Credential values handed to this tab by `fillCredentials`. It is the value
-   * set every **text** exit of this tab is scrubbed with, and its lifetime is
-   * deliberately the TAB's lifetime (R-5, 2026-09-13): nothing clears it before
-   * `destroyTab` drops the whole entry.
-   *
-   * R-4 emptied this list together with the credential window on the first
-   * main-frame navigation, on the reasoning that "the values went with the old
-   * document". That premise does not hold against a hostile page: a script can
-   * copy the injected value into `sessionStorage`, a DOM node, a cookie, an
-   * image or a server round-trip and read it back AFTER the navigation — the
-   * independent re-verification did exactly that, and every text exit (page
-   * text, title, URL, history, downloads) came back in cleartext. Retention is
-   * therefore tab-scoped, not window-scoped: the window flag still governs
-   * eval/screenshot, the value list keeps governing the text funnels.
-   *
-   * The converse does not hold — a username-only injection opens the window with
-   * this list still empty (it holds passwords, whose redaction value is real
-   * while a short username is an ordinary word).
-   *
-   * HONEST BOUNDARY (declared, not solved): the redaction matches the value
-   * **verbatim**. A page may transform it (base64, reversed, split into
-   * characters) before rendering and no value-level rule can see through that.
-   */
-  filledSecrets: string[]
-  /**
-   * Credential-activity window (R-4, 2026-09-13): true from a successful
-   * `browser_fill_credentials` until the next main-frame cross-document
-   * navigation. While it is open, `browser_eval` and `browser_screenshot` are
-   * refused outright — the independent re-verification showed every value-level
-   * defence can be transformed around (`btoa`, `slice`, cross-realm aliases,
-   * pixels), so the *channel* is closed instead of the value. It is a separate
-   * flag from {@link filledSecrets} because a username-only injection also opens
-   * the window while contributing no redaction value.
-   */
-  credentialWindow: boolean
-  /**
    * Out-of-process (cross-origin) subframes of this tab, keyed by their flat
    * CDP session id (R-4). Populated lazily by `ensureFrameTracking` and kept
    * current by `Target.attachedToTarget` / `Target.detachedFromTarget`. The
@@ -331,6 +258,12 @@ interface BrowserTab {
   oopifFrames: Map<string, { frameId: string; url: string; parentId: string | undefined; tree: RawFrameNode }>
   /** Whether `Target.setAutoAttach` + the attach listeners are installed. */
   frameTrackingReady: boolean
+  /** OOPIF attach events whose `Page.getFrameTree` has not answered yet. */
+  pendingOopifRegistrations: number
+  /** Sessions (`''` = the page session) on which `defaultWorldContextId` already
+   * enabled the Runtime domain: Chromium does not re-announce existing contexts
+   * on a second `Runtime.enable`, so those go straight to disable+enable (B-6). */
+  runtimeEnabledSessions: Set<string>
   /**
    * 崩溃终态（2026-09-23 审计 BR-2）：自动重载次数越过上限后为 `true`，直到显式
    * `browser_navigate` (direction: reload) / 新的导航重新开始。投影进
@@ -342,38 +275,6 @@ interface BrowserTab {
 interface EvalResult {
   result?: { value?: unknown; type?: string }
   exceptionDetails?: unknown
-}
-
-/**
- * Origin-scoped credential accounting (R7, 2026-09-13).
- *
- * `BrowserTab.filledSecrets` / `.credentialWindow` remain the per-tab mirrors
- * every text funnel reads; this record is the authority for the scope those
- * mirrors are derived from — the ORIGIN, which is the scope of the storage a
- * page can stash an injected value in.
- */
-interface OriginCredentialRecord {
-  /** Injected values seen on this origin (password only, like the tab list). */
-  secrets: string[]
-  /**
-   * Deadline (epoch ms) of the origin's credential-activity window, or
-   * `undefined` when it is closed (F-3, 2026-09-13 round 2).
-   *
-   * R7 made the window origin-scoped but *session-permanent*: an unrelated tab
-   * the user opened later on the same origin could never `browser_eval` or
-   * `browser_screenshot` again, because the injecting tab happened to stay on
-   * its document (SPA login). The window still covers the immediate read-back
-   * (localStorage/cookies) — it simply has an upper bound now; see
-   * {@link CREDENTIAL_ORIGIN_WINDOW_TTL_MS}.
-   */
-  windowUntil: number | undefined
-  /** Tab that owns the open window (the one the credential was injected into):
-   * its main-frame navigation ends the window (R-4 semantics), a sibling tab's
-   * does not. */
-  holder: number | undefined
-  /** Last time a tab touched this origin (injection or arrival); the LRU key
-   * for {@link MAX_CREDENTIAL_ORIGIN_RECORDS} (F-4, 2026-09-13 round 2). */
-  lastUsed: number
 }
 
 /** Wait-for condition spec. */
@@ -422,11 +323,11 @@ export interface WaitForOptions {
 export interface BrowserDialogState {
   /** CDP dialog type: alert / confirm / prompt / beforeunload. */
   readonly type: string
-  /** Redacted dialog text (page-controlled content). */
+  /** Dialog text (page-controlled content, verbatim). */
   readonly message: string
-  /** Redacted origin URL the dialog opened on. */
+  /** Origin URL the dialog opened on. */
   readonly url: string
-  /** Default text of a `prompt` (page-controlled: redacted like every other exit). */
+  /** Default text of a `prompt` (page-controlled, verbatim). */
   readonly defaultPrompt?: string
   /** When the dialog opened (epoch ms). */
   readonly at: number
@@ -640,15 +541,6 @@ export class BrowserRuntime {
   readonly surfaces: SurfaceRegistry | undefined
   /** 本安装的应用源 scheme（渠道注入；缺省 = 未配置，应用窗口注册时不带 scheme）。 */
   readonly appOriginScheme: string | undefined
-  /**
-   * Credential accounting keyed by ORIGIN (R7, 2026-09-13): the value set and
-   * the activity window a `browser_fill_credentials` created, scoped to what
-   * they actually protect (origin-shared storage: localStorage, cookies,
-   * sessionStorage). Every tab on that origin inherits both, and the record
-   * outlives the tab so a tab opened later still gets the value set — bounded
-   * by the window TTL (F-3) and by {@link MAX_CREDENTIAL_ORIGIN_RECORDS} (F-4).
-   */
-  private readonly credentialOrigins = new Map<string, OriginCredentialRecord>()
   private readonly ops: BrowserOpLogEntry[] = []
   private opSeq = 0
   /**
@@ -683,10 +575,6 @@ export class BrowserRuntime {
   /** Active emulation overrides per tab (viewport/UA; populated by C15). Full-page
    * capture must clear them and restore them afterwards (audit R4). */
   private readonly emulationOverrides = new Map<number, { viewport?: { width: number, height: number, deviceScaleFactor: number, mobile: boolean }, userAgent?: string }>()
-  /** Redacted display paths of downloads, keyed by download id (R-5). The store
-   * keeps the real on-disk path for `downloads_open`; only the model-facing
-   * projection swaps this in. Bounded by {@link DOWNLOAD_DISPLAY_PATH_LIMIT}. */
-  private readonly downloadDisplayPaths = new Map<number, string>()
   private window: NativeBrowserWindow | null = null
   /** AI-control overlay view (transparent, z-top): hosts the AI indicator
    * capsule, the activity panel, the ⋮ menu, the viewers and the busy-mask
@@ -821,9 +709,6 @@ export class BrowserRuntime {
       screenshotMaxWidth: options.screenshotMaxWidth ?? 1280,
       screenshotQuality: options.screenshotQuality ?? 70,
       downloadDir: options.downloadDir ?? '.zeokeel-downloads',
-      credentialWindowTtlMs: Number.isFinite(options.credentialWindowTtlMs) && (options.credentialWindowTtlMs ?? 0) > 0
-        ? options.credentialWindowTtlMs as number
-        : CREDENTIAL_ORIGIN_WINDOW_TTL_MS,
     }
     this.guard = new BrowserGuard(adapter)
     this.partition = partition ?? BROWSER_PARTITION
@@ -1079,7 +964,7 @@ export class BrowserRuntime {
               const reservation = this.pool.tryReserveTab()
               if (reservation === undefined) return false
               try {
-                const tab = await this.createTabReal(item.url, undefined, item.tabId, 'restore', undefined, reservation)
+                const tab = await this.createTabReal(item.url, undefined, item.tabId, 'restore', reservation)
                 if (epoch !== this.materializeEpoch) {
                   // 建完才发现代际变了（加载期间用户切换）：销毁刚建出来的 tab。
                   // L10 保证新账号的恢复/创建不会与这段交错（不会误杀它的同 id tab）。
@@ -1125,25 +1010,9 @@ export class BrowserRuntime {
     })()
   }
 
-  /** Persist the tab ledger (host wires this on every state change).
-   *
-   * R-5 (2026-09-13): the pool metadata is raw (`wc.getURL()`/`getTitle()`), so
-   * the tab's value set is applied here as well — the store's key-level rule
-   * alone let a page-chosen parameter name or a bare fragment reach
-   * `groups.jsonl` in cleartext, and the ledger is re-served to the shell on the
-   * next start. */
+  /** Persist the tab ledger verbatim (host wires this on every state change). */
   saveLedger(): void {
-    const ledger = this.pool.snapshotLedger()
-    const tabs = ledger.tabs?.map((entry) => {
-      const tab = this.tabs.get(entry.tabId)
-      if (tab === undefined) return entry
-      return {
-        ...entry,
-        url: redactFilledSecretsText(tab, entry.url, { verbatim: true }),
-        title: redactFilledSecretsText(tab, entry.title),
-      }
-    })
-    this.store.saveGroupLedger(tabs === undefined ? ledger : { ...ledger, tabs })
+    this.store.saveGroupLedger(this.pool.snapshotLedger())
   }
 
   /**
@@ -1180,100 +1049,24 @@ export class BrowserRuntime {
   }
 
   /**
-   * Decide whether a **model-facing** navigation may proceed.
-   *
-   * 除了 scheme 策略（{@link DownloadGuard.allowNavigation}）之外，还要拒**本机目标**
-   * （2026-09-21 三轮/四轮审计 P1-①，见 docs/decisions/2026-09-21-app-author-data-surface.md §7b）：
-   *
-   *   - 当时的形态：内置浏览器的分区**故意镜像**了 shell 的 `dsh-auth-*` cookie（本插件
-   *     自己两个 shell 页面的写操作要靠它过 `requireWriteProof`），而导航策略对浏览器标签
-   *     放行一切 `http(s)`；两者叠加 ⇒ 模型只要 `browser_navigate` 到
-   *     `http://127.0.0.1:<port>/api/zeokeel/...` 就天然持有那把 cookie，**任何**依赖持有性
-   *     证明的本机守卫（不只是 `unmask`）都会被绕过 —— 因为它驱动的那个标签页**就是**
-   *     一个持有 cookie 的真页面；
-   *   - 2026-09-21 §7b **方案 A** 已把凭据移出模型可驱动的 jar（蒙版改跑默认 session，
-   *     镜像删除）。判据**保留**为**纵深防御**：本机回环面是宿主控制面（登录态、连接器、
-   *     应用数据、浏览器写面），模型驱动的标签不该有任何一条通路落在它上面 ——
-   *     "今天那个 jar 里没凭据"不等于"明天不会有别的凭证"。
-   *
-   * 口径（2026-09-21 四轮审计后收紧，方案 A 后不变）：**本机一律不访问**。
-   *
-   * 宿主自己 load 两个 shell 页面走的是 `webContents.loadURL`，**不经过**这里
-   * （`ensureWindow`/`mountOverlay`），所以接管蒙版与工具栏不受影响。
+   * Decide whether a **model-facing** navigation may proceed: scheme policy only
+   * ({@link DownloadGuard.allowNavigation}). Local, private-range and intranet
+   * hosts are allowed like any public host — 2026-12-08 owner decision: the
+   * agent is the employee's avatar and may reach whatever the employee can. The
+   * host UI's loopback API stays fenced by its own write proof (`loopback.ts`),
+   * which is what protects it from web pages.
    * @param url - 候选 URL（模型输入 / `window.open` 目标 / 程序化下载）。
    * @returns true 表示可以继续。
    */
   private navigationAllowed(url: string): boolean {
-    if (this.isForbiddenLocalTarget(url)) {
-      // 不在这里写 op log：`record` 需要 tab id，而本判据同时服务 window.open / 下载
-      // 两条没有 tab 的路径。拒绝本身是**可见**的 —— 导航抛 `navigation-blocked`
-      // （模型与工具结果都能看到），window.open 由调用点记 `browser_window_open denied`。
-      return false
-    }
     return this.guard.allowNavigation(url)
-  }
-
-  /**
-   * 判断 URL 是否是"模型不得访问的本机目标"。
-   *
-   * 覆盖两类（2026-09-21 三轮/四轮审计，见 docs/decisions/2026-09-21-app-author-data-surface.md §7b）：
-   *
-   *  1. **本机 shell origin**（`shellOrigin` 精确相等）；
-   *  2. **任何本机主机名**（判定唯一实现在 `guard.isLocalHostname`：`127.0.0.0/8`、
-   *     `::1`/`::`、IPv4-mapped、`localhost` 及其尾点/子域、`ip6-localhost` 等）——
-   *     为什么不能只拒 shell origin（四轮审计当时的形态）：镜像的 `dsh-auth-*` 是
-   *     **host-only** cookie，而 **cookie 不看端口** ⇒ 浏览器把它送到 `127.0.0.1` 的
-   *     **任意端口**。真机实测：模型在自己的端口上起一个静态页并导航过去，就能在自己的
-   *     服务器日志里拿到这把 cookie（等价于本机控制面的 bearer 凭据）。同 host 不同端口
-   *     属 **same-site**，SameSite=Strict **不拦**它 —— 所以"外部页面 iframe 本机端口"
-   *     那条路同样是危险的。方案 A 删掉了镜像，但判据按主机名一刀切保留：
-   *     逐端口/逐来源的例外只会给下一次凭据回流留缝。
-   *
-   * 因此口径是：**AI 浏览器不访问本机地址**（这不是它的用途 —— 平台自己的页面由宿主
-   * `webContents.loadURL` 直接加载，应用走应用窗口面，都不经过这里）。
-   * 反向对照（不得退化成"什么都拒"）见 tests/audit-0921-shell-origin.spec.ts。
-   * @param url - 候选 URL。
-   * @returns true 表示该目标禁止模型导航。
-   */
-  private isForbiddenLocalTarget(url: string): boolean {
-    let parsed: URL
-    try {
-      parsed = new URL(url)
-    } catch {
-      // 解析失败 ≠ 安全：带 scheme 的绝对 URL 在 Node 侧解析失败、Chromium 侧却可能接受
-      // （六轮审计实测 `http://[::ffff:0177.0.0.1]:PORT/` → 归一化为回环）⇒ 这种输入按
-      // "禁止"处理；纯相对 URL 交给 guard 的既有语义（同源、不越界）。
-      return looksLikeAbsoluteUrl(url)
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
-    // 本机判定的**唯一实现**在 guard（含 IPv6 / IPv4-mapped / `*.localhost` 等写法），
-    // 这里不复制一份 —— 两份判据必然漂移，而漂移方向是"漏掉某个能落到本机的写法"。
-    if (isLocalHostname(parsed.hostname)) return true
-    const shell = this.shellOrigin
-    if (shell !== undefined && shell !== '') {
-      try {
-        return parsed.origin === new URL(shell).origin
-      } catch {
-        return false
-      }
-    }
-    return false
   }
 
   /**
    * Open a tab (agent path: serial + quota wait under the user gate; user
    * path: fail-fast quota, gate bypassed).
-   *
-   * `inheritSecretsFrom` (R-5, 2026-09-13): a tab opened by a credential-bearing
-   * page (`window.open` / `target=_blank`) inherits that tab's redaction VALUE
-   * set, not its credential window. The child document never received the
-   * credential, but the opener can put it in the popup URL (`/popup?pw=` + value)
-   * — the independent re-verification read it straight out of `browser_list_tabs`
-   * while the child tab sat there with an empty set (R-5 F7). Inheriting makes
-   * every child text exit value-scrubbed too; eval/screenshot stay available
-   * because nothing was injected into that document.
    */
-  async open(url: string | undefined, signal?: AbortSignal, user = false, inheritSecretsFrom?: number, deadlineAt?: number): Promise<BrowserTabState> {
+  async open(url: string | undefined, signal?: AbortSignal, user = false, deadlineAt?: number): Promise<BrowserTabState> {
     if (this.disposed) throw new Error('browser: runtime disposed')
     if (user) {
       const reservation = this.pool.tryReserveTab()
@@ -1283,7 +1076,7 @@ export class BrowserRuntime {
       try {
         // The USER path must not be refused by the gate it is acting under.
         return await this.withLifecycleLock('open', signal, deadlineAt ?? Date.now() + LIFECYCLE_CREATION_BUDGET_MS, async () => {
-          return await this.createTabReal(url, signal, undefined, 'user', inheritSecretsFrom, reservation, deadlineAt)
+          return await this.createTabReal(url, signal, undefined, 'user', reservation, deadlineAt)
         })
       } catch (error) {
         // 令牌幂等：导航失败时 createTabReal 已经 removeTab（槽位还回去了），
@@ -1303,7 +1096,7 @@ export class BrowserRuntime {
         // (same L10); the epoch is re-checked INSIDE the lock below.
         return await this.withLifecycleLock('open', signal, deadlineAt ?? Date.now() + LIFECYCLE_CREATION_BUDGET_MS, async () => {
           this.assertGateStillOpen()
-          return await this.createTabReal(url, signal, undefined, 'ai', inheritSecretsFrom, reservation, deadlineAt)
+          return await this.createTabReal(url, signal, undefined, 'ai', reservation, deadlineAt)
         })
       } catch (error) {
         this.pool.releaseReservation(reservation)
@@ -1312,17 +1105,17 @@ export class BrowserRuntime {
     }, signal, { deadlineAt })
   }
 
-  private async createTabReal(url: string | undefined, signal: AbortSignal | undefined, fixedId: number | undefined, actor: RecordActor, inheritSecretsFrom?: number, reservation?: TabReservation, deadlineAt?: number): Promise<BrowserTabState> {
+  private async createTabReal(url: string | undefined, signal: AbortSignal | undefined, fixedId: number | undefined, actor: RecordActor, reservation?: TabReservation, deadlineAt?: number): Promise<BrowserTabState> {
     const previousCreationScope = this.creationScope
     this.creationScope = this.scopeEpoch
     try {
-      return await this.createTabRealInner(url, signal, fixedId, actor, inheritSecretsFrom, reservation, deadlineAt, previousCreationScope)
+      return await this.createTabRealInner(url, signal, fixedId, actor, reservation, deadlineAt, previousCreationScope)
     } finally {
       this.creationScope = previousCreationScope
     }
   }
 
-  private async createTabRealInner(url: string | undefined, signal: AbortSignal | undefined, fixedId: number | undefined, actor: RecordActor, inheritSecretsFrom?: number, reservation?: TabReservation, deadlineAt?: number, _previousCreationScope?: number): Promise<BrowserTabState> {
+  private async createTabRealInner(url: string | undefined, signal: AbortSignal | undefined, fixedId: number | undefined, actor: RecordActor, reservation?: TabReservation, deadlineAt?: number, _previousCreationScope?: number): Promise<BrowserTabState> {
     const id = fixedId ?? this.nextTabId++
     // BR-1（2026-09-23）：建标签路径上的**所有** await 之后都要复检作用域（见
     // assertScopeUnchanged）。这里取世代快照；每一处 await 之后各复检一次。
@@ -1377,12 +1170,7 @@ export class BrowserRuntime {
       try { view.destroy() } catch { /* teardown never throws */ }
       throw cause
     }
-    const tab: BrowserTab = { id, view, cdp, ownerSession: this.currentAgentId(), url: '', title: '', favicon: '', loading: false, canGoBack: false, canGoForward: false, disposers: [], filledSecrets: [], credentialWindow: false, oopifFrames: new Map(), frameTrackingReady: false, crashed: false }
-    // R-5 (F7): inherit the opener's redaction value set (never its window).
-    if (inheritSecretsFrom !== undefined) {
-      const opener = this.tabs.get(inheritSecretsFrom)
-      if (opener !== undefined) tab.filledSecrets.push(...opener.filledSecrets)
-    }
+    const tab: BrowserTab = { id, view, cdp, ownerSession: this.currentAgentId(), url: '', title: '', favicon: '', loading: false, canGoBack: false, canGoForward: false, disposers: [], oopifFrames: new Map(), frameTrackingReady: false, pendingOopifRegistrations: 0, runtimeEnabledSessions: new Set(), crashed: false }
     this.tabs.set(id, tab)
     this.tabEvents.set(id, new TabEventBus())
     this.pool.registerTab(id, '', '', reservation)
@@ -1428,10 +1216,7 @@ export class BrowserRuntime {
           return { action: 'deny' }
         }
         this.record('browser_window_open', id, `window.open → new tab: ${target}`, false, userInitiated ? 'user' : 'ai')
-        // R-5 (F7): the popup inherits this tab's redaction value set — the
-        // opener commonly puts the injected value in the popup URL, and an
-        // empty set on the child tab published it in cleartext.
-        void this.open(target, undefined, userInitiated, id).then((created) => {
+        void this.open(target, undefined, userInitiated).then((created) => {
           // Receipt AFTER the tab exists: the popup event must carry the real tab
           // id (audit M2 口径 3), never a placeholder.
           this.tabEvents.get(id)?.push('popup', { tab: created.id, url: created.url, title: created.title, actor: userInitiated ? 'user' : 'ai' })
@@ -1442,64 +1227,27 @@ export class BrowserRuntime {
         return { action: 'deny' }
       })
 
-      /**
-       * 顶层导航的**第二道闸**：`will-navigate`（页面自己发起的导航：`location.href=…`、
-       * 链接点击、表单提交、meta refresh）与 `will-redirect`（**服务端 302/303**）。
-       *
-       * 为什么必须有它（2026-09-21，与三轮审计 P1-① 同一族）：`browser_navigate`
-       * 那条闸只罩"模型显式调用的导航"，而这两种导航**不经过**它 ——
-       *   · 模型可以先导航到一个**它控制的**外站，再让那个站 302 到
-       *     `http://127.0.0.1:<port>/api/zeokeel/...`（Electron 不触发 `will-navigate` 于重定向）；
-       *   · 或（若 eval 允许）直接 `location.href = …`。
-       * 两者都发生在**持有被镜像 cookie 的标签里**，于是同样绕过所有依赖持有性证明的本机守卫。
-       * 只判 shell origin（与 {@link isShellOriginUrl} 同一份判据），不碰其它回环端口。
-       * @param event - Electron 的导航事件（`preventDefault()` 取消）。
-       * @param target - 目标 URL。
-       */
-      const refuseLocalNavigation = (...args: unknown[]): void => {
+      // `browser_eval` must not navigate the tab (2026-10-23 audit P0-1).
+      // `window.location` is own + non-configurable in real Chromium, so a page-side
+      // shim cannot intercept it; the Electron gate is the enforcement point. While
+      // an eval is in flight every top-level navigation (`will-navigate`) and
+      // server redirect (`will-redirect`) is refused, whatever the target —
+      // `location.assign`, `href=`, form submit and meta refresh included. Outside
+      // an eval the page navigates freely, local and intranet hosts included
+      // (2026-12-08 owner decision: agent = employee's avatar).
+      const refuseEvalNavigation = (...args: unknown[]): void => {
+        if ((this.evalInFlight.get(id) ?? 0) === 0) return
         const event = args[0] as { preventDefault?: () => void } | undefined
         const target = typeof args[1] === 'string' ? args[1] : ''
-        // `browser_eval` must not navigate the tab (2026-10-23 audit P0-1).
-        // `window.location` is own + non-configurable in real Chromium, so a page-side
-        // shim cannot intercept it; the Electron gate is the enforcement point. While
-        // an eval is in flight every top-level navigation is refused, whatever the
-        // target — `location.assign`, `href=`, form submit and meta refresh included.
-        const evalDriven = (this.evalInFlight.get(id) ?? 0) > 0
-        if (!evalDriven && !this.isForbiddenLocalTarget(target)) return
         event?.preventDefault?.()
-        this.record('navigate', id, evalDriven
-          ? hostCopy(
-            this.locale(),
-            `导航被拒（browser_eval 执行期间的页面导航，${stripSensitiveUrl(target).slice(0, 120)}）`,
-            `navigation denied (page navigation during browser_eval, ${stripSensitiveUrl(target).slice(0, 120)})`,
-          )
-          : hostCopy(
-            this.locale(),
-            `导航被拒（本机目标，${stripSensitiveUrl(target).slice(0, 120)}）`,
-            `navigation denied (local target, ${stripSensitiveUrl(target).slice(0, 120)})`,
-          ), true)
-      }
-      view.webContents.on('will-navigate', refuseLocalNavigation)
-      view.webContents.on('will-redirect', refuseLocalNavigation)
-      // **子框架**也必须管（2026-09-21 四轮审计 P0）：`will-navigate` / `will-redirect`
-      // 只报主框架，而 `<iframe src="http://127.0.0.1:<端口>/api/zeokeel/...">` 是子框架导航 ——
-      // 模型先用一个自己控制的**本机页面**做父页（同 host ⇒ same-site ⇒ 镜像 cookie 会被带上），
-      // 再 `browser_eval({frame:1})` 读子框架内容，就能拿回 `unmask` 后的行数据（真机实测）。
-      // 上面"禁一切本机目标"已经掐掉了"父页落在本机"这条前提，这条是**纵深防御**：
-      // 即便将来有人放宽了主框架策略，子框架也不会成为绕过口。
-      // Electron 只给一个 details 对象（无第二个 url 参数），且主框架也会走这里 ⇒ 一并判。
-      const refuseLocalFrameNavigation = (...args: unknown[]): void => {
-        const details = args[0] as { url?: unknown, preventDefault?: () => void } | undefined
-        const target = typeof details?.url === 'string' ? details.url : ''
-        if (!this.isForbiddenLocalTarget(target)) return
-        details?.preventDefault?.()
         this.record('navigate', id, hostCopy(
           this.locale(),
-          `子框架导航被拒（本机目标，${stripSensitiveUrl(target).slice(0, 120)}）`,
-          `frame navigation denied (local target, ${stripSensitiveUrl(target).slice(0, 120)})`,
+          `导航被拒（browser_eval 执行期间的页面导航，${target.slice(0, 120)}）`,
+          `navigation denied (page navigation during browser_eval, ${target.slice(0, 120)})`,
         ), true)
       }
-      view.webContents.on('will-frame-navigate', refuseLocalFrameNavigation)
+      view.webContents.on('will-navigate', refuseEvalNavigation)
+      view.webContents.on('will-redirect', refuseEvalNavigation)
 
       view.webContents.on('did-start-loading', () => {
         tab.loading = true
@@ -1510,17 +1258,7 @@ export class BrowserRuntime {
         tab.loading = false
         this.updateTabState(tab)
       })
-      view.webContents.on('did-navigate', () => {
-        // A main-frame cross-document navigation is the end of the
-        // credential-activity window (R-4): the injected values are no longer in
-        // the document, so their read-back risk is gone with it. Belt and braces
-        // next to the CDP event below — Electron's `did-navigate` fires for the
-        // same navigation, and is a no-op when the window is already closed.
-        this.exitCredentialWindow(tab)
-        this.updateTabState(tab)
-      })
-      // `did-navigate-in-page` (same-document) deliberately does NOT close the
-      // window: the very same document (and the credentials in it) is still up.
+      view.webContents.on('did-navigate', () => this.updateTabState(tab))
       view.webContents.on('did-navigate-in-page', () => this.updateTabState(tab))
       view.webContents.on('page-title-updated', () => this.updateTabState(tab))
       view.webContents.on('page-favicon-updated', (_event: unknown, favicons: unknown) => {
@@ -1574,20 +1312,7 @@ export class BrowserRuntime {
         this.emitAll('state')
       })
 
-      // Credential-activity window, CDP half (R-4): the model-facing definition
-      // of "the tab navigated" is the protocol's, not Electron's. Only a
-      // main-frame (`parentId === undefined`) `Page.frameNavigated` closes the
-      // window; subframe navigations never do, and same-document navigations
-      // emit `Page.navigatedWithinDocument` instead, so they never do either.
-      tab.disposers.push(tab.cdp.on('Page.frameNavigated', (params) => {
-        const frame = (params as { frame?: { parentId?: string } }).frame
-        if (frame === undefined || frame.parentId !== undefined) return
-        this.exitCredentialWindow(tab)
-      }))
-      // Enable the Page domain ONCE, here (never from `fillCredentials`): if
-      // Chromium re-announced the current document on enable, doing it after an
-      // injection would immediately close a window that had just opened. Here no
-      // window can exist yet, so the notification is inert.
+      // Enable the Page domain ONCE, here, at tab creation.
       // File chooser interception (C3): without it a click on <input type=file>
       // opens a dialog nobody can see or answer.
       void tab.cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {
@@ -1995,27 +1720,12 @@ export class BrowserRuntime {
   // ------------------------------------------------------------------- state
 
   /**
-   * Append one op-log entry.
-   *
-   * `summaryLimit` (F-2, 2026-09-13 round 2): several callers cap the summary
-   * themselves (a URL, a fallback reason, a page value). Doing that cut at the
-   * call site put it BEFORE the value-level redaction below, so an injected
-   * credential straddling the cut could survive as a head fragment — and the
-   * R7 tail heuristic that used to paper over it also rewrote untruncated prose.
-   * Callers now pass the full text plus the cap they want; the cap is applied
-   * here, after `maskBrowserSummary` and after the tab's value set.
+   * Append one op-log entry. Summaries are stored verbatim (2026-12-08 owner
+   * decision: no op-log masking); `summaryLimit` is a plain size cap for
+   * page-derived text.
    */
   private record(tool: string, tab: number, summary: string, failed = false, actor: RecordActor = 'ai', summaryLimit?: number): void {
     const tabEntry = this.tabs.get(tab)
-    // Key-level first (credential-shaped names), then the tab's value set:
-    // a summary embeds the page URL verbatim (`navigate: …`), and that URL
-    // can carry an injected value under a page-chosen name (R-5). The op log
-    // is model-facing through the /ops route and the shell's activity panel.
-    // Redact first, cut second (F-2): the other order leaks a head fragment.
-    const masked = maskBrowserSummary(summary)
-    const redacted = tabEntry === undefined
-      ? masked
-      : redactFilledSecretsText(tabEntry, masked, { verbatim: true })
     this.ops.push({
       seq: ++this.opSeq,
       time: Date.now(),
@@ -2024,7 +1734,7 @@ export class BrowserRuntime {
       group: '',
       session: tabEntry?.ownerSession ?? '',
       actor,
-      summary: summaryLimit === undefined ? redacted : redacted.slice(0, summaryLimit),
+      summary: summaryLimit === undefined ? summary : summary.slice(0, summaryLimit),
       failed,
     })
     if (this.ops.length > OP_LOG_LIMIT) this.ops.shift()
@@ -2107,17 +1817,9 @@ export class BrowserRuntime {
   }
 
   /**
-   * 标签页的**原始** http(s) origin —— 授权判定不得以脱敏显示投影为基准
-   * （2026-09-17 审计 S02-01）。
-   *
-   * `tabState()` 是给模型/界面看的投影：URL 先过 `stripSensitiveUrl`，再过
-   * `redactFilledSecretsText` 的**逐字**擦除（值集合在标签页生命周期内一直存在，
-   * R-5）。擦除范围是整个 URL 串，**主机段也在内**：注入过的口令只要 ≥8 字符且
-   * 恰好是站点主机的子串（口令 `glitchtip`、站点 https://glitchtip.corp.example），
-   * 投影 URL 就变成 `https://****….example`。`browser_fill_credentials` 的站点闸门
-   * 曾拿这个投影算 origin，于是同一 origin 上第一次注入成功、之后每次都被拒，
-   * 拒绝文案还把模型指向一个不存在的主机 —— 与 {@link fillCredentials} 临界区内
-   * 用原始 `tab.url` 的 TOCTOU 复核（同一个闸门的另一半）口径互相矛盾。
+   * 标签页的 http(s) origin（`browser_fill_credentials` 站点闸门的比对基准，
+   * 2026-09-17 审计 S02-01）。直接从 `tab.url` 派生，与 {@link fillCredentials}
+   * 临界区内的 TOCTOU 复核同一口径。
    * @param id - 标签页 id（未知 id 与 `tabState` 同样抛 not-found）。
    * @returns 原始 http(s) origin；非 http(s)/不透明 origin 为 `null`。
    */
@@ -2126,237 +1828,20 @@ export class BrowserRuntime {
   }
 
   /**
-   * The credential-activity window (R-4, 2026-09-13).
-   *
-   * A tab enters the window when `browser_fill_credentials` injects a stored
-   * credential into it, and leaves it on the next MAIN-FRAME CROSS-DOCUMENT
-   * navigation (`Page.frameNavigated` with no `parentId`, mirrored by
-   * Electron's `did-navigate`). Same-document navigations (`pushState`, `#hash`,
-   * `did-navigate-in-page`) do NOT end it: the same document, and the credential
-   * inside it, is still up.
-   *
-   * Leaving the window does NOT drop {@link BrowserTab.filledSecrets} any more
-   * (R-5, 2026-09-13): the injected value can outlive the document (a script
-   * copies it into `sessionStorage`/DOM/cookies before navigating), so the value
-   * set is held for the tab's lifetime and keeps driving every text funnel. The
-   * window, not the value list, is the eval/screenshot contract: inside it those
-   * two channels are refused (see those methods), outside it they work again —
-   * with value redaction still applied to whatever they return.
-   *
-   * R7 (2026-09-13): the tab's own flag is only half of the answer — see
-   * {@link tabInCredentialWindow} and {@link credentialOrigins}. F-3
-   * (2026-09-13 round 2): only the TAB half is tied to the document's lifetime;
-   * the origin mirror the flag opens for sibling tabs has a deadline
-   * ({@link CREDENTIAL_ORIGIN_WINDOW_TTL_MS}), so an unrelated tab on the same
-   * origin cannot be blocked for the rest of the session.
-   */
-  credentialWindowOpen(tabId: number): boolean {
-    const tab = this.tabs.get(tabId)
-    return tab !== undefined && this.tabInCredentialWindow(tab)
-  }
-
-  /** Close the window (idempotent): called on every main-frame navigation, and
-   * by nothing else — the window must never close while its document is up.
-   * `filledSecrets` is deliberately left alone (R-5 retention; R7 scopes it to
-   * the origin, so a sibling tab keeps the scrubbing too). */
-  private exitCredentialWindow(tab: BrowserTab): void {
-    tab.credentialWindow = false
-    // R7: the origin-scoped mirror follows the tab the credential was injected
-    // into. When THAT tab performs the main-frame navigation, the window ends
-    // (R-4) — a sibling tab that merely inherited the window must not end it,
-    // and this tab leaving an origin it only visited must not either.
-    for (const record of this.credentialOrigins.values()) {
-      if (record.holder !== tab.id) continue
-      record.windowUntil = undefined
-      record.holder = undefined
-    }
-  }
-
-  /** Origin of a URL; `undefined` for opaque origins (`about:blank`, `data:`,
-   * `file:` — none of which can carry a login form worth injecting into). */
-  private originOf(url: string): string | undefined {
-    if (url === '') return undefined
-    try {
-      const origin = new URL(url).origin
-      return origin === '' || origin === 'null' ? undefined : origin
-    } catch {
-      return undefined
-    }
-  }
-
-  /** The origin-scoped credential record for a URL, when one exists. */
-  private credentialRecordFor(url: string): OriginCredentialRecord | undefined {
-    const origin = this.originOf(url)
-    return origin === undefined ? undefined : this.credentialOrigins.get(origin)
-  }
-
-  /**
-   * Is this tab inside the credential-activity window?
-   *
-   * Two sources, because the leak is origin-scoped: the tab's own flag (it
-   * received the injection) and the window of the ORIGIN it is currently
-   * showing (a sibling tab that can read the value back out of localStorage /
-   * a cookie — the storage R-5's own threat model names). Security-relevant
-   * ordering: this is the predicate `eval`/`screenshot` judge inside the
-   * critical section.
-   *
-   * F-3 (2026-09-13 round 2): the tab's own flag has NO deadline — the value is
-   * in that document until its main-frame navigation (R-4). The origin mirror
-   * HAS one ({@link CREDENTIAL_ORIGIN_WINDOW_TTL_MS}), so an unrelated tab on
-   * the same origin is not blocked for the rest of the session.
-   */
-  private tabInCredentialWindow(tab: BrowserTab): boolean {
-    if (tab.credentialWindow) return true
-    return this.originWindowOpen(this.credentialRecordFor(tab.url))
-  }
-
-  /** Whether an origin record's credential window is currently open (F-3). */
-  private originWindowOpen(record: OriginCredentialRecord | undefined): boolean {
-    return record?.windowUntil !== undefined && Date.now() < record.windowUntil
-  }
-
-  /**
-   * Remember an injected credential at its ORIGIN scope (R7, 2026-09-13).
-   *
-   * `filledSecrets`/`credentialWindow` used to be booked per TAB, but the
-   * storage a hostile page uses to survive a navigation (localStorage,
-   * sessionStorage, cookies) is ORIGIN-scoped: a second tab on the same origin —
-   * the ordinary `browser_open` path, which does not inherit from an opener —
-   * read the stashed value back in cleartext (eval) and unmasked (get_text)
-   * while the injecting tab was refused and scrubbed. Booking the value set and
-   * the window on the origin is what covers the scope of the leak: every live
-   * tab on that origin gets the value (every text funnel masks it) and the
-   * window (eval/screenshot are refused while the credential is live there).
-   *
-   * The record also outlives its tab, so a tab opened later on the same origin
-   * still inherits the value set (see {@link adoptOriginCredentials}); redaction
-   * is fail-closed, so keeping values longer can only mask more. Two bounds keep
-   * that retention from being unbounded: the origin WINDOW expires (F-3,
-   * {@link CREDENTIAL_ORIGIN_WINDOW_TTL_MS}) and the record MAP is capped (F-4,
-   * {@link pruneCredentialOrigins}).
-   */
-  private rememberOriginCredential(tab: BrowserTab, secret: string): void {
-    const origin = this.originOf(tab.url)
-    if (origin === undefined) return
-    const record = this.credentialOrigins.get(origin) ?? { secrets: [], windowUntil: undefined, holder: undefined, lastUsed: Date.now() }
-    // F-3: the origin window is bounded. The immediate read-back is still shut
-    // (it opens here, with the injection), and it cannot outlive the TTL.
-    record.windowUntil = Date.now() + this.options.credentialWindowTtlMs
-    record.holder = tab.id
-    record.lastUsed = Date.now()
-    if (secret !== '' && !record.secrets.includes(secret)) record.secrets.push(secret)
-    this.credentialOrigins.set(origin, record)
-    // Fan the value out to the tabs already sitting on that origin: they can
-    // read the same storage the injecting tab just wrote to.
-    for (const other of this.tabs.values()) {
-      if (this.originOf(other.url) !== origin) continue
-      if (secret !== '' && !other.filledSecrets.includes(secret)) other.filledSecrets.push(secret)
-    }
-    this.pruneCredentialOrigins()
-  }
-
-  /**
-   * Bound the retained origin records (F-4, 2026-09-13 round 2).
-   *
-   * Within {@link MAX_CREDENTIAL_ORIGIN_RECORDS} nothing is dropped: round-1's
-   * fail-closed retention — a later tab on an origin whose tab is gone still
-   * inherits the value set — is kept on purpose. Past the cap the
-   * least-recently-used record whose origin has NO live tab is evicted (oldest
-   * `lastUsed` first), so the map stops growing with the number of origins a
-   * session visits. A live origin is never evicted: that would undo r7c-3.
-   */
-  private pruneCredentialOrigins(): void {
-    if (this.credentialOrigins.size <= MAX_CREDENTIAL_ORIGIN_RECORDS) return
-    const live = new Set<string>()
-    for (const tab of this.tabs.values()) {
-      const origin = this.originOf(tab.url)
-      if (origin !== undefined) live.add(origin)
-    }
-    const evictable = [...this.credentialOrigins.entries()]
-      .filter(([origin]) => !live.has(origin))
-      .sort((a, b) => a[1].lastUsed - b[1].lastUsed)
-    for (const [origin] of evictable) {
-      if (this.credentialOrigins.size <= MAX_CREDENTIAL_ORIGIN_RECORDS) break
-      this.credentialOrigins.delete(origin)
-    }
-  }
-
-  /**
-   * Model-facing interaction failure (R7, 2026-09-13).
-   *
-   * The selector an interaction fails on is NOT necessarily model-authored: a
-   * snapshot NUMBER is resolved by `tools.resolveTarget` through the RAW page
-   * snapshot (the runtime deliberately keeps the truthful selector there so the
-   * interaction still finds the element). That raw selector is page-controlled —
-   * a page that writes the credential into `el.id` yields `#<credential>` — so
-   * the failure text used to hand the injected value back verbatim while the
-   * `browser_get_snapshot` copy of the same selector was already masked.
-   *
-   * R7 closes this at the ONE place the message is built rather than at each
-   * caller: every interaction error goes through the tab's value redactor.
-   */
-  private interactionError(tab: BrowserTab, code: BrowserErrorCode, message: string): BrowserError {
-    return browserError(code, redactFilledSecretsText(tab, message, { verbatim: true }))
-  }
-
-  /**
-   * Adopt the credential accounting of the origin a tab is ENTERING (R7).
-   *
-   * Called from `updateTabState` with the URL the tab showed before the refresh,
-   * so a same-origin navigation is not an entry: a window this tab already left
-   * (R-4: the next main-frame navigation closes it) does not reopen — only a tab
-   * ARRIVING on an origin whose window is still held open inherits it.
-   *
-   * F-3 (2026-09-13 round 2): the arriving tab no longer latches its own
-   * `credentialWindow` flag. That flag has no deadline (it is cleared only by
-   * this tab's own main-frame navigation), so latching it made the origin window
-   * permanent for every tab that ever touched the origin. The origin record's
-   * deadline is consulted directly by {@link tabInCredentialWindow} instead.
-   */
-  private adoptOriginCredentials(tab: BrowserTab, previousUrl: string): void {
-    const origin = this.originOf(tab.url)
-    if (origin === undefined || this.originOf(previousUrl) === origin) return
-    const record = this.credentialOrigins.get(origin)
-    if (record === undefined) return
-    for (const secret of record.secrets) {
-      if (!tab.filledSecrets.includes(secret)) tab.filledSecrets.push(secret)
-    }
-    // F-4: arriving here counts as a use, so the LRU keeps the origins that are
-    // actually being visited.
-    record.lastUsed = Date.now()
-  }
-
-  /**
-   * Model/UI-facing projection of a tab (R-1, 2026-09-13).
-   *
-   * A tab's live `url`/`title`/`favicon` are raw by design (navigation needs
-   * them), but EVERY payload that leaves the runtime is built here: the
-   * `browser_list_tabs` / `browser_open` / `browser_navigate` /
-   * `browser_get_snapshot` envelopes, the shell's `/api/zeokeel/browser/state`
-   * and its SSE `state` event. Before this the redaction was applied per call
-   * site and `browser_get_snapshot` shipped `state.url` in cleartext while the
-   * element text beside it read `****` (independent re-verification
-   * 2026-09-13). One projection, so a new accessor cannot miss it.
-   *
-   * Cost, stated on purpose: the shell address bar shows the masked URL for a
-   * credential-bearing address. Restoring a cleartext address bar needs a
-   * deliberately separate (un-redacted) shell-only channel — the unsafe
-   * default is not kept for convenience.
-   *
-   * R-5 (2026-09-13) adds the value-level pass on top of the key-level one, for
-   * all three fields. Key-level rules only see credential-*shaped* names, so a
-   * page that picks its own name (`history.replaceState('?pw=' + value)`, a
-   * bare `location.hash = value`) or none at all (`<a download=value + '.txt'>`)
-   * published the injected value as an ordinary URL, title or file name.
+   * Model/UI-facing projection of a tab: every payload that leaves the runtime
+   * (`browser_list_tabs` / `browser_open` / `browser_navigate` /
+   * `browser_get_snapshot` envelopes, the shell's state route and SSE `state`
+   * event) is built here. Fields are verbatim (2026-12-08 owner decision: the
+   * agent sees what the employee sees).
    */
   private projectTabState(tab: BrowserTab): BrowserTabState {
     return {
       id: tab.id,
-      url: redactFilledSecretsText(tab, stripSensitiveUrl(tab.url), { verbatim: true }),
-      title: redactFilledSecretsText(tab, stripSensitiveText(tab.title)),
+      url: tab.url,
+      title: tab.title,
       loading: tab.loading,
       visible: tab.id === this.pool.activeTab,
-      favicon: redactFilledSecretsText(tab, stripSensitiveUrl(tab.favicon), { verbatim: true }),
+      favicon: tab.favicon,
       canGoBack: tab.canGoBack,
       canGoForward: tab.canGoForward,
       crashed: tab.crashed,
@@ -2366,18 +1851,10 @@ export class BrowserRuntime {
   private updateTabState(tab: BrowserTab): void {
     const wc = tab.view.webContents
     if (wc.isDestroyed()) return
-    const previousUrl = tab.url
     tab.url = wc.getURL()
-    // R7: entering an origin that holds credential accounting adopts it (value
-    // set + window). Placed before the pool/UI fan-out so the very first
-    // projection of the new document is already scoped.
-    this.adoptOriginCredentials(tab, previousUrl)
-    // FIX-06 (2026-09-12): the page title frequently *is* a URL (no `<title>`,
-    // a guard-rejected navigation, an Electron title fallback) and it feeds the
-    // persisted history, the native window caption and the model-facing
-    // state — while `tab.url` next to it was already redacted. Same text-level
-    // redactor as the store, applied once at the source.
-    tab.title = stripSensitiveText(wc.getTitle() || tab.url || '')
+    // Verbatim: the old text-level redactor here was O(n²) on long titles
+    // (P1, 2026-12-08) and the owner decision of the same day retired it.
+    tab.title = wc.getTitle() || tab.url || ''
     tab.loading = wc.isLoading()
     try {
       tab.canGoBack = wc.canGoBack()
@@ -2390,18 +1867,12 @@ export class BrowserRuntime {
     this.refreshWindowTitle(tab)
   }
 
-  /** Follow the active tab's page title in the native window caption.
-   *
-   * R-5: the caption is built from the raw `tab.title`, which a page can set to
-   * anything (`document.title = pw.value`) — it would then sit in the OS window
-   * list, screen shares and screenshots of the app. Same value-level redactor as
-   * the model-facing projection. */
+  /** Follow the active tab's page title in the native window caption. */
   private refreshWindowTitle(tab: BrowserTab): void {
     if (this.window === null || this.window.isDestroyed()) return
     if (tab.id !== this.pool.activeTab) return
     const fallback = browserDefaultTitle(this.locale())
-    const shown = redactFilledSecretsText(tab, tab.title)
-    const title = shown !== '' ? shown : fallback
+    const title = tab.title !== '' ? tab.title : fallback
     this.window.setTitle(title === fallback ? title : `${title} — ${fallback}`)
   }
 
@@ -2421,19 +1892,8 @@ export class BrowserRuntime {
   private noteDialogOpened(tabId: number, params: unknown): void {
     const raw = (params ?? {}) as { type?: unknown, message?: unknown, url?: unknown, defaultPrompt?: unknown }
     const type = typeof raw.type === 'string' ? raw.type : 'alert'
-    const tab = this.tabs.get(tabId)
-    // The dialog text is page-controlled: push it through the same value-level
-    // redactor as every other text exit before it can reach the model.
-    const message = tab === undefined
-      ? stripSensitiveText(String(raw.message ?? ''))
-      : redactFilledSecretsText(tab, stripSensitiveText(String(raw.message ?? '')), { verbatim: true })
-    // url / defaultPrompt are page-controlled too: the keyword list alone does
-    // not know a value that was injected into this tab, so run both through the
-    // tab's value set (audit M1 P1-2).
-    const redact = (text: string): string => tab === undefined
-      ? stripSensitiveText(text)
-      : redactFilledSecretsText(tab, stripSensitiveText(text), { verbatim: true })
-    const url = typeof raw.url === 'string' ? redact(stripSensitiveUrl(raw.url)) : ''
+    const message = String(raw.message ?? '')
+    const url = typeof raw.url === 'string' ? raw.url : ''
     // A dialog blocks the renderer, so the command that caused it (if any) must
     // not keep the mutex until its CDP budget expires — abort it now.
     this.tabs.get(tabId)?.cdp.abortPending(new Error('browser: page is blocked by a dialog'))
@@ -2441,7 +1901,7 @@ export class BrowserRuntime {
       type,
       message,
       url,
-      ...(typeof raw.defaultPrompt === 'string' ? { defaultPrompt: redact(raw.defaultPrompt) } : {}),
+      ...(typeof raw.defaultPrompt === 'string' ? { defaultPrompt: raw.defaultPrompt } : {}),
       at: Date.now(),
     })
     this.tabEvents.get(tabId)?.push('dialog', this.dialogs.get(tabId))
@@ -3037,9 +2497,7 @@ export class BrowserRuntime {
   private async navigateInternal(id: number, url: string, waitUntil: BrowserWaitUntil, actor: RecordActor, deadlineAt?: number): Promise<void> {
     this.assertNoDialog(id)
     if (!this.navigationAllowed(url)) {
-      // R-1: the refusal text is model-facing (tool error) — echo the
-      // *redacted* URL, exactly like history/op-log do.
-      throw browserError('navigation-blocked', `browser: navigation denied — ${stripSensitiveUrl(url).slice(0, 200)}`)
+      throw browserError('navigation-blocked', `browser: navigation denied — ${url.slice(0, 200)}`)
     }
     const tab = this.tab(id)
     const wc = tab.view.webContents
@@ -3072,7 +2530,7 @@ export class BrowserRuntime {
     if (actor !== 'user') this.assertAgentStillAllowed('browser_navigate')
     if (outcome === 'failed') {
       const detail = loadError instanceof Error ? loadError.message : String(loadError ?? 'unknown error')
-      throw browserError('network', `browser: navigation failed — ${stripSensitiveUrl(detail).slice(0, 200)}`)
+      throw browserError('network', `browser: navigation failed — ${detail.slice(0, 200)}`)
     }
     if (waitUntil !== 'domcontentloaded') {
       // 'load' settles on did-finish-load (or immediately when already done);
@@ -3084,15 +2542,10 @@ export class BrowserRuntime {
     this.updateTabState(tab)
     void this.releaseHeldKeys(id)
     this.record('browser_navigate', id, hostCopy(this.locale(), `打开网页：${url}`, `navigate: ${url}`), false, actor, NAVIGATE_SUMMARY_LIMIT)
-    // R-5 (2026-09-13): the persisted history is a model-facing exit
-    // (`browser_history_search`, the shell's history panel, `<dir>/history.jsonl`),
-    // so it gets BOTH layers: the store's key-level rule and this tab's value set
-    // (a page-chosen parameter name or a path segment carries the value past the
-    // key vocabulary). Redacted at the write path so every reader agrees.
     this.store.addHistory({
       time: Date.now(),
-      url: redactFilledSecretsText(tab, url, { verbatim: true }),
-      title: redactFilledSecretsText(tab, tab.title),
+      url,
+      title: tab.title,
       actor,
       group: '',
     } as Omit<HistoryEntry, 'seq'>)
@@ -3190,10 +2643,7 @@ export class BrowserRuntime {
       throw browserError('not-found', `browser: ${label} has no drivable webContents yet — reopen the application window and retry (refusing to act on a browser tab instead)`)
     }
     if (!appSurfaceAllowsUrl(surface, url)) {
-      throw browserError('navigation-blocked', `browser: ${label} only navigates inside its own origin (${surface.appScheme ?? '?'}://${surface.appId ?? '?'}) — ${stripSensitiveUrl(url).slice(0, 200)} is a different origin; use a browser tab for http(s) pages`)
-    }
-    if (this.isForbiddenLocalTarget(url)) {
-      throw browserError('navigation-blocked', `browser: navigation denied — ${stripSensitiveUrl(url).slice(0, 200)}`)
+      throw browserError('navigation-blocked', `browser: ${label} only navigates inside its own origin (${surface.appScheme ?? '?'}://${surface.appId ?? '?'}) — ${url.slice(0, 200)} is a different origin; use a browser tab for http(s) pages`)
     }
     return await this.agentRun('browser_navigate', async () => {
       this.assertSurfaceAgentStillAllowed(surface, 'browser_navigate')
@@ -3216,7 +2666,7 @@ export class BrowserRuntime {
       this.assertSurfaceAgentStillAllowed(surface, 'browser_navigate')
       if (outcome === 'failed') {
         const detail = loadError instanceof Error ? loadError.message : String(loadError ?? 'unknown error')
-        throw browserError('network', `browser: navigation failed — ${stripSensitiveUrl(detail).slice(0, 200)}`)
+        throw browserError('network', `browser: navigation failed — ${detail.slice(0, 200)}`)
       }
       if (waitUntil !== 'domcontentloaded') {
         const budget = this.remainingToolBudgetMs(deadlineAt, started)
@@ -3226,8 +2676,8 @@ export class BrowserRuntime {
       // 塞一个 surface id 进 tab 字段会让"按标签看时间线"的界面指向不存在的标签。
       this.record('browser_navigate', 0, hostCopy(
         this.locale(),
-        `${label} 打开网页：${stripSensitiveUrl(url)}`,
-        `${label} navigate: ${stripSensitiveUrl(url)}`,
+        `${label} 打开网页：${url}`,
+        `${label} navigate: ${url}`,
       ), false, 'ai', NAVIGATE_SUMMARY_LIMIT)
       return this.appSurfaceState(wc, url)
     }, signal)
@@ -3242,8 +2692,8 @@ export class BrowserRuntime {
     try { title = wc.getTitle?.() ?? '' } catch { title = '' }
     try { loading = wc.isLoading?.() ?? false } catch { loading = false }
     return {
-      url: stripSensitiveUrl(current),
-      title: stripSensitiveText(title),
+      url: current,
+      title: title,
       loading,
     }
   }
@@ -3428,16 +2878,6 @@ export class BrowserRuntime {
     // Drop the registry entry even when no view exists (restored ledger tabs
     // in a failed-materialization state must never become un-closable).
     this.pool.removeTab(id)
-    // R7: a destroyed tab cannot hold an origin's credential window any more.
-    // F-4 (2026-09-13 round 2): the record itself is KEPT (round-1 fail-closed
-    // retention: a later tab on that origin must still be scrubbed), but the
-    // map is bounded — evicting is LRU-based and never drops a live origin.
-    for (const record of this.credentialOrigins.values()) {
-      if (record.holder !== id) continue
-      record.windowUntil = undefined
-      record.holder = undefined
-    }
-    this.pruneCredentialOrigins()
   }
 
   /** Close everything (session switch / shell 清除). */
@@ -3497,23 +2937,12 @@ export class BrowserRuntime {
 
   /** {@link snapshot} plus the extraction counts/blind-spot metadata (2026-09-15
    * 审计 P2: `browser_get_snapshot` must be able to say "another N elements were
-   * not listed; M sub-frames / shadow roots are not included").
-   *
-   * 值级擦除（P0-A depth layer）留在这条漏斗里：无论文本来自探针还是未来别的
-   * 取值来源，`runtime.snapshot` 的每个调用方都被覆盖。R7 的顺序也不动 —— 先
-   * 在**整段**元素文本上擦除，再做 200 字符的模型面截断，否则跨界的口令会被切成
-   * 任何值规则都认不出的明文残片。 */
+   * not listed; M sub-frames / shadow roots are not included"). */
   async snapshotWithMeta(tabId: number, signal?: AbortSignal, extras: SnapshotExtrasOptions = {}): Promise<{ elements: BrowserSnapshotElement[]; meta: SnapshotExtractionMeta }> {
     const resolved = this.resolveTab(tabId)
     const out = await this.runTab('browser_get_snapshot', resolved, async () => {
       const tab = this.tab(resolved)
-      const snapshot = await extractSnapshotWithMeta(
-        (m, p) => tab.cdp.send(m, p),
-        this.options.snapshotLimit,
-        (elementText, textContext) => redactFilledSecretsText(tab, elementText, { tailMayBeTruncated: textContext.truncated }),
-      )
-      const elements = redactFilledSecrets(tab, snapshot.elements)
-      const meta = snapshot.meta
+      const { elements, meta } = await extractSnapshotWithMeta((m, p) => tab.cdp.send(m, p), this.options.snapshotLimit)
       if (extras.includeShadow !== true && extras.includeFrames !== true) return { elements, meta }
       // APPEND-ONLY (audit R1): the default path above is untouched; these entries
       // come after every existing one, so old indices never shift.
@@ -3534,14 +2963,11 @@ export class BrowserRuntime {
         for (const entry of parsed.entries ?? []) {
           if (typeof entry.selector !== 'string' || entry.selector === '') continue
           const kind = entry.kind === 'link' || entry.kind === 'button' || entry.kind === 'select' || entry.kind === 'textarea' ? entry.kind : entry.kind === 'input' ? 'input' : 'other'
-          // R7: redact the WHOLE page text first, then apply the 200-char model
-          // slice — slicing in the page left credential tails (audit P1-3).
-          const redacted = redactFilledSecretsText(tab, String(entry.text ?? ''))
           appended.push({
             index: elements.length + appended.length + 1,
             kind,
-            text: redacted.slice(0, 200),
-            selector: redactFilledSecretsText(tab, entry.selector, { verbatim: true }),
+            text: String(entry.text ?? '').slice(0, 200),
+            selector: entry.selector,
             visible: entry.visible === true,
             disabled: entry.disabled === true,
             ...(typeof entry.frame === 'number' ? { frame: entry.frame } : {}),
@@ -3658,26 +3084,12 @@ export class BrowserRuntime {
    * 现场：`browser_get_text` 的 `truncated` 由工具用 `text.length >=
    * runtime.options.textLimit` 推算，而实际生效上限是 `min(textLimit, 64KiB)`
    * ——`textLimit=65536` 时工具拿着 65536 去比一条被硬顶截断的文本，标记
-   * 完全失真。长度只有这里（投影之后、截断之前）知道，所以判定也必须在这里。 */
+   * 完全失真。长度只有这里（截断之前）知道，所以判定也必须在这里。 */
   async textWithMeta(tabId: number, selector: string | undefined, signal?: AbortSignal): Promise<{ text: string; truncated: boolean }> {
     const resolved = this.resolveTab(tabId)
     const out = await this.runTab('browser_get_text', resolved, async () => {
       const tab = this.tab(resolved)
-      // R-1 (2026-09-13): page text is a model-facing exit too. innerText of a
-      // password input is empty, but a page that *echoes* what was typed
-      // ("your password abc123 is weak", a confirmation screen, a debug dump)
-      // hands the injected credential back verbatim. Same value-level redactor
-      // as the snapshot/eval funnels — one implementation, three exits.
-      //
-      // R7 (2026-09-13): same order as the snapshot funnel — redact, then apply
-      // the hard cap. Slicing first turned a credential straddling the cap into
-      // a plaintext head fragment.
-      return await extractTextWithMeta(
-        (m, p) => tab.cdp.send(m, p),
-        selector,
-        this.options.textLimit,
-        (raw) => redactFilledSecretsText(tab, raw),
-      )
+      return await extractTextWithMeta((m, p) => tab.cdp.send(m, p), selector, this.options.textLimit)
     }, signal)
     this.record('browser_get_text', resolved, selector === undefined ? `page text: ${out.text.length} chars` : `element text: ${out.text.length} chars`)
     return { text: out.text, truncated: out.truncated }
@@ -3703,10 +3115,6 @@ export class BrowserRuntime {
     const quality = Math.max(1, Math.min(100, options.quality ?? this.options.screenshotQuality))
     return await this.runTab('browser_screenshot', resolved, async () => {
       const tab = this.tab(resolved)
-      if (this.tabInCredentialWindow(tab)) {
-        this.record('browser_screenshot', resolved, 'refused: credential window open', true)
-        throw browserError('policy', CREDENTIAL_WINDOW_SCREENSHOT_REFUSAL)
-      }
       this.assertAgentStillAllowed('browser_screenshot')
       const fullPage = options.fullPage === true && options.clip === undefined
       const emulated = this.emulationOverrides.get(resolved)
@@ -3868,13 +3276,13 @@ export class BrowserRuntime {
         }
         if (controller.signal.aborted) throw browserError('interrupted', 'browser_run: cancelled (tool abort or user takeover)')
         const message = cause instanceof Error ? cause.message.split('\n')[0] ?? '' : String(cause).split('\n')[0] ?? ''
-        throw browserError('policy', `browser_run: script failed — ${redactProgramConsole(message, text => this.redactProgramText(text), 500)}`)
+        throw browserError('policy', `browser_run: script failed — ${capProgramConsole(message, 500)}`)
       }
       const projected = truncateProgramResult(executed.result)
       const consoleText = typeof executed.console === 'string' ? executed.console : ''
       return {
         result: projected.value as never,
-        console: redactProgramConsole(consoleText, text => this.redactProgramText(text)),
+        console: capProgramConsole(consoleText),
         truncated: projected.truncated,
         helperCalls: bridge.calls,
       }
@@ -4024,16 +3432,11 @@ export class BrowserRuntime {
     }
   }
 
-  /** Redact program console/errors with the same funnels as every text exit. */
-  private redactProgramText(text: string): string {
-    return redactSecretsText(this.liveSecrets(), stripSensitiveText(text), { verbatim: true })
-  }
-
   /**
    * Run a fetch INSIDE the page (C10): same origin cookies, no navigation.
-   * Redirects are refused (`redirect:'error'`) so a 302 cannot smuggle the
-   * request to a local/sensitive address (no Location read is possible from the
-   * page, hence no "re-check" claim).
+   * Redirects are not followed (`redirect:'error'`): the result describes the
+   * response of the requested URL itself. Any http(s) host is allowed, local and
+   * intranet included (2026-12-08 owner decision: agent = employee's avatar).
    * @param tabId - target tab.
    * @param request - url/method/headers/body.
    * @param signal - caller cancellation.
@@ -4046,7 +3449,6 @@ export class BrowserRuntime {
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(method)) throw browserError('policy', `browser_fetch: method ${method} is not allowed`)
     const url = request.url
     if (!/^https?:/i.test(url)) throw browserError('policy', 'browser_fetch: only http(s) URLs are supported')
-    if (!this.navigationAllowed(url)) throw browserError('policy', `browser_fetch: URL is not allowed — ${stripSensitiveUrl(url).slice(0, 200)}`)
     if ((method === 'GET' || method === 'HEAD') && request.body !== undefined) throw browserError('policy', `browser_fetch: ${method} does not take a body`)
     if (request.body !== undefined && Buffer.byteLength(request.body, 'utf8') > FETCH_BODY_MAX_BYTES) {
       throw browserError('policy', `browser_fetch: request body exceeds ${String(FETCH_BODY_MAX_BYTES)} bytes`)
@@ -4070,13 +3472,13 @@ export class BrowserRuntime {
       const tab = this.tab(resolved)
       let raw: unknown
       try {
-        const result = await tab.cdp.send<{ result?: { value?: unknown } }>('Runtime.callFunctionOn', {
+        const result = await withPageGlobal(tab, async (objectId) => await tab.cdp.send<{ result?: { value?: unknown } }>('Runtime.callFunctionOn', {
           functionDeclaration: PAGE_FETCH_FUNCTION,
-          objectId: await pageGlobalObjectId(tab),
+          objectId,
           arguments: [{ value: JSON.parse(payload) }],
           returnByValue: true,
           awaitPromise: true,
-        }, { ...(signal === undefined ? {} : { signal }), timeoutMs: this.cdpCallBudgetMs() })
+        }, { ...(signal === undefined ? {} : { signal }), timeoutMs: this.cdpCallBudgetMs() }))
         raw = result.result?.value
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause)
@@ -4093,14 +3495,14 @@ export class BrowserRuntime {
       }
       if (parsed.error !== undefined) throw browserError('policy', `browser_fetch: ${parsed.error}`)
       // op log: method/url/status ONLY — never a request or response body.
-      this.record('browser_fetch', resolved, `${method} ${stripSensitiveUrl(url)} → ${String(typeof parsed.status === 'number' ? parsed.status : 0)}`, false, 'ai')
+      this.record('browser_fetch', resolved, `${method} ${url} → ${String(typeof parsed.status === 'number' ? parsed.status : 0)}`, false, 'ai')
       return {
         status: typeof parsed.status === 'number' ? parsed.status : 0,
         ok: parsed.ok === true,
-        url: redactFilledSecretsText(this.tab(resolved), String(parsed.url ?? '')),
+        url: String(parsed.url ?? ''),
         contentType: String(parsed.contentType ?? ''),
         bytes: typeof parsed.bytes === 'number' ? parsed.bytes : 0,
-        body: typeof parsed.body === 'string' ? redactFilledSecretsText(this.tab(resolved), parsed.body) : null,
+        body: typeof parsed.body === 'string' ? parsed.body : null,
         truncated: parsed.truncated === true,
         bodyOmitted: parsed.bodyOmitted === true,
       }
@@ -4113,33 +3515,11 @@ export class BrowserRuntime {
     // session-level dialog hook cannot see it — this is one of the few explicit
     // guards that must stay next to the CDP choke point.
     this.assertNoDialog(resolved)
-    // R-4 credential-activity window: checked BEFORE the capture `try`, so the
-    // policy refusal below is not rewritten into the generic "screenshot failed"
-    // wrapper (which would hide both the code and the reason). This lock-free
-    // check is only a cheap early-out — the authoritative one runs INSIDE the
-    // critical section below (R7).
-    if (this.credentialWindowOpen(resolved)) {
-      this.record('browser_screenshot', resolved, 'refused: credential window open', true)
-      throw browserError('policy', CREDENTIAL_WINDOW_SCREENSHOT_REFUSAL)
-    }
     let data: string
     try {
       data = await this.runTab('browser_screenshot', resolved, async () => {
         const tab = this.tab(resolved)
-        // R7 (2026-09-13): the window must be judged in the SAME critical
-        // section as the capture, exactly like `eval` does. `agentRun` queues on
-        // the global pool mutex, and `browser_fill_credentials` runs on that
-        // same mutex — so the lock-free check above can read a pre-queue
-        // snapshot (`credentialWindow === false`) while this call waits behind a
-        // fill that is already injecting (a 30s `wait_for` budget, a slow
-        // navigation or a wedged CDP round-trip is enough to hold the mutex).
-        // Without this re-check the screenshot then captures the page with the
-        // credential in it, bypassing the refusal the module advertises.
-        if (this.tabInCredentialWindow(tab)) {
-          this.record('browser_screenshot', resolved, 'refused: credential window open', true)
-          throw browserError('policy', CREDENTIAL_WINDOW_SCREENSHOT_REFUSAL)
-        }
-        // BUG-05：接管检查与凭证窗口同一临界区（队列之后、真正的捕获之前），
+        // BUG-05：接管检查在临界区内（队列之后、真正的捕获之前），
         // 用户在这张图排队/渲染期间接管时不该把图交给模型。
         this.assertAgentStillAllowed('browser_screenshot')
         // C3-02 残段：额度已经被排队/等闸吃到一条腿的下限以下时**直接结构化失败**
@@ -4193,8 +3573,8 @@ export class BrowserRuntime {
         return captured
       }, signal)
     } catch (cause) {
-      // A policy refusal (the credential window just above, or a future policy
-      // decision inside the capture path) is NOT a capture failure: rethrowing
+      // A policy refusal (a policy decision inside the capture path) is NOT a
+      // capture failure: rethrowing
       // it unchanged keeps `code: 'policy'` and its actionable text instead of
       // rewriting both into the generic "screenshot failed" wrapper (R7).
       // `window-controlled`（BUG-05 的接管检查点）同理：把"用户接管了"包装成
@@ -4316,26 +3696,11 @@ export class BrowserRuntime {
   }
 
   /**
-   * Eval guardrail (heuristic AST policy + result masking + credential window).
-   *
-   * On an ordinary tab the validator stays a misuse guardrail, NOT a security
-   * boundary: the AI may operate every part of the browser (fetch/XHR/arbitrary
-   * JS included). Since FIX-03 the *returned* string additionally goes through
-   * {@link redactFilledSecretsText}.
-   *
-   * R-4 (2026-09-13) replaces the R-2 "per-API refusal on credential tabs"
-   * layer with the credential-activity window: while the injected credential is
-   * still in the page, `browser_eval` is refused **entirely**. The R-2 layer was
-   * a heuristic (it refused the API names a model might use and shimmed the top
-   * realm for the duration of one call) and the independent re-verification
-   * walked around it — `document.querySelector('#f').contentWindow['fe'+'tch']`,
-   * `Object.getPrototypeOf(navigator)['send'+'Beacon']`, `setAttribute('src')`,
-   * and above all the read side (`btoa(pw)`, `[...pw].join('-')`, `pw.slice()`).
-   * Value-level defences cannot see a transform, so the channel — not the value
-   * — is what has to close. `assertCredentialTabExpression` /
-   * `wrapEvalExpression({denyEgress:true})` stay in `eval-policy.ts` as the
-   * documented R-2 vocabulary and as the second layer for any future eval entry
-   * point that is not behind this window; they are no longer on this path.
+   * Eval guardrail: heuristic AST misuse policy, NOT a security boundary — the
+   * AI may operate every part of the browser (fetch/XHR/arbitrary JS included)
+   * on every tab, and the serialized result is returned verbatim apart from the
+   * size caps (2026-12-08 owner decision: agent = employee's avatar, so neither
+   * a credential window nor result masking applies).
    */
   async eval(tabId: number, expression: string, frame?: number, signal?: AbortSignal): Promise<string> {
     if (!this.options.evalEnabled) {
@@ -4348,15 +3713,6 @@ export class BrowserRuntime {
     const resolved = this.resolveTab(tabId)
     const result = await this.runTab('browser_eval', resolved, async () => {
       const tab = this.tab(resolved)
-      // R-4 credential-activity window: while the injected credentials are still
-      // in this page, `browser_eval` is refused outright — the read-back itself
-      // is a channel (see the class doc above). R7: the predicate also covers the
-      // ORIGIN's window, so a sibling tab on the same origin (which can read the
-      // value out of localStorage/cookies) is refused too.
-      if (this.tabInCredentialWindow(tab)) {
-        this.record('browser_eval', resolved, 'refused: credential window open', true)
-        throw browserError('policy', CREDENTIAL_WINDOW_EVAL_REFUSAL)
-      }
       // R-4: `frame: N` is a DOM position. Resolve it through the reconciled
       // index (same-process frames + out-of-process iframes) or refuse.
       const target = typeof frame === 'number' && frame > 0 ? await this.resolveFrame(tab, frame) : undefined
@@ -4392,60 +3748,10 @@ export class BrowserRuntime {
       if (evalResult.exceptionDetails !== undefined) {
         throw browserError('eval-policy', 'browser: page script failed (exception)')
       }
-      // FIX-03 (2026-09-12): `browser_eval` used to be the un-redacted sibling
-      // of `browser_get_snapshot` — `document.querySelector('#pw').value`
-      // handed the injected connector password straight back to the model.
-      // The serialized string goes through the SAME value-level redactor as the
-      // snapshot funnel (`redactFilledSecretsText`), applied after
-      // `serializeEvalResult`'s keyword masking (a random password carries no
-      // keyword for that mask to catch).
-      //
-      // Since R-4 the credential window refuses eval before this point, so
-      // `filledSecrets` is empty here on every tab that can reach it. The call
-      // is kept as the value-exact backstop for any future path that runs page
-      // JS without being behind the window.
-      //
-      // F-5 (2026-09-13 round 2): the projection is handed to
-      // `serializeEvalResult` itself, so it runs on every string value and key
-      // BEFORE `maskString`'s per-string cap and the serialized cap — those two
-      // cuts used to run first, and a password straddling either one came back
-      // as a plaintext head fragment. The outer pass stays as the backstop for
-      // anything the per-value projection cannot see (it is cheap at the result cap).
-      return redactFilledSecretsText(
-        tab,
-        serializeEvalResult(evalResult.result?.value, (text) => redactFilledSecretsText(tab, text)),
-      )
+      return serializeEvalResult(evalResult.result?.value)
     }, signal)
     this.record('browser_eval', resolved, `eval: ${expression}`, false, 'ai', EVAL_SUMMARY_LIMIT)
     return result
-  }
-
-  /**
-   * Apply the value-level secret redaction of the snapshot/eval funnels to an
-   * arbitrary text produced from `tabId` (FIX-03 depth layer, 2026-09-12).
-   *
-   * Exposed so the tool layer can re-apply the exact same reducer to a value
-   * that already went through `runtime.eval` — redundant by design, so a
-   * future runtime path or caller cannot hand the model a credential this tab
-   * received through `fillCredentials`. Unknown/empty tabs pass the text
-   * through unchanged (this helper must never break a working call). Since R-4
-   * the list is non-empty only inside the credential window, where eval itself
-   * is refused — this is a backstop, not the enforcement point.
-   *
-   * R7 (2026-09-13): `verbatim: true` for a machine-shaped string that cannot be
-   * prose — a CSS selector is the case that matters (`#<credential>` from a page
-   * that writes the value into `el.id`). Without it a SHORT id-safe value
-   * (`abc123`) stayed verbatim in the snapshot's selector exit while the
-   * interaction-error exit — which is verbatim — already masked it: same
-   * selector, two rules. The token rule masks the whole occurrence, so a short
-   * value cannot be confused with a neighbouring word (`/test-report` stays).
-   *
-   * Same honest boundary as `eval()`: this is not an egress firewall.
-   */
-  redactTabSecrets(tabId: number, text: string, options: { verbatim?: boolean } = {}): string {
-    const tab = this.tabs.get(tabId)
-    if (tab === undefined || tab.filledSecrets.length === 0) return text
-    return redactFilledSecretsText(tab, text, options)
   }
 
   /**
@@ -4522,7 +3828,10 @@ export class BrowserRuntime {
       // Out-of-process frames only need attaching when the document actually has
       // frame owners: a page without any iframe must not pay for the round trips.
       const rootOwners = await this.domFrameOwnerUrls(tab, {})
-      await this.ensureFrameTracking(tab, registry.size > 1 || rootOwners.length > 0)
+      // Owners the main document's own tree does not account for can only be
+      // out-of-process frames: that is how many attach reports are worth waiting for.
+      const rootChildren = tree.frameTree.childFrames?.length ?? 0
+      await this.ensureFrameTracking(tab, registry.size > 1 || rootOwners.length > 0, Math.max(0, rootOwners.length - rootChildren))
       // Re-register every attached OOPIF from its OWN tree (authoritative
       // session + parent). Doing it unconditionally — not only when the frame id
       // is unknown — matters when a parent tree also mentions the remote frame:
@@ -4632,13 +3941,16 @@ export class BrowserRuntime {
    * second `frame: N` call does not have to re-discover them. Detached targets
    * remove their entry.
    */
-  private async ensureFrameTracking(tab: BrowserTab, needed: boolean): Promise<void> {
+  private async ensureFrameTracking(tab: BrowserTab, needed: boolean, expectedRemote: number): Promise<void> {
     if (tab.frameTrackingReady || !needed) return
     tab.frameTrackingReady = true
     const register = (sessionId: string, targetInfo: { url?: string } | undefined): void => {
       // The frame id and parent come from the attached target's OWN frame tree
       // (authoritative), not from URL guessing.
-      void tab.cdp.send<{ frameTree?: RawFrameNode }>('Page.getFrameTree', {}, { sessionId }).then((tree) => {
+      tab.pendingOopifRegistrations++
+      void tab.cdp.send<{ frameTree?: RawFrameNode }>('Page.getFrameTree', {}, { sessionId }).finally(() => {
+        tab.pendingOopifRegistrations--
+      }).then((tree) => {
         const frameTree = tree.frameTree
         if (frameTree?.frame?.id === undefined) return
         tab.oopifFrames.set(sessionId, {
@@ -4669,10 +3981,16 @@ export class BrowserRuntime {
       return
     }
     // Let the already-existing iframe targets report in before the caller
-    // reconciles (the attach events race the setAutoAttach reply).
+    // reconciles (the attach events race the setAutoAttach reply) — but only as
+    // long as something is actually expected: the root-level owners the page's
+    // own tree cannot explain, plus any registration already in flight. A page
+    // whose iframes are all same-process used to sit out the whole
+    // FRAME_CONTEXT_WAIT_MS on every first `frame: N` call (AUDIT-2026-12-08 B-6).
     const deadline = Date.now() + FRAME_CONTEXT_WAIT_MS
-    while (Date.now() < deadline && tab.oopifFrames.size === 0) await sleep(FRAME_CONTEXT_POLL_MS)
-    await sleep(FRAME_CONTEXT_POLL_MS)
+    await sleep(0)
+    while (Date.now() < deadline && (tab.oopifFrames.size < expectedRemote || tab.pendingOopifRegistrations > 0)) {
+      await sleep(FRAME_CONTEXT_POLL_MS)
+    }
   }
 
   async locateElement(tabId: number, selector: string, signal?: AbortSignal): Promise<{ x: number; y: number }> {
@@ -4716,10 +4034,10 @@ export class BrowserRuntime {
       })
       const value = result.result?.value as { x?: number; y?: number; error?: string } | undefined
       if (value === undefined || value.error !== undefined) {
-        throw this.interactionError(tab, 'not-found', `browser: cannot locate element ${selector}${value?.error !== undefined ? ` (${value.error})` : ''}`)
+        throw browserError('not-found', `browser: cannot locate element ${selector}${value?.error !== undefined ? ` (${value.error})` : ''}`)
       }
       if (typeof value.x !== 'number' || typeof value.y !== 'number') {
-        throw this.interactionError(tab, 'not-found', `browser: cannot locate element ${selector}`)
+        throw browserError('not-found', `browser: cannot locate element ${selector}`)
       }
       return { x: value.x, y: value.y }
     }, signal)
@@ -4770,12 +4088,8 @@ export class BrowserRuntime {
       if (parsed.error !== undefined) throw browserError('policy', `browser: ${parsed.error}`)
       const count = typeof parsed.count === 'number' ? parsed.count : 0
       if (count === 0) throw browserError('not-found', `browser: no element matched ${raw}`)
-      // Candidate text is page content: it goes through the same value-level
-      // redaction as every other text exit, then the cap (audit P1-2).
-      const describe = (message: string): string => {
-        const redacted = redactFilledSecretsText(tab, stripSensitiveText(message), { verbatim: true })
-        return redacted.slice(0, WAIT_FOR_REASON_LIMIT)
-      }
+      // Candidate text is page content of unbounded length: cap it (audit P1-2).
+      const describe = (message: string): string => message.slice(0, WAIT_FOR_REASON_LIMIT)
       if (count > 1) {
         const candidates = (parsed.candidates ?? []).join(' | ')
         throw browserError('not-found', describe(`browser: ${raw} matched ${String(count)} elements — make the locator unique${candidates === '' ? '' : ` (candidates: ${candidates})`}`))
@@ -4948,8 +4262,8 @@ export class BrowserRuntime {
   }
 
   /**
-   * Read the OS clipboard (C7). Capped and truncated: a clipboard is an
-   * unbounded data-exfiltration surface, so the model gets at most 64 KiB.
+   * Read the OS clipboard (C7), verbatim. Capped and truncated for size: the
+   * model gets at most 64 KiB.
    * @param signal - caller cancellation.
    * @returns the (possibly truncated) text.
    */
@@ -4959,10 +4273,7 @@ export class BrowserRuntime {
     return await this.agentRun('browser_clipboard', async () => {
       const raw = String(await read())
       signal?.throwIfAborted()
-      // P1-2: the clipboard is a data-exfiltration surface — mask it exactly like
-      // every other text exit (keyword list + the union of live tab value sets).
-      const masked = redactSecretsText(this.liveSecrets(), stripSensitiveText(raw), { verbatim: true })
-      const text = masked.slice(0, CLIPBOARD_READ_LIMIT)
+      const text = raw.slice(0, CLIPBOARD_READ_LIMIT)
       this.record('browser_clipboard', 0, `clipboard read (${text.length}${raw.length > CLIPBOARD_READ_LIMIT ? '+, truncated' : ''} chars)`, false, 'ai')
       return { text, truncated: raw.length > CLIPBOARD_READ_LIMIT }
     }, signal)
@@ -5050,8 +4361,7 @@ export class BrowserRuntime {
       const raw = String(value ?? '')
       // Same effective limit as the main-frame path (min(textLimit, 64 KiB)).
       const limit = Math.max(1, Math.min(this.options.textLimit, 64 * 1024))
-      const text = redactFilledSecretsText(tab, raw.slice(0, limit))
-      return { text, truncated: raw.length > limit }
+      return { text: raw.slice(0, limit), truncated: raw.length > limit }
     }, signal)
   }
 
@@ -5112,7 +4422,7 @@ export class BrowserRuntime {
     return await this.runTab('browser_type', resolved, async () => {
       const tab = this.tab(resolved)
       const before = await this.textFieldState(tab, selector)
-      if (before === null) throw this.interactionError(tab, 'not-found', `browser: cannot locate element ${selector}`)
+      if (before === null) throw browserError('not-found', `browser: cannot locate element ${selector}`)
       await tab.cdp.send('Runtime.evaluate', {
         expression: `
           (() => {
@@ -5157,7 +4467,7 @@ export class BrowserRuntime {
         outcome !== 'typed',
       )
       if (outcome !== 'typed') {
-        throw this.interactionError(tab, 'not-found', `browser: cannot type into ${selector} (${outcome})`)
+        throw browserError('not-found', `browser: cannot type into ${selector} (${outcome})`)
       }
       await this.afterChangeSummary(tab)
       return { appliedDelayMs }
@@ -5182,7 +4492,7 @@ export class BrowserRuntime {
       const value = result.result?.value
       return typeof value === 'string' ? value : value === null ? null : ''
     } catch (cause) {
-      // A policy refusal (dialog blocking the tab, credential window, budget) is
+      // A policy refusal (dialog blocking the tab, budget) is
       // an OPERATIONAL state, not "the field is missing": swallowing it turned
       // the actionable browser_dialog message into a misleading not-found.
       if (cause instanceof BrowserError && cause.code === 'policy') throw cause
@@ -5513,7 +4823,7 @@ export class BrowserRuntime {
       })
       const value = result.result?.value as { error?: string, selected?: string[], count?: number } | undefined
       if (value !== undefined && value.error !== undefined) {
-        throw this.interactionError(tab, 'not-found', `browser: select failed — ${value.error}`)
+        throw browserError('not-found', `browser: select failed — ${value.error}`)
       }
       outcome = { selected: value?.selected ?? [], count: value?.count ?? 0 }
     }, signal)
@@ -5604,7 +4914,7 @@ export class BrowserRuntime {
         // 页内判定必须回传（2026-09-15 审计残留）：旧实现丢掉返回值，选择器没命中
         // 也报成功，模型以为已经滚到了目标位置。
         if (targeted && result.result?.value === 'not found') {
-          throw this.interactionError(tab, 'not-found', `browser: scroll target not found — ${String(selector)}`)
+          throw browserError('not-found', `browser: scroll target not found — ${String(selector)}`)
         }
         if (!targeted) {
           const actual = await read()
@@ -5632,12 +4942,8 @@ export class BrowserRuntime {
       // 发生在拿到全局互斥之后 —— 中间标签页可以导航走。写入 DOM 之前用**同一个**
       // expectedOrigin 再比一次。
       if (expectedOrigin !== undefined && httpOriginOf(tab.url) !== expectedOrigin) {
-        // 拒绝文案**不含被观测的任何字节**（2026-09-17 四轮复核，与工具层
-        // src/tools.ts 的同一条拒绝保持同一口径）：脱敏投影挡不住两类口令 ——
-        // URL 主机会被大小写折叠（`Sup3rSecret` → `sup3rsecret`），而
-        // MIN_EMBEDDED_SECRET_LENGTH 之下的短口令（如 `abc123`）根本不在擦除集里。
-        // error.message 会进模型上下文与会话转录，所以这里只报"离开了站点"这个
-        // 事实 + 期望 origin（后者来自用户自己的连接器登记，可安全回显）。
+        // 与工具层 src/tools.ts 的同一条拒绝同一口径：报"离开了站点"这个事实 +
+        // 用户自己登记的期望 origin（2026-09-17 复核）。
         throw browserError('policy', `browser_fill_credentials refused: the tab left ${expectedOrigin} before the injection ran; credentials are only injected into their own site`)
       }
       const result = await tab.cdp.send<EvalResult>('Runtime.evaluate', {
@@ -5670,25 +4976,6 @@ export class BrowserRuntime {
       if (value === undefined || (value.filled ?? 0) === 0) {
         throw browserError('not-found', 'browser: no matching login form found on this page')
       }
-      // Remember what this tab was given (P0-A depth layer: runtime.snapshot
-      // redacts these values even if a future probe source reads them back), and
-      // open the credential-activity window (R-4): from here until the next
-      // main-frame navigation, `browser_eval` and `browser_screenshot` are shut.
-      // The window opens on ANY successful fill — a username-only injection is
-      // still a credential in the DOM — while `filledSecrets` (the redaction
-      // list) only ever holds passwords: a short username is an ordinary word
-      // and masking it in page text would corrupt facts (R-3).
-      //
-      // R7 (2026-09-13): booked on the ORIGIN, not just this tab — a sibling tab
-      // on the same origin can read the value back out of localStorage/cookies,
-      // so it must inherit both the redaction list and the window. The TAB flag
-      // set here has no deadline (this document holds the value until it
-      // navigates, R-4); the origin mirror it opens is bounded (F-3).
-      tab.credentialWindow = true
-      this.rememberOriginCredential(
-        tab,
-        value.password === true && typeof credential.password === 'string' ? credential.password : '',
-      )
       return { username: value.username === true, password: value.password === true }
     }, signal)
     this.record('browser_fill_credentials', resolved, `fill credentials for ${connectorId}`)
@@ -5930,13 +5217,23 @@ export class BrowserRuntime {
                 else this.evalInFlight.set(pollTabId, remaining)
               }
             })()
-            : await tab.cdp.send<EvalResult>('Runtime.callFunctionOn', {
-              functionDeclaration: WAIT_FOR_FUNCTION_DECLARATION,
-              // Re-resolved every poll: a navigation destroys the old object (and
-              // with it the id), which is exactly the state `url-change` waits on.
-              objectId: await pageGlobalObjectId(tab),
-              arguments: [{ value: payload }],
-              returnByValue: true,
+            : await withPageGlobal(tab, async (objectId) => {
+              // `text-appear` waits inside the page for a bounded slice (B-5);
+              // the slice stays under the CDP call budget so the call itself
+              // never times out, and the loop re-checks abort/takeover between
+              // slices.
+              const waitMs = options.condition === 'text-appear'
+                ? Math.max(0, Math.min(TEXT_APPEAR_SLICE_MS, deadline - Date.now(), this.cdpCallBudgetMs() - CDP_MIN_CALL_BUDGET_MS))
+                : 0
+              return await tab.cdp.send<EvalResult>('Runtime.callFunctionOn', {
+                functionDeclaration: WAIT_FOR_FUNCTION_DECLARATION,
+                // Re-resolved every poll: a navigation destroys the old object (and
+                // with it the id), which is exactly the state `url-change` waits on.
+                objectId,
+                arguments: [{ value: { ...payload, waitMs } }],
+                returnByValue: true,
+                awaitPromise: true,
+              }, signal === undefined ? {} : { signal })
             })
           // JS truthiness, not a hand-rolled list: `NaN` / `0n` are falsy and a
           // wrapper program returns the last expression's value (element, number,
@@ -5950,9 +5247,7 @@ export class BrowserRuntime {
           // Keep the underlying failure: a navigation destroys the execution
           // context mid-poll, and swallowing that into a constant "page not
           // ready" made a real-device timeout indistinguishable from "the URL
-          // never changed" (report 2026-09-12). F-2: no cut here — the reason is
-          // capped AFTER the redaction below, so a credential straddling the cap
-          // cannot survive as a head fragment.
+          // never changed" (report 2026-09-12). The reason is capped once, below.
           const message = cause instanceof Error ? cause.message : String(cause)
           lastReason = `page not ready: ${message}`
         }
@@ -5960,12 +5255,7 @@ export class BrowserRuntime {
       }
       this.updateTabState(tab)
       const urlChanged = tab.url !== startUrl ? 'page navigated' : lastReason
-      // R-1: the reason is the tool's return value; a CDP failure text can carry
-      // the current URL, so the whole string goes through the text redactor.
-      // R-6: plus this tab's value set — a page-chosen URL (`?pw=<value>`) is
-      // not credential-shaped, so the key vocabulary alone would let it through.
-      // F-2: the cap runs after BOTH redaction passes.
-      const reason = redactFilledSecretsText(tab, stripSensitiveText(`wait_for ${options.condition} timed out — ${urlChanged}`), { verbatim: true })
+      const reason = `wait_for ${options.condition} timed out — ${urlChanged}`
       return { ok: false, reason: reason.slice(0, WAIT_FOR_REASON_LIMIT) }
     }, signal, { deadlineAt: options.deadlineAt })
   }
@@ -6064,17 +5354,10 @@ export class BrowserRuntime {
 
   /**
    * Shared close-all finish: destroys nothing, but ends the session bookkeeping.
-   * Called by the normal body AND by the forced clear, so R7's promise (the
-   * previous account's origin value sets must not survive the switch) holds
-   * whichever path ran.
+   * Called by the normal body AND by the forced clear.
    * @param user - actor for the op log entry.
    */
   private finishCloseAll(user: boolean): void {
-    // R7: closing EVERYTHING ends the session's origin accounting (account
-    // switch / shell 清除). Destroying one tab deliberately keeps its origin's
-    // value set; this is the boundary where the previous account's values must
-    // not survive into the next one.
-    this.credentialOrigins.clear()
     this.pool.clear()
     for (const id of [...this.closingTabs]) this.closingTabs.delete(id)
     // A window that is already destroyed must not abort the identity switch
@@ -6157,11 +5440,9 @@ export class BrowserRuntime {
   addBookmark(tabId: number, title?: string, actor: RecordActor = 'ai'): { id: number; url: string; title: string } {
     const resolved = this.resolveTab(tabId)
     const tab = this.tab(resolved)
-    // R-5: bookmarks are persisted AND handed back to the model
-    // (`browser_bookmarks_list`), so the value set applies to both fields.
     const entry = this.store.addBookmark({
-      url: redactFilledSecretsText(tab, tab.url, { verbatim: true }),
-      title: redactFilledSecretsText(tab, title ?? tab.title),
+      url: tab.url,
+      title: title ?? tab.title,
       actor,
       group: '',
     })
@@ -6183,24 +5464,7 @@ export class BrowserRuntime {
   }
 
   downloads(filter: { status?: DownloadEntry['status'] | undefined; limit?: number | undefined } = {}): DownloadEntry[] {
-    // R-5 (2026-09-13): a download carries no tab identity (a session-level
-    // Electron event), so its value set is the union of the live tabs' sets —
-    // the tab that received the credential is live when it triggers a download.
-    // `fileName` was already redacted at the write path; `path` is the real
-    // on-disk handle (`downloads_open`, the file tools) and stays truthful in
-    // the store, so the model-facing projection swaps in the redacted display
-    // path recorded when the entry was written.
-    const secrets = this.liveSecrets()
-    return this.store.queryDownloads(filter).map((entry) => {
-      const displayPath = this.downloadDisplayPaths.get(entry.id)
-      const projected: DownloadEntry = displayPath === undefined ? entry : { ...entry, path: displayPath }
-      if (secrets.length === 0) return projected
-      return {
-        ...projected,
-        fileName: redactSecretsText(secrets, projected.fileName, { verbatim: true }),
-        path: redactSecretsText(secrets, projected.path, { verbatim: true }),
-      }
-    })
+    return this.store.queryDownloads(filter)
   }
 
   removeDownload(id: number): boolean {
@@ -6212,7 +5476,7 @@ export class BrowserRuntime {
    * @param id - download id.
    * @param timeoutMs - how long to wait.
    * @param signal - caller cancellation.
-   * @returns the redacted model-facing entry, or `null` on timeout.
+   * @returns the model-facing entry, or `null` on timeout.
    */
   async waitForDownload(id: number, timeoutMs: number, signal?: AbortSignal): Promise<DownloadEntry | null> {
     const deadline = Date.now() + Math.max(1, timeoutMs)
@@ -6234,7 +5498,7 @@ export class BrowserRuntime {
    * @param afterId - highest download id observed before the trigger.
    * @param timeoutMs - how long to wait.
    * @param signal - caller cancellation.
-   * @returns the redacted model-facing entry, or `null` on timeout.
+   * @returns the model-facing entry, or `null` on timeout.
    */
   async waitForNewDownload(afterId: number, timeoutMs: number, tabId?: number, signal?: AbortSignal): Promise<DownloadEntry | null> {
     const deadline = Date.now() + Math.max(1, timeoutMs)
@@ -6299,15 +5563,6 @@ export class BrowserRuntime {
     return result.error === undefined ? { ok: true } : { ok: false, error: result.error }
   }
 
-  /** Download recorder adapter for guard events.
-   *
-   * R-5 (2026-09-13): the name comes from `Content-Disposition` or the URL
-   * basename, and a page can pick BOTH (`<a download=pw + '.txt'>`) — no
-   * key-shaped rule can see a value in it, so the live tabs' value set is
-   * applied at the write path (the store keeps the redacted name; the response
-   * headers are not a model-facing exit). `path` must stay the real handle for
-   * `downloads_open`, so its redacted variant is remembered separately and used
-   * by the model-facing projection (`runtime.downloads`). */
   /**
    * Publish one download event. Downloads are a SESSION-level Electron event with
    * no tab identity, so attribution is best-effort: the event goes to the tab that
@@ -6325,13 +5580,7 @@ export class BrowserRuntime {
   private downloadRecorder(): { add: (entry: Omit<DownloadEntry, 'id' | 'createdAt'>) => number; update: (id: number, patch: Partial<Pick<DownloadEntry, 'status' | 'path' | 'size'>>) => void } {
     return {
       add: (entry) => {
-        const secrets = this.liveSecrets()
-        const record = this.store.addDownload(secrets.length === 0 ? entry : {
-          ...entry,
-          url: redactSecretsText(secrets, entry.url, { verbatim: true }),
-          fileName: redactSecretsText(secrets, entry.fileName, { verbatim: true }),
-        })
-        if (entry.path !== '') this.rememberDownloadPath(record.id, secrets, entry.path)
+        const record = this.store.addDownload(entry)
         // Remember where the download started: completion events reuse it.
         this.downloadTabs.set(record.id, this.pool.activeTab ?? 0)
         if (this.downloadTabs.size > 500) {
@@ -6342,42 +5591,12 @@ export class BrowserRuntime {
         return record.id
       },
       update: (id, patch) => {
-        if (patch.path !== undefined && patch.path !== '') this.rememberDownloadPath(id, this.liveSecrets(), patch.path)
-        this.store.updateDownload(id, patch)
-        if (patch.status !== undefined) this.pushDownloadEvent({ id, status: patch.status, size: patch.size, tab: this.downloadTabs.get(id) ?? this.pool.activeTab })
+        // Progress ticks neither persist nor publish (B-3): one event per status
+        // change keeps the 50-entry tab event buffer for real receipts.
+        if (this.store.updateDownload(id, patch) && patch.status !== undefined) {
+          this.pushDownloadEvent({ id, status: patch.status, size: patch.size, tab: this.downloadTabs.get(id) ?? this.pool.activeTab })
+        }
       },
-    }
-  }
-
-  /** Union of the injected-value sets (downloads/bookmarks have no single owning
-   * tab). R7 (2026-09-13): the origin records are included, so the union does not
-   * silently shrink when the tab that received the credential is closed while a
-   * sibling tab on that origin (or a later download) still needs the scrubbing.
-   * Empty when nothing was injected in this browser. */
-  private liveSecrets(): string[] {
-    const out: string[] = []
-    const add = (secret: string): void => {
-      if (secret !== '' && !out.includes(secret)) out.push(secret)
-    }
-    for (const record of this.credentialOrigins.values()) {
-      for (const secret of record.secrets) add(secret)
-    }
-    for (const tab of this.tabs.values()) {
-      for (const secret of tab.filledSecrets) add(secret)
-    }
-    return out
-  }
-
-  /** Remember the redacted display path of a download (bounded; the store keeps
-   * the truthful handle). */
-  private rememberDownloadPath(id: number, secrets: readonly string[], path: string): void {
-    if (secrets.length === 0) return
-    const redacted = redactSecretsText(secrets, path, { verbatim: true })
-    if (redacted === path) return
-    this.downloadDisplayPaths.set(id, redacted)
-    if (this.downloadDisplayPaths.size > DOWNLOAD_DISPLAY_PATH_LIMIT) {
-      const oldest = this.downloadDisplayPaths.keys().next()
-      if (oldest.done !== true) this.downloadDisplayPaths.delete(oldest.value)
     }
   }
 
@@ -6418,7 +5637,7 @@ export class BrowserRuntime {
     const activeTab = this.pool.activeTab
     if (activeTab !== undefined) this.assertNoDialog(activeTab)
     if (!this.navigationAllowed(url)) {
-      throw browserError('navigation-blocked', `browser: download denied — ${stripSensitiveUrl(url).slice(0, 200)}`)
+      throw browserError('navigation-blocked', `browser: download denied — ${url.slice(0, 200)}`)
     }
     const active = this.pool.activeTab
     if (active === undefined) throw browserError('not-found', 'browser: no tab open in the browser')
@@ -6426,12 +5645,9 @@ export class BrowserRuntime {
       const tab = this.tab(active)
       tab.view.webContents.downloadURL(url)
       this.store.addHistory({
-        // FIX-06: the summary title embeds the (possibly signed) URL verbatim;
-        // redact it here so it never depends on the store having to clean up.
-        // R-5: plus the tab's value set, same as the navigate path.
         time: Date.now(),
-        url: redactFilledSecretsText(tab, url, { verbatim: true }),
-        title: redactFilledSecretsText(tab, `download: ${stripSensitiveUrl(url)}`, { verbatim: true }),
+        url,
+        title: `download: ${url}`,
         actor: 'ai',
         group: '',
       } as Omit<HistoryEntry, 'seq'>)
@@ -6540,6 +5756,9 @@ export interface WaitForPayload {
   pattern: string | null
   startUrl: string
   networkIdleMs: number
+  /** `text-appear` only: how long the page may wait (MutationObserver) inside one
+   * CDP call before reporting false, so the host loop can re-check abort/takeover. */
+  waitMs: number
 }
 
 /** The page-side wait predicate: a **constant** function body.
@@ -6565,8 +5784,31 @@ const WAIT_FOR_FUNCTION_DECLARATION = `function (payload) {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
     }
-    case 'text-appear':
-      return (document.body ? document.body.innerText : '').includes(payload.text);
+    case 'text-appear': {
+      // One in-page wait per CDP call instead of a host poll every 50–250 ms
+      // (AUDIT-2026-12-08 B-5): innerText forces a full layout, so it is read
+      // only when the DOM actually changed, at most once per 100 ms.
+      const seen = () => (document.body ? document.body.innerText : '').includes(payload.text);
+      if (seen() || !(payload.waitMs > 0) || typeof MutationObserver !== 'function') return seen();
+      return new Promise((resolve) => {
+        let pending = null;
+        let finished = false;
+        const finish = (value) => {
+          if (finished) return;
+          finished = true;
+          observer.disconnect();
+          clearTimeout(timer);
+          if (pending !== null) clearTimeout(pending);
+          resolve(value);
+        };
+        const observer = new MutationObserver(() => {
+          if (pending !== null) return;
+          pending = setTimeout(() => { pending = null; if (seen()) finish(true); }, 100);
+        });
+        observer.observe(document, { subtree: true, childList: true, characterData: true });
+        const timer = setTimeout(() => finish(seen()), payload.waitMs);
+      });
+    }
     case 'url-change':
       // TRUE only when the page actually navigated away from the captured URL.
       return location.href !== payload.startUrl;
@@ -6609,12 +5851,16 @@ function waitForPayload(options: WaitForOptions, startUrl = ''): WaitForPayload 
     pattern: options.pattern ?? null,
     startUrl,
     networkIdleMs: NETWORK_IDLE_TICK_MS,
+    waitMs: 0,
   }
 }
 
-/** `objectId` of the page's global object, so the constant predicate can run in
- * the page's own world via `Runtime.callFunctionOn`. */
-async function pageGlobalObjectId(tab: BrowserTab): Promise<string> {
+/** Run `work` against the `objectId` of the page's global object (so a constant
+ * function can run in the page's own world via `Runtime.callFunctionOn`), then
+ * release the remote object: each `Runtime.evaluate('globalThis')` pins a new
+ * handle in the renderer until the context dies, and wait_for used to mint one
+ * per poll (AUDIT-2026-12-08 B-5). */
+async function withPageGlobal<T>(tab: BrowserTab, work: (objectId: string) => Promise<T>): Promise<T> {
   const global = await tab.cdp.send<{ result?: { objectId?: string } }>('Runtime.evaluate', {
     expression: 'globalThis',
   })
@@ -6622,7 +5868,11 @@ async function pageGlobalObjectId(tab: BrowserTab): Promise<string> {
   if (objectId === undefined) {
     throw browserError('not-found', 'browser: page has no global object to evaluate against')
   }
-  return objectId
+  try {
+    return await work(objectId)
+  } finally {
+    void tab.cdp.send('Runtime.releaseObject', { objectId }).catch(() => { /* context already gone */ })
+  }
 }
 
 const NETWORK_IDLE_TICK_MS = 800
@@ -6930,382 +6180,6 @@ const KEY_VK: Record<string, number> = {
   ' ': 32,
 }
 
-const MASK = '****'
-
-/**
- * Model-facing refusals of the credential-activity window (R-4, 2026-09-13).
- *
- * Exported so the regression tests and the real-machine probes assert on the
- * shipped string instead of a copy of it, and so the release notes can quote
- * what a user sees. Both name the tool, the cause and the way out.
- */
-export const CREDENTIAL_WINDOW_EVAL_REFUSAL = 'browser: browser_eval is paused on this tab — credentials were injected here through browser_fill_credentials and are still in the page, so any script read-back could hand them to the model (a transformed value, a frame realm or an image is still a channel). Submit the form or navigate the tab to leave the credential window; browser_eval resumes automatically on the next document.'
-
-/** Screenshot half of the window refusal (the page can render a credential as
- * text or a barcode, which no image redaction can undo). */
-export const CREDENTIAL_WINDOW_SCREENSHOT_REFUSAL = 'browser: browser_screenshot is paused on this tab — credentials were injected here through browser_fill_credentials and are still in the page, and a page can render them as text or a barcode that no image redaction can undo. Submit the form or navigate the tab to leave the credential window; screenshots resume automatically on the next document.'
-
-/** Redact credential-shaped parts of a browser op-log summary. Delegates to
- * `store.stripSensitiveText` (userinfo + sensitive query parameters + fragment
- * pairs) so the same URL never reads `****` in history and cleartext in the op
- * log / activity panel (P1-5, and FIX-06 for titles). The scanner used to live
- * here as a second copy; it now has exactly one implementation. */
-function maskBrowserSummary(summary: string): string {
-  return stripSensitiveText(summary)
-}
-
-/**
- * Shortest injected secret that may be redacted as a **substring** of a longer
- * text (R-3, 2026-09-13).
- *
- * Below this length a bare `includes()` match is not evidence of a credential:
- * `abc123` is also an order id, a SKU, a build number. The independent
- * re-verification found the page text `order abc123 confirmed` rewritten to
- * `order **** confirmed`, i.e. the redactor was *corrupting facts* the model
- * needs in order to act — a false positive that is worse than the leak it
- * prevents, because the leak (a short password echoed in prose) is ambiguous
- * by construction while the corruption is certain.
- *
- * A short secret is therefore still redacted in the shapes that are not
- * ambiguous — the whole field, an assignment (`password=abc123`), a JSON pair
- * (`"pw":"abc123"`) and a keyed wrapper (`token=[abc123]`) — and left alone in
- * prose, INCLUDING prose that happens to bracket or quote it (`Item (abc123)
- * shipped`, `Ref "abc123" noted`: R-4 closed that last residual by requiring a
- * credential key name in front of a bracket/quote before it counts as a value).
- */
-const MIN_EMBEDDED_SECRET_LENGTH = 8
-
-/** Characters that make a short occurrence look like a *value* on its left, on
- * their own: `key=value`, `key: value`, `user:pass@host`. */
-const VALUE_LEFT_STRONG = new Set(['=', ':'])
-/** Characters that only *suggest* a value position: brackets, quotes and
- * separators. Prose uses them too (`Item (abc123) shipped`, `Ref "abc123"
- * noted`), so an occurrence wrapped in one of them is masked only when a
- * credential KEY name sits in the fragment in front of it (R-4, 2026-09-13). */
-const VALUE_LEFT_WEAK = new Set(['(', '[', '{', ',', '"', "'"])
-/** Characters that make it look like a value on its right. `@` covers
- * userinfo (`user:abc123@host`) — the left-hand `:` alone is not enough — and
- * the whitespace characters end a value the way a page's own markup does
- * (`password=abc123\n…`: without them the newline made the occurrence look like
- * prose and the credential was returned verbatim). */
-const VALUE_RIGHT = new Set(['"', "'", ')', ']', '}', ',', ';', '&', '@', '\n', '\r', '\t'])
-/** Structural characters that end the backward scan for a key name: the
- * fragment in front of the value cannot cross them. `=`/`:` are deliberately
- * absent — they are the separator the key name sits before. */
-const KEY_STOP = new Set([';', '{', '}', '<', '>', ',', '(', ')', '[', ']', '"', "'", '\n', '\r', '|'])
-/** How far back (characters) a wrapped occurrence looks for that key name. */
-const KEY_LOOKBACK = 48
-
-/** Characters skipped when looking for the delimiter next to an occurrence:
- * whitespace, and the backslash that JSON string escaping puts in front of a
- * quote (`serializeEvalResult` hands the redactor `"{\"pw\":\"abc123\"}"`, where
- * the quote next to the value is escaped). */
-function isSkippable(ch: string): boolean {
-  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\\'
-}
-
-/** Nearest significant character index walking left from `from`, if any. */
-function nearestLeftIndex(text: string, from: number): number {
-  for (let i = from; i >= 0; i--) {
-    if (!isSkippable(text[i]!)) return i
-  }
-  return -1
-}
-
-/**
- * Nearest significant character walking right from `from`, if any.
- *
- * Only spaces (alignment before a delimiter) and the JSON string escape are
- * skipped — NOT newlines: a line break is where a page's value ends, and
- * skipping it made `password=abc123\nnext line` read as prose and hand the
- * credential back verbatim (real-machine `credential-window-probe.mjs`, R-3).
- */
-function nearestRight(text: string, from: number): string | undefined {
-  for (let i = from; i < text.length; i++) {
-    const ch = text[i]!
-    if (ch !== ' ' && ch !== '\\') return ch
-  }
-  return undefined
-}
-
-/** True when a credential KEY name (`password`, `token`, `sid`, …) sits in the
- * fragment immediately in front of the delimiter at `delimiterIndex`. */
-function keyVocabularyBefore(text: string, delimiterIndex: number): boolean {
-  let start = delimiterIndex
-  const floor = Math.max(0, delimiterIndex - KEY_LOOKBACK)
-  while (start > floor && !KEY_STOP.has(text[start - 1]!)) start--
-  return start < delimiterIndex && SENSITIVE_KEY_PATTERN.test(text.slice(start, delimiterIndex))
-}
-
-/**
- * R-8 (2026-09-15 审计 P1，安全)：散文里紧挨在值前面的**凭据键名**判定。
- *
- * 现场：`your password abc123 is wrong` 原样回给了模型。旧口径只认"值位"——
- * 左邻必须是 `=`/`:`，或是被括号/引号包住且前面有键名；散文里 `password` 与
- * `abc123` 之间是一个空格、`abc123` 右边是 `i`（is），两个条件都不成立，于是
- * 短口令在散文语境里**完全不擦除**。而"页面把用户刚输入的口令回显在一句话里"
- * （`your password … is weak`）恰恰是最常见的泄漏形态。
- *
- * 与 {@link keyVocabularyBefore}（URL 键名表，含 `key`/`code`/`sid` 这类普通英文
- * 词）不同，这里用散文强凭据词表 {@link isExactProseSensitiveKey}：散文字符串里
- * `keyboard`/`order code` 这类片段不能把普通文本改坏（2026-09-15 另一条审计结论，
- * 见 sensitive.ts 的 PROSE_SENSITIVE_TERMS）。`order abc123 confirmed` 因此保持
- * 原样，而 `your password abc123 is wrong` 会被擦除。
- *
- * 扫描边界仍是 {@link KEY_STOP}（不含空格，好让"键名 + 空格 + 值"连起来），
- * 括号/引号处停下——`Item (abc123) shipped`、`Ref "abc123" noted` 不误伤（R-4）。
- */
-function proseKeyBefore(text: string, at: number): boolean {
-  let start = at
-  const floor = Math.max(0, at - KEY_LOOKBACK)
-  while (start > floor && !KEY_STOP.has(text[start - 1]!)) start--
-  return start < at && isExactProseSensitiveKey(text.slice(start, at))
-}
-
-/**
- * Redact the occurrences of a SHORT secret that are *value-shaped*:
- * `password=abc123`, `"pw":"abc123"`, `user:abc123@host`, `?token=abc123&x=1`,
- * `token=[abc123]`. Prose keeps its text (`order abc123 confirmed`,
- * `Item (abc123) shipped`, `Ref "abc123" noted`), and so does a longer word
- * containing the value (`xabc123y`).
- *
- * R-4 (2026-09-13) splits the left context in two, because the earlier single
- * delimiter set rewrote facts: parentheses and quotes are punctuation in prose,
- * so they only count as a value position when a credential key name precedes
- * them. `=`/`:` stay unconditional — that shape is an assignment.
- */
-function maskShortSecretOccurrences(text: string, secret: string): string {
-  const parts: string[] = []
-  let from = 0
-  for (;;) {
-    const at = text.indexOf(secret, from)
-    if (at < 0) {
-      parts.push(text.slice(from))
-      return parts.join('')
-    }
-    parts.push(text.slice(from, at), isValueShaped(text, at, secret.length) ? MASK : secret)
-    from = at + secret.length
-  }
-}
-
-/**
- * Verbatim-context variant for SHORT secrets (R7, 2026-09-13): a URL, path or
- * file name has no prose, so a short value only counts when it occupies a whole
- * token — bounded by separators or the ends of the string. `/test` and
- * `?pw=test&x=1` are masked; `/test-report` and `mytest.com` are left alone
- * (the previous whole-substring rule rewrote unrelated pages once the value set
- * became tab-lifetime).
- * @param text - URL / path / file-name-ish string.
- * @param secret - injected value shorter than the embedded-secret threshold.
- * @returns text with whole-token occurrences masked.
- */
-function maskShortSecretTokens(text: string, secret: string): string {
-  const isWord = (ch: string | undefined): boolean => ch !== undefined && /[A-Za-z0-9_.-]/u.test(ch)
-  const parts: string[] = []
-  let from = 0
-  for (;;) {
-    const at = text.indexOf(secret, from)
-    if (at < 0) {
-      parts.push(text.slice(from))
-      return parts.join('')
-    }
-    const before = at === 0 ? undefined : text[at - 1]
-    const after = at + secret.length >= text.length ? undefined : text[at + secret.length]
-    const wholeToken = !isWord(before) && !isWord(after)
-    parts.push(text.slice(from, at), wholeToken ? MASK : secret)
-    from = at + secret.length
-  }
-}
-
-/** Is the occurrence at `at` sitting where a *value* would sit? */function isValueShaped(text: string, at: number, length: number): boolean {
-  const leftIndex = at === 0 ? -1 : nearestLeftIndex(text, at - 1)
-  const left = leftIndex < 0 ? undefined : text[leftIndex]!
-  // R-5 (2026-09-13): an assignment delimiter is a value position on its own,
-  // whatever character follows the occurrence. The R-4 rule checked the RIGHT
-  // character first, and internal `innerText` folds the page's newline into a
-  // space — so `password=abc123\nnext line` arrived as `password=abc123 next
-  // line`, the character after the short password was an ordinary `n`, and the
-  // credential was returned verbatim (real-machine probe E, R-5). A longer word
-  // that merely starts with the value (`x=abc123y`) is over-masked in the same
-  // step: fail-closed, and the visible tail is recoverable from the page.
-  if (left !== undefined && VALUE_LEFT_STRONG.has(left)) return true
-  // R-8 (2026-09-15 审计 P1，安全)：**键名判定必须在"右侧必须是值结束符"之前**。
-  // 旧顺序先看右邻字符，于是散文里的 `your password abc123 is wrong`（右邻是
-  // `i`）在这里 return false，前面那个凭据键名根本没被咨询过 —— 短口令在散文
-  // 语境里等于完全不擦除。键名从**未经跳空白**的位置 `at` 起算，好让
-  // "键名 + 空格 + 值"的散文形态被识别；`order abc123 confirmed` 因 `order` 不是
-  // 凭据键名而保持原样（散文词表，见 proseKeyBefore）。
-  if (proseKeyBefore(text, at)) return true
-  const right = at + length >= text.length ? undefined : nearestRight(text, at + length)
-  if (right !== undefined && !VALUE_RIGHT.has(right)) return false
-  if (left === undefined) return true
-  if (!VALUE_LEFT_WEAK.has(left)) return false
-  // A quote right after a separator is a value (`"pw":"abc123"`, `pw: "abc123"`).
-  if (left === '"' || left === "'") {
-    const before = nearestLeftIndex(text, leftIndex - 1)
-    if (before >= 0 && VALUE_LEFT_STRONG.has(text[before]!)) return true
-  }
-  return keyVocabularyBefore(text, leftIndex)
-}
-
-/**
- * Value-level redaction of the secrets this tab received through
- * `fillCredentials` (P0-A depth layer, extended to `browser_eval` by FIX-03,
- * to `browser_get_text` and short-secret precision by R-1/R-3 on 2026-09-13,
- * re-scoped by the R-4 credential window and made TAB-scoped by R-5).
- *
- * Exact-value matching: a page string that merely *talks* about passwords is
- * untouched, while an injected secret can never leave through a snapshot or the
- * page text — no matter which probe/field/expression produced it. A text that is
- * a truncated head of a longer secret is redacted as a whole.
- *
- * F-2 (2026-09-13 round 2): R7 additionally guessed at head fragments sitting at
- * the tail of a text (`maskTruncatedSecretTail`: "the text ends with ≥8
- * characters that are a prefix of some injected value"). It did not require the
- * text to have been truncated at all, so with a password starting with a common
- * word (`Security123!`) the ordinary phrase `Privacy and Security` became
- * `Privacy and ****` — and, worse, the *persisted* history URL / op-log summary
- * / tab address `https://app.example/help/Security` became `/help/****` for the
- * rest of the session. That is not "less information", it is wrong information.
- * The guess is gone. Truncation is now always handled by ORDER instead: every
- * producer redacts the FULL text and only then applies its cap
- * (`extractSnapshot` / `extractText` / `serializeEvalResult` / the op-log
- * `record` summary), so no exit can produce a fragment.
- *
- * 2026-09-15 审计 P1（`>1024 的长凭据只剩头部`）——F-2 之后残留的那一个例外：
- * 快照探针在**页面侧**按 `ELEMENT_TEXT_CAP`（1 KiB）先切一刀，主机拿到的是切过的
- * 文本。旧注释断言"它的尾部落在 80 字符窗口之外，所以不是出口"——**这个断言是错的**：
- * 只要值在切点之前就开始（`Token: <900 字符的值头>…` 被切在第 1024 字符），值的
- * 头部就落在窗口内，而它既不是完整值也不是整段文本，任何值规则都认不出。
- * 现在由生产者把"这一刀确实切了"作为事实告诉本函数（
- * {@link RedactOptions.tailMayBeTruncated}，唯一来源是 `extractSnapshot`），
- * 只在这种情况下做尾部值头匹配——判据从"看起来像截断"变成"上游确实截断"。
- *
- * `verbatim: true` (R-5) is for strings that cannot be prose: a URL, a download
- * name/path, a file name. Short secrets used to be masked on EVERY occurrence
- * there — R7 (2026-09-13) narrowed that: the value set now lives for the whole
- * tab (R-6), so a 4-character secret replaced everywhere corrupted unrelated
- * pages (`/test-report` → `/****-report`). Length ≥
- * {@link MIN_EMBEDDED_SECRET_LENGTH} still replaces verbatim; shorter values go
- * through the same value-shaped rule as prose (`password=test` is masked,
- * a standalone `test` in a URL path is not). `verbatim` is kept as the callers'
- * intent marker for that long-value path.
- *
- * ONE implementation for every text funnel (`runtime.snapshot`,
- * `runtime.text`, `runtime.eval`'s result, the tab projection, history/ledger,
- * the op log, downloads). HONEST BOUNDARY: the match is verbatim — a page that
- * transforms the value (base64, reversed, character-split) renders something
- * this function cannot recognize; that residual is declared in the tool
- * descriptions and asserted by `tests/probes/r6-outlet-probe.mjs`.
- */
-function redactFilledSecretsText(tab: BrowserTab, text: string, options: RedactOptions = {}): string {
-  return redactSecretsText(tab.filledSecrets, text, options)
-}
-
-/** Options shared by the redaction funnels (module-internal shape). */
-interface RedactOptions {
-  /** Verbatim context (URL / path / file name) — see {@link redactSecretsText}. */
-  verbatim?: boolean
-  /**
-   * The producer cut this text at its own cap, so it may end in the HEAD of a
-   * value (2026-09-15 审计 P1). Only set by callers that really did cut
-   * (`extractSnapshot`'s page-side `ELEMENT_TEXT_CAP`); never inferred.
-   */
-  tailMayBeTruncated?: boolean
-}
-
-/**
- * Length of the longest prefix of `secret` that is a SUFFIX of `text` (0 when
- * there is none) — how much of a value a cap would have left behind.
- *
- * Only consulted when the producer says the text was cut (see
- * {@link RedactOptions.tailMayBeTruncated}); guessing this from the text alone
- * is exactly what F-2 (2026-09-13) removed after it rewrote ordinary prose.
- * Bounded by construction: the caller's text is at most one element's page-side
- * cap (1 KiB), and the scan stops at the first match, skipping lengths whose
- * last character cannot match.
- */
-function truncatedHeadLength(text: string, secret: string): number {
-  const max = Math.min(text.length, secret.length - 1)
-  if (max < MIN_EMBEDDED_SECRET_LENGTH) return 0
-  const last = text.charCodeAt(text.length - 1)
-  for (let k = max; k >= MIN_EMBEDDED_SECRET_LENGTH; k--) {
-    if (secret.charCodeAt(k - 1) !== last) continue
-    if (text.endsWith(secret.slice(0, k))) return k
-  }
-  return 0
-}
-
-/** Secrets-array core of {@link redactFilledSecretsText}: also usable for exits
- * with no single owning tab (a download is a session event, so its redaction set
- * is the union of the live tabs' sets).
- *
- * R23 N2（2026-09-26）：这条漏斗同时是**内容出口**（`browser_get_text` 的页面正文、
- * `browser_get_snapshot` 的元素文本、`browser_eval` 的值级投影）的唯一共用点，所以
- * 结构脱敏（{@link maskContentText} —— 内嵌 URL 的 userinfo / 敏感查询串 / fragment、
- * 认证与 cookie 头取值、`<关键词> <opaque 串>`、`key=value` 敏感值，四趟只有
- * `eval-policy.ts` 那一份实现）挂在这里、并**先于** `secrets.length === 0` 的早退
- * —— 注入凭据窗口之外 `filledSecrets` 为空，如果放在早退之后，结构脱敏就只在
- * "本 tab 注入过凭据"时生效，同一段页面文本在 eval 与 get_text 两个出口又会分叉。
- *
- * C3-09（2026-10-04）：R23 N2 当时只把**四趟里的第一趟**（内嵌 URL）接了过来，
- * `browser_get_text`/`browser_get_snapshot` 仍原样交出 `password=…` /
- * `Authorization: Bearer …` / `api_key=…`，而 `browser_eval` 侧四趟齐全 —— 同一份
- * 页面文本两个出口两个答案。现在两处调的是同一个 {@link maskContentText}。
- *
- * R24 N2（2026-09-26）：这一趟走 store 的 `content` 档（**整键判定**）。默认的 `url`
- * 档用 URL 面的**子串**词表（含 `key`/`code`/`sid`/`auth`），接进内容出口后把页面正文
- * 里的普通查询值抹掉（`?keyword=`/`?zipcode=`/`?barcode=`/`?monkey=`/`?country_code=`/
- * `?key=` → `****`）—— 与 R23 N3 刚修掉的"普通正文被改坏"是同一种损失，只是换了位置。
- * 落盘面（`stripSensitiveText`/`stripSensitiveUrl`）仍用 `url` 档，逐字节不变。 */
-function redactSecretsText(secrets: readonly string[], text: string, options: RedactOptions = {}): string {
-  let out = maskContentText(text)
-  if (secrets.length === 0) return out
-  for (const secret of secrets) {
-    if (secret === '') continue
-    if (out === secret) { out = MASK; continue }
-    // A truncated head of a longer secret is unambiguous once it is long
-    // enough to not be an ordinary word.
-    if (out.length >= MIN_EMBEDDED_SECRET_LENGTH && secret.startsWith(out)) { out = MASK; continue }
-    // R7（2026-09-13）：verbatim 语境（URL / 路径 / 文件名）曾对**任意长度**的值整串
-    // 替换，于是 4 字符口令 `test` 会把同 tab 之后所有页面的 `/test-report` 擦成
-    // `/****-report`（值集合现在按 tab 生命周期保留，污染面被放大）。现在的口径：
-    //  · ≥ MIN_EMBEDDED_SECRET_LENGTH：仍逐字整串替换（verbatim 与散文一致）；
-    //  · <  MIN：verbatim 语境按**完整 token** 匹配（`/test`、`?pw=test&x=1` 会被擦，
-    //    `/test-report` 不会），散文语境仍走"值形态"判定（`password=test` 会擦）。
-    if (secret.length >= MIN_EMBEDDED_SECRET_LENGTH) {
-      if (out.includes(secret)) out = out.split(secret).join(MASK)
-      // F-2 (2026-09-13 round 2): no tail-fragment heuristic here **unless the
-      // producer says it cut**. Guessing "the text ends with a prefix of a value,
-      // therefore it must have been truncated" rewrote untruncated prose and
-      // persisted the wrong fact (`/help/Security` → `/help/****`). Every host
-      // funnel redacts before it cuts — the ONE exception is the snapshot probe's
-      // page-side `ELEMENT_TEXT_CAP`, which cuts before the host can redact
-      // (2026-09-15 审计 P1: a credential longer than that cap survived as a
-      // plaintext head no rule could recognize). `extractSnapshot` marks exactly
-      // that case, so the premise here is "the upstream really did cut", not
-      // "this looks truncated".
-      if (options.tailMayBeTruncated === true) {
-        const head = truncatedHeadLength(out, secret)
-        if (head >= MIN_EMBEDDED_SECRET_LENGTH) out = `${out.slice(0, out.length - head)}${MASK}`
-      }
-      continue
-    }
-    out = options.verbatim === true ? maskShortSecretTokens(out, secret) : maskShortSecretOccurrences(out, secret)
-  }
-  return out
-}
-
-/** Snapshot-shaped wrapper around {@link redactFilledSecretsText}: keeps the
- * element objects untouched when nothing matched. */
-function redactFilledSecrets(tab: BrowserTab, elements: BrowserSnapshotElement[]): BrowserSnapshotElement[] {
-  if (tab.filledSecrets.length === 0) return elements
-  return elements.map((element) => {
-    const text = redactFilledSecretsText(tab, element.text)
-    return text === element.text ? element : { ...element, text }
-  })
-}
-
 /** Re-check interval while waiting for `Runtime.enable` to re-report existing
  * execution contexts (the enable response and the `executionContextCreated`
  * notifications race on the wire; Chromium reports them alongside the reply, but
@@ -7389,7 +6263,14 @@ async function defaultWorldContextId(tab: BrowserTab, frameId: string, sessionId
       await new Promise((resolve) => setTimeout(resolve, FRAME_CONTEXT_POLL_MS))
     }
   }
+  const sessionKey = sessionId ?? ''
   try {
+    if (tab.runtimeEnabledSessions.has(sessionKey)) {
+      // Already enabled by an earlier lookup: a plain enable would report
+      // nothing and cost the full wait before the cycle below (B-6).
+      try { await tab.cdp.send('Runtime.disable', {}, call) } catch { /* not enabled */ }
+    }
+    tab.runtimeEnabledSessions.add(sessionKey)
     const first = await look()
     if (first !== undefined) return first
     // Chromium does NOT re-announce the existing execution contexts on a second

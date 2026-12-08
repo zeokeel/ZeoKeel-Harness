@@ -502,23 +502,6 @@ describe('2026-09-15 P2：get_text 的 truncated 由提取侧给出（不是工�
     expect(out.text.length >= 64 * 1024).toBe(true)
   })
 
-  it('原始文本未超限、投影后超限 ⇒ truncated=true（第二分支隔离）', async () => {
-    // Raw length stays below the limit; only the projection inflates it.
-    const out = await extractTextWithMeta(sendWith('a'.repeat(100)), undefined, 200, (text) => text + 'x'.repeat(500))
-    expect(out.total).toBe(100)
-    expect(out.text).toHaveLength(200)
-    expect(out.truncated).toBe(true)
-  })
-
-  it('投影（脱敏）之后仍然超长 ⇒ truncated=true', async () => {
-    const secret = 'S3cr3tPass-xyz'
-    const raw = 'x'.repeat(64 * 1024 - 4) + secret
-    const out = await extractTextWithMeta(sendWith(raw), undefined, 64 * 1024, (text) => text.split(secret).join('****'))
-    expect(out.text).toHaveLength(64 * 1024)
-    expect(out.truncated).toBe(true)
-    expect(out.text.endsWith('****')).toBe(true)
-  })
-
   it('短文本不报截断（也不受元素级 80 字符窗口影响）', async () => {
     const out = await extractTextWithMeta(sendWith('hello'), undefined, 64 * 1024)
     expect(out).toEqual({ text: 'hello', truncated: false, total: 5 })

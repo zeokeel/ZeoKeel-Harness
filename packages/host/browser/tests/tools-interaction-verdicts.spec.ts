@@ -330,39 +330,6 @@ describe('2026-09-15 P2：browser_press / browser_scroll 不得静默成功', ()
 
 // ------------------------------------------- P2: truncated / 快照盲区
 
-describe('locator ambiguity must not leak injected credentials（batch3 P1-2）', () => {
-  it('candidate text goes through the tab value redactor before the error message', async () => {
-    const SECRET = 'S3cr3tPass-xyz'
-    const harness = track(makeHarness({}, async () => ({ username: 'alice', password: SECRET })))
-    await harness.runtime.open('https://login.example/form')
-    const view = harness.adapter.lastView()
-    view.transport.handler = (method, params) => {
-      if (method !== 'Runtime.evaluate') return {}
-      const expression = String(params?.['expression'] ?? '')
-      if (expression.includes('passField') || expression.includes('password')) {
-        return { result: { value: { filled: 2, username: true, password: true } } }
-      }
-      if (expression.includes('matched.length')) {
-        return {
-          result: {
-            value: JSON.stringify({
-              count: 2,
-              selector: null,
-              candidates: [`button ${SECRET}`, `button ${SECRET}-2`],
-            }),
-          },
-        }
-      }
-      return { result: { value: '' } }
-    }
-    await harness.runtime.fillCredentials(1, 'connector-x')
-    const error = await harness.call('browser_click', { target: 'role=button' }).catch((cause: unknown) => cause as Error)
-    expect(error).toBeInstanceOf(Error)
-    expect(String((error as Error).message)).not.toContain(SECRET)
-    expect(String((error as Error).message)).toContain('matched 2 elements')
-  })
-})
-
 describe('expect receipts（2026-10-23 C2）', () => {
   it('a popup caused by the action lands in the receipt (armed before the action)', async () => {
     const harness = track(makeHarness())
@@ -905,10 +872,7 @@ describe('2026-09-15 P2：browser_fill_credentials 的站点绑定', () => {
     await expect(harness.call('browser_fill_credentials', { connectorId: 'corp' })).resolves.toEqual({ username: true, password: true })
   })
 
-  it('口令是主机名的子串 ⇒ 同一 origin 的第二次注入仍然通过（闸门必须看原始 URL，2026-09-17 S02-01）', async () => {
-    // 口令 ≥8 字符且逐字落在 origin 里：注入后 tabState() 的脱敏投影会把主机段
-    // 改写成 `https://****….example`。站点闸门若拿这份显示投影算 origin，同一
-    // origin 上的第二次注入会被"站点不符"永久误拒，并回显一个不存在的主机。
+  it('同一 origin 上的第二次注入照常通过（闸门按 tab.url 的原始 origin 判定，2026-09-17 S02-01）', async () => {
     const origin = 'https://glitchtip.corp.example'
     const password = 'glitchtip'
     const resolver = (async (id: string) => (id === 'corp' ? { username: 'alice', password } : null)) as CredentialResolverLike
@@ -918,11 +882,8 @@ describe('2026-09-15 P2：browser_fill_credentials 的站点绑定', () => {
     harness.adapter.lastView().transport.handler = fillHandler
 
     await expect(harness.call('browser_fill_credentials', { connectorId: 'corp' })).resolves.toEqual({ username: true, password: true })
-    // 前提断言（防假绿）：投影确实被擦除了，否则这条用例根本没走到那条路径。
-    expect(harness.runtime.tabState(1).url).toContain('****')
-    expect(harness.runtime.tabState(1).url).not.toContain(password)
-
-    // 授权判定读原始 URL ⇒ 第二次注入照常成功。
+    // 2026-12-08 起投影是原样 URL（不再脱敏）。
+    expect(harness.runtime.tabState(1).url).toBe(`${origin}/signin`)
     await expect(harness.call('browser_fill_credentials', { connectorId: 'corp' })).resolves.toEqual({ username: true, password: true })
   })
 
@@ -947,7 +908,7 @@ describe('2026-09-15 P2：browser_fill_credentials 的站点绑定', () => {
       harness.adapter.lastView().transport.handler = fillHandler
       await expect(harness.call('browser_fill_credentials', { connectorId: 'corp' })).resolves.toEqual({ username: true, password: true })
 
-      // 页面把口令拼进新主机名后导航走（同 tab 继承 filledSecrets 的替换集）。
+      // 页面把口令拼进新主机名后导航走。
       // 主机名走 URL 规范化的**小写形态**（Chromium 的 did-navigate/getURL 报的就是
       // 这个形态；夹具的 navigate 不做规范化，这里显式喂规范化后的值）。
       await harness.runtime.navigate(1, `https://${password.toLowerCase()}.evil.example/popup`)
@@ -1117,113 +1078,6 @@ describe('2026-09-15 P2：browser_wait_for 的实际生效上限写进描述', (
 })
 
 // ------------------------------------------- P1: 短凭据在散文里也要擦除
-
-describe('2026-09-15 P1：短凭据的散文擦除（模型面文本出口）', () => {
-  const SHORT = 'abc123'
-
-  /** 注入一次短口令：fillCredentials 的页内脚本由桩确认，之后改写文本桩。 */
-  async function injectShortPassword(harness: Harness): Promise<void> {
-    const view = harness.adapter.lastView()
-    view.transport.handler = (method, params) => {
-      if (method !== 'Runtime.evaluate') return {}
-      return String(params?.['expression'] ?? '').includes('passField')
-        ? { result: { value: { filled: 2, username: true, password: true } } }
-        : {}
-    }
-    await harness.call('browser_fill_credentials', { connectorId: 'corp' })
-  }
-
-  /** 站点绑定（BUG-03）之后，注入前必须能解析出连接器自己的 origin。 */
-  function boundResolver(): CredentialResolverLike {
-    const resolver = (async () => ({ username: 'alice', password: SHORT })) as unknown as CredentialResolverLike
-    resolver.originOf = async () => 'https://login.example'
-    return resolver
-  }
-
-  function textStub(harness: Harness, text: string): void {
-    harness.adapter.lastView().transport.handler = (method, params) => {
-      if (method !== 'Runtime.evaluate') return {}
-      return String(params?.['expression'] ?? '').includes('innerText') ? { result: { value: text } } : {}
-    }
-  }
-
-  it('散文里紧跟凭据键名的短口令被擦除（审计实测：your password abc123 is wrong）', async () => {
-    const resolver = boundResolver()
-    const harness = track(makeHarness({}, resolver))
-    await harness.runtime.open('https://login.example/form')
-    await injectShortPassword(harness)
-
-    textStub(harness, `your password ${SHORT} is wrong`)
-    const value = await harness.call('browser_get_text', {}) as { text: string }
-    expect(value.text).toBe('your password **** is wrong')
-  })
-
-  it('非凭据键名的散文不误伤（order abc123 confirmed 逐字节不变）', async () => {
-    const resolver = boundResolver()
-    const harness = track(makeHarness({}, resolver))
-    await harness.runtime.open('https://login.example/form')
-    await injectShortPassword(harness)
-
-    for (const prose of [
-      `order ${SHORT} confirmed`,
-      `Item (${SHORT}) shipped`,
-      `Ref "${SHORT}" noted`,
-      `${SHORT} is weak`,
-      `keyboard ${SHORT} layout`,
-    ]) {
-      textStub(harness, prose)
-      const value = await harness.call('browser_get_text', {}) as { text: string }
-      expect(value.text, prose).toBe(prose)
-    }
-  })
-
-  it('值位形态照旧擦除（= / : / 键名+括号 / 换行结尾）', async () => {
-    const resolver = boundResolver()
-    const harness = track(makeHarness({}, resolver))
-    await harness.runtime.open('https://login.example/form')
-    await injectShortPassword(harness)
-
-    for (const [input, expected] of [
-      [`pw=${SHORT}`, 'pw=****'],
-      [`user:${SHORT}@host`, 'user:****@host'],
-      [`token=[${SHORT}]`, 'token=[****]'],
-      [`password: (${SHORT})`, 'password: (****)'],
-      [`password=${SHORT}\nnext line`, 'password=****\nnext line'],
-      // 键名 + 空格 + 值（R-8 新口径），值后同句继续
-      [`password ${SHORT} expires soon`, 'password **** expires soon'],
-    ] as const) {
-      textStub(harness, input)
-      const value = await harness.call('browser_get_text', {}) as { text: string }
-      expect(value.text, input).toBe(expected)
-    }
-  })
-
-  it('快照元素文本走同一把尺子（值位键名后的短口令）', async () => {
-    const resolver = boundResolver()
-    const harness = track(makeHarness({}, resolver))
-    await harness.runtime.open('https://login.example/form')
-    await injectShortPassword(harness)
-
-    harness.adapter.lastView().transport.handler = (method, params) => {
-      if (method !== 'Runtime.evaluate') return {}
-      return String(params?.['expression'] ?? '').includes('querySelectorAll')
-        ? {
-            result: {
-              value: [{
-                kind: 'input',
-                text: `hint: password ${SHORT} is weak`,
-                selector: '#hint',
-                visible: true,
-                disabled: false,
-              }],
-            },
-          }
-        : {}
-    }
-    const value = await harness.call('browser_get_snapshot', {}) as { elements: Array<{ text: string }> }
-    expect(value.elements[0]!.text).toBe('hint: password **** is weak')
-  })
-})
 
 // ------------------------------------------- watch: 事件语义不回归
 

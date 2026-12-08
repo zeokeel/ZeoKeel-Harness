@@ -59,6 +59,34 @@ export async function captureScreenshot(
 /** Output cap for one screenshot (2026-10-23 C12/B5). */
 export const SCREENSHOT_MAX_BYTES = 8 * 1024 * 1024
 
+/**
+ * Raster bounds for a full-page capture, checked BEFORE `Page.captureScreenshot`
+ * (AUDIT-2026-12-08 B-4). The byte cap above only runs after the renderer has
+ * already rasterized the whole clip: an infinite-scroll page asked the renderer
+ * for a ~512 MB bitmap, and the over-cap retry asked for it a second time.
+ * 16384 px is Chromium's GPU texture edge; 16 Mpx keeps one RGBA raster ≤ 64 MiB.
+ */
+export const SCREENSHOT_MAX_OUTPUT_HEIGHT = 16_384
+export const SCREENSHOT_MAX_OUTPUT_PIXELS = 16 * 1024 * 1024
+
+/**
+ * Scale for a full-page clip of `width × height` CSS px: the usual `maxWidth`
+ * downscale, further reduced until the output raster fits both bounds.
+ * @returns the clip scale, or `undefined` when even the minimum scale cannot fit
+ *   (the caller then refuses the full-page capture instead of rasterizing it).
+ */
+export function fullPageScale(width: number, height: number, maxWidth: number): number | undefined {
+  const w = Math.max(1, width)
+  const h = Math.max(1, height)
+  const scale = Math.min(
+    1,
+    Math.max(1, maxWidth) / w,
+    SCREENSHOT_MAX_OUTPUT_HEIGHT / h,
+    Math.sqrt(SCREENSHOT_MAX_OUTPUT_PIXELS / (w * h)),
+  )
+  return scale >= SCREENSHOT_MIN_SCALE ? scale : undefined
+}
+
 /** Optional capture shape (full page / clip / format). */
 export interface ScreenshotOptions {
   fullPage?: boolean
@@ -131,8 +159,12 @@ export async function captureScreenshotViaCdp(
     const clipHeight = Math.max(1, Math.min(options.clip.height, contentHeight - y))
     params['clip'] = { x, y, width: clipWidth, height: clipHeight, scale: Math.max(SCREENSHOT_MIN_SCALE, Math.min(1, boundedWidth / Math.max(1, clipWidth))) }
   } else if (options.fullPage === true) {
+    const scale = fullPageScale(targetWidth, targetHeight, boundedWidth)
+    if (scale === undefined) {
+      throw new Error(`browser: the page is too tall for a full-page capture (${String(Math.round(targetWidth))}×${String(Math.round(targetHeight))} CSS px) — capture a clip instead`)
+    }
     params['captureBeyondViewport'] = true
-    params['clip'] = { x: 0, y: 0, width: Math.max(1, targetWidth), height: Math.max(1, targetHeight), scale: Math.max(SCREENSHOT_MIN_SCALE, Math.min(1, boundedWidth / Math.max(1, targetWidth))) }
+    params['clip'] = { x: 0, y: 0, width: Math.max(1, targetWidth), height: Math.max(1, targetHeight), scale }
   } else if (width > boundedWidth && height > 0) {
     params['clip'] = { x: 0, y: 0, width, height, scale: Math.max(SCREENSHOT_MIN_SCALE, boundedWidth / width) }
   }

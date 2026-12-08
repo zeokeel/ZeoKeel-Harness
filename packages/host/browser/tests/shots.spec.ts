@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { NativeWebContents } from '../src/electron-adapter.ts'
-import { captureScreenshot, captureScreenshotViaCdp } from '../src/shots.ts'
+import { captureScreenshot, captureScreenshotViaCdp, SCREENSHOT_MAX_OUTPUT_HEIGHT, SCREENSHOT_MAX_OUTPUT_PIXELS } from '../src/shots.ts'
 
 interface FakeImage {
   size: { width: number; height: number }
@@ -98,6 +98,21 @@ describe('captureScreenshotViaCdp（隐藏窗口兜底）', () => {
   it('渲染器没给图时报错（不返回空 data URL）', async () => {
     const { send } = sender({ cssLayoutViewport: { clientWidth: 800, clientHeight: 600 } }, '')
     await expect(captureScreenshotViaCdp(send)).rejects.toThrow('renderer returned no image')
+  })
+
+  it('B-4（AUDIT-2026-12-08）：整页截图在抓帧前把输出栅格压进上限', async () => {
+    const { send, calls } = sender({ cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 }, contentSize: { width: 1280, height: 50_000 } })
+    await captureScreenshotViaCdp(send, 1280, 70, { fullPage: true })
+    const clip = calls.find((c) => c.method === 'Page.captureScreenshot')?.params?.clip as { width: number, height: number, scale: number }
+    expect(clip.height).toBe(50_000)
+    expect(clip.height * clip.scale).toBeLessThanOrEqual(SCREENSHOT_MAX_OUTPUT_HEIGHT)
+    expect(clip.width * clip.scale * clip.height * clip.scale).toBeLessThanOrEqual(SCREENSHOT_MAX_OUTPUT_PIXELS)
+  })
+
+  it('B-4：最小缩放也装不下的无限滚动页直接拒绝，不向渲染器要超大位图', async () => {
+    const { send, calls } = sender({ cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 }, contentSize: { width: 1280, height: 2_000_000 } })
+    await expect(captureScreenshotViaCdp(send, 1280, 70, { fullPage: true })).rejects.toThrow('too tall for a full-page capture')
+    expect(calls.some((c) => c.method === 'Page.captureScreenshot')).toBe(false)
   })
 
   it('质量同样夹到 1..100', async () => {

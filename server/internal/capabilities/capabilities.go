@@ -732,210 +732,268 @@ type ApprovalRow struct {
 // ?status=all|pending|approved|rejected 过滤,type= 过滤 kind),返回统一行
 // 以便管理端单列表操作。BasePath/PreviewPath 指向 /api/server/admin 命名
 // 空间下的原域端点(2026-09 工程化重构后前缀,勿回退旧 /api/server/admin)。
+//
+// AUDIT-2026-12-08 F-1(服务端部分),两个**可选**参数,不带时响应与旧版逐字段一致
+// (只多一个 total):
+//   - counts_only=1:只返回 {"counts":{"all","pending","approved","rejected"}}
+//     (忽略 status,按 type 过滤;不查归属/上下架/官方三张映射、不下发行)——管理端
+//     tab 徽章此前为了 4 个数字每次拉 status=all 的全部历史版本;
+//   - page / size:分页(size 缺省 50、上限 200),响应带 total/page/size;顺序与
+//     不分页时相同(技能 → 市场待审技能 → 智能体 → 市场待审智能体)。
 func listApprovals(db *sql.DB, cacheDir string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		ft := parseTypeFilter(c)
+		if c.Query("counts_only") == "1" {
+			rows, err := collectApprovals(db, "all", ft, true)
+			if err != nil {
+				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"counts": approvalCounts(rows)})
+			return
+		}
 		status := c.Query("status")
 		if status == "" {
 			status = "pending"
 		}
-		ft := parseTypeFilter(c)
-		out := []ApprovalRow{}
+		out, err := collectApprovals(db, status, ft, false)
+		if err != nil {
+			serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
+			return
+		}
+		total := len(out)
+		if c.Query("page") == "" && c.Query("size") == "" {
+			c.JSON(http.StatusOK, gin.H{"approvals": out, "total": total})
+			return
+		}
+		page, size, offset := serverauth.Paginate(c, approvalsDefaultPageSize, approvalsMaxPageSize)
+		if offset > total {
+			offset = total
+		}
+		end := offset + size
+		if end > total {
+			end = total
+		}
+		c.JSON(http.StatusOK, gin.H{"approvals": out[offset:end], "total": total, "page": page, "size": size})
+	}
+}
 
-		if ft.skills {
-			rows, err := serverstore.ListSharedSkills(db, mungeStatus(status))
-			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+const (
+	approvalsDefaultPageSize = 50
+	approvalsMaxPageSize     = 200
+)
+
+// approvalCounts 按状态计数(键固定四个,缺的状态为 0)。
+func approvalCounts(rows []ApprovalRow) map[string]int {
+	counts := map[string]int{"all": len(rows), "pending": 0, "approved": 0, "rejected": 0}
+	for _, r := range rows {
+		if _, ok := counts[r.Status]; ok && r.Status != "all" {
+			counts[r.Status]++
+		}
+	}
+	return counts
+}
+
+// collectApprovals 是审批队列成员的唯一实现(列表与计数共用,避免两套口径漂移)。
+// lite=true 时跳过只影响展示字段的三类映射查询(归属/标题、上下架、官方),
+// 用于只需要计数的调用。
+func collectApprovals(db *sql.DB, status string, ft typeFilter, lite bool) ([]ApprovalRow, error) {
+	out := []ApprovalRow{}
+
+	if ft.skills {
+		rows, err := serverstore.ListSharedSkills(db, mungeStatus(status))
+		if err != nil {
+			return nil, err
+		}
+		// 归属映射(2026-09-02):owner 是 App 级,与版本无关,一次查询覆盖。
+		var skillApps map[string]appMeta
+		if !lite {
+			if skillApps, err = appMetaMap(db, serverstore.AppKindSkill, ""); err != nil {
+				return nil, err
 			}
-			// 归属映射(2026-09-02):owner 是 App 级,与版本无关,一次查询覆盖。
-			skillApps, err := appMetaMap(db, serverstore.AppKindSkill, "")
-			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+		}
+		// 上下架状态 / 官方属性(App 级,2026-09-15):一次批量取;查询失败必须
+		// 返回 500 —— 吞掉后 map 为 nil,每条技能都会被标成 enabled=false,
+		// 运营看到与事实相反的「已下架」徽标。
+		var skillDists serverstore.DistributionMap
+		if !lite {
+			if skillDists, err = serverstore.DistributionStates(db, serverstore.AppKindSkill); err != nil {
+				return nil, err
 			}
-			// 上下架状态 / 官方属性(App 级,2026-09-15):一次批量取;查询失败必须
-			// 返回 500 —— 吞掉后 map 为 nil,每条技能都会被标成 enabled=false,
-			// 运营看到与事实相反的「已下架」徽标。
-			skillDists, err := serverstore.DistributionStates(db, serverstore.AppKindSkill)
-			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+		}
+		var skillOfficials map[string]bool
+		if !lite {
+			if skillOfficials, err = serverstore.AppOfficialMap(db, serverstore.AppKindSkill); err != nil {
+				return nil, err
 			}
-			skillOfficials, err := serverstore.AppOfficialMap(db, serverstore.AppKindSkill)
+		}
+		for _, s := range rows {
+			// 决策 2026-08-25:跨源同名(市场技能表已有同名)标记冲突,
+			// 管理端提示且 approve 将被 409 阻断。
+			// P2 后跨渠道同名不可能并存,恒 false(见 ApprovalRow.Conflict 说明)。
+			conflict := false
+			out = append(out, ApprovalRow{
+				Kind:        KindSkill,
+				Channel:     serverstore.AppChannelOrg,
+				Name:        s.Name,
+				Version:     s.Version,
+				DisplayName: displayNameOrAppTitle(s.DisplayName, s.Name, skillApps),
+				Description: s.Description,
+				Author:      s.Author,
+				Owner:       skillApps[s.Name].Owner,
+				Status:      string(s.Status),
+				Reason:      s.Reason,
+				Quality:     s.Quality,
+				CreatedAt:   s.CreatedAt.Format("2006-01-02 15:04:05"),
+				Downloads:   s.Downloads,
+				Calls:       s.Calls,
+				Official:    skillOfficials[s.Name],
+				Enabled:     skillDists.Of(s.Name).Enabled,
+				BasePath:    "/api/server/admin/shared-skills/" + pathEscape(s.Name) + "/" + pathEscape(s.Version),
+				GrantsBase:  "/api/server/admin/shared-skills/" + pathEscape(s.Name),
+				PreviewPath: "/api/server/admin/shared-skills/" + pathEscape(s.Name) + "/" + pathEscape(s.Version) + "/preview",
+				Conflict:    conflict,
+			})
+		}
+		// market 渠道的待审版本（2026-10-23「已上架技能无法更新」修复）：
+		// 市场语义从「管理端直发、员工不可动」变成「管理端直发 + 归属人可提交
+		// 待审」—— 归属人在能力中心给已上架的市场技能发新版本时，服务端会落一条
+		// pending 的 app_releases 行。这些行不属于组织共享库（sharedskills 的渠道
+		// 守卫对 market 行一律 404，agentshare 同理），所以审批队列必须自己把它们
+		// 并进来，并逐行下发**市场命名空间**的 base_path —— 管理端的通过/拒绝/
+		// 预览/归档/单文件全部按这个前缀拼 URL。
+		//
+		// 只并 pending：approved/rejected 的市场行属于市场页的口径（市场清单 +
+		// 质量/上下架），全量并进「已通过」页只会把整张市场表灌满。
+		if marketPendingIncluded(status) {
+			rows, err := serverstore.ListReleasesByStatus(db, serverstore.AppKindSkill, serverstore.ReleaseStatusPending)
 			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+				return nil, err
 			}
-			for _, s := range rows {
-				// 决策 2026-08-25:跨源同名(市场技能表已有同名)标记冲突,
-				// 管理端提示且 approve 将被 409 阻断。
-				// P2 后跨渠道同名不可能并存,恒 false(见 ApprovalRow.Conflict 说明)。
-				conflict := false
+			// 渠道的事实源是 apps 行（app_releases 没有渠道列）；查询失败必须
+			// 500 —— 吞掉后 map 为空，market 待审行会**从队列里静默消失**
+			// （与「真的没有待审」不可区分），管理端再也看不到员工的提交。
+			channels, err := serverstore.AppChannelMap(db, serverstore.AppKindSkill)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range rows {
+				if channels[r.AppID] != serverstore.AppChannelMarket {
+					continue
+				}
 				out = append(out, ApprovalRow{
 					Kind:        KindSkill,
-					Channel:     serverstore.AppChannelOrg,
-					Name:        s.Name,
-					Version:     s.Version,
-					DisplayName: displayNameOrAppTitle(s.DisplayName, s.Name, skillApps),
-					Description: s.Description,
-					Author:      s.Author,
-					Owner:       skillApps[s.Name].Owner,
-					Status:      string(s.Status),
-					Reason:      s.Reason,
-					Quality:     s.Quality,
-					CreatedAt:   s.CreatedAt.Format("2006-01-02 15:04:05"),
-					Downloads:   s.Downloads,
-					Calls:       s.Calls,
-					Official:    skillOfficials[s.Name],
-					Enabled:     skillDists.Of(s.Name).Enabled,
-					BasePath:    "/api/server/admin/shared-skills/" + pathEscape(s.Name) + "/" + pathEscape(s.Version),
-					GrantsBase:  "/api/server/admin/shared-skills/" + pathEscape(s.Name),
-					PreviewPath: "/api/server/admin/shared-skills/" + pathEscape(s.Name) + "/" + pathEscape(s.Version) + "/preview",
-					Conflict:    conflict,
+					Channel:     serverstore.AppChannelMarket,
+					Name:        r.AppID,
+					Version:     r.Version,
+					DisplayName: displayNameOrAppTitle(r.Title, r.AppID, skillApps),
+					Description: r.Description,
+					Author:      r.Publisher,
+					Owner:       skillApps[r.AppID].Owner,
+					Status:      string(r.Status),
+					Reason:      r.Reason,
+					Quality:     r.Quality,
+					CreatedAt:   r.CreatedAt.Format("2006-01-02 15:04:05"),
+					Downloads:   r.Downloads,
+					Calls:       r.Calls,
+					Official:    skillOfficials[r.AppID],
+					Enabled:     skillDists.Of(r.AppID).Enabled,
+					BasePath:    "/api/server/admin/skills/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version),
+					GrantsBase:  "/api/server/admin/skills/" + pathEscape(r.AppID),
+					PreviewPath: "/api/server/admin/skills/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version) + "/preview",
 				})
 			}
-			// market 渠道的待审版本（2026-10-23「已上架技能无法更新」修复）：
-			// 市场语义从「管理端直发、员工不可动」变成「管理端直发 + 归属人可提交
-			// 待审」—— 归属人在能力中心给已上架的市场技能发新版本时，服务端会落一条
-			// pending 的 app_releases 行。这些行不属于组织共享库（sharedskills 的渠道
-			// 守卫对 market 行一律 404，agentshare 同理），所以审批队列必须自己把它们
-			// 并进来，并逐行下发**市场命名空间**的 base_path —— 管理端的通过/拒绝/
-			// 预览/归档/单文件全部按这个前缀拼 URL。
-			//
-			// 只并 pending：approved/rejected 的市场行属于市场页的口径（市场清单 +
-			// 质量/上下架），全量并进「已通过」页只会把整张市场表灌满。
-			if marketPendingIncluded(status) {
-				rows, err := serverstore.ListReleasesByStatus(db, serverstore.AppKindSkill, serverstore.ReleaseStatusPending)
-				if err != nil {
-					serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-					return
-				}
-				// 渠道的事实源是 apps 行（app_releases 没有渠道列）；查询失败必须
-				// 500 —— 吞掉后 map 为空，market 待审行会**从队列里静默消失**
-				// （与「真的没有待审」不可区分），管理端再也看不到员工的提交。
-				channels, err := serverstore.AppChannelMap(db, serverstore.AppKindSkill)
-				if err != nil {
-					serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-					return
-				}
-				for _, r := range rows {
-					if channels[r.AppID] != serverstore.AppChannelMarket {
-						continue
-					}
-					out = append(out, ApprovalRow{
-						Kind:        KindSkill,
-						Channel:     serverstore.AppChannelMarket,
-						Name:        r.AppID,
-						Version:     r.Version,
-						DisplayName: displayNameOrAppTitle(r.Title, r.AppID, skillApps),
-						Description: r.Description,
-						Author:      r.Publisher,
-						Owner:       skillApps[r.AppID].Owner,
-						Status:      string(r.Status),
-						Reason:      r.Reason,
-						Quality:     r.Quality,
-						CreatedAt:   r.CreatedAt.Format("2006-01-02 15:04:05"),
-						Downloads:   r.Downloads,
-						Calls:       r.Calls,
-						Official:    skillOfficials[r.AppID],
-						Enabled:     skillDists.Of(r.AppID).Enabled,
-						BasePath:    "/api/server/admin/skills/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version),
-						GrantsBase:  "/api/server/admin/skills/" + pathEscape(r.AppID),
-						PreviewPath: "/api/server/admin/skills/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version) + "/preview",
-					})
-				}
+		}
+	}
+	if ft.agents {
+		rows, err := serverstore.ListAgentPresets(db, mungeStatus(status))
+		if err != nil {
+			return nil, err
+		}
+		var agentApps map[string]appMeta
+		if !lite {
+			if agentApps, err = appMetaMap(db, serverstore.AppKindAgent, ""); err != nil {
+				return nil, err
 			}
 		}
-		if ft.agents {
-			rows, err := serverstore.ListAgentPresets(db, mungeStatus(status))
-			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+		// 同 skills 分支：查询失败必须 500，不能吞。吞掉后 map 为 nil，
+		// 每条智能体都会被标成非官方（丢蓝标）——与事实相反的管理视图。
+		var agentOfficials map[string]bool
+		if !lite {
+			if agentOfficials, err = serverstore.AppOfficialMap(db, serverstore.AppKindAgent); err != nil {
+				return nil, err
 			}
-			agentApps, err := appMetaMap(db, serverstore.AppKindAgent, "")
-			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+		}
+		// SG-4(审计 2026-09-17,r2 server-gateway P3):智能体行的上下架状态。
+		// 与技能分支同理,查询失败必须 500 —— 吞掉后 map 为 nil,每条智能体
+		// 都会被标成 enabled=false,审批页显示与事实相反的「已下架」+「上架」
+		// 按钮(管理员一点就把在架内容真下架)。
+		var agentDists serverstore.DistributionMap
+		if !lite {
+			if agentDists, err = serverstore.DistributionStates(db, serverstore.AppKindAgent); err != nil {
+				return nil, err
 			}
-			// 同 skills 分支：查询失败必须 500，不能吞。吞掉后 map 为 nil，
-			// 每条智能体都会被标成非官方（丢蓝标）——与事实相反的管理视图。
-			agentOfficials, err := serverstore.AppOfficialMap(db, serverstore.AppKindAgent)
+		}
+		for _, p := range rows {
+			out = append(out, ApprovalRow{
+				Kind:        KindAgent,
+				Channel:     serverstore.AppChannelOrg,
+				Name:        p.Name,
+				Version:     p.Version,
+				DisplayName: displayNameOrAppTitle(p.DisplayName, p.Name, agentApps),
+				Description: p.Description,
+				Author:      p.Author,
+				Owner:       agentApps[p.Name].Owner,
+				Status:      string(p.Status),
+				Reason:      p.Reason,
+				Quality:     p.Quality,
+				CreatedAt:   p.CreatedAt.Format("2006-01-02 15:04:05"),
+				Downloads:   p.Downloads,
+				Official:    agentOfficials[p.Name],
+				Enabled:     agentDists.Of(p.Name).Enabled,
+				BasePath:    "/api/server/admin/agent-presets/" + pathEscape(p.Name) + "/" + pathEscape(p.Version),
+				GrantsBase:  "/api/server/admin/agent-presets/" + pathEscape(p.Name),
+				PreviewPath: "/api/server/admin/agent-presets/" + pathEscape(p.Name) + "/" + pathEscape(p.Version) + "/preview",
+			})
+		}
+		// market 渠道的待审智能体版本（与技能分支逐条同源，见上面的长注释）。
+		if marketPendingIncluded(status) {
+			rows, err := serverstore.ListReleasesByStatus(db, serverstore.AppKindAgent, serverstore.ReleaseStatusPending)
 			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+				return nil, err
 			}
-			// SG-4(审计 2026-09-17,r2 server-gateway P3):智能体行的上下架状态。
-			// 与技能分支同理,查询失败必须 500 —— 吞掉后 map 为 nil,每条智能体
-			// 都会被标成 enabled=false,审批页显示与事实相反的「已下架」+「上架」
-			// 按钮(管理员一点就把在架内容真下架)。
-			agentDists, err := serverstore.DistributionStates(db, serverstore.AppKindAgent)
+			channels, err := serverstore.AppChannelMap(db, serverstore.AppKindAgent)
 			if err != nil {
-				serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-				return
+				return nil, err
 			}
-			for _, p := range rows {
+			for _, r := range rows {
+				if channels[r.AppID] != serverstore.AppChannelMarket {
+					continue
+				}
 				out = append(out, ApprovalRow{
 					Kind:        KindAgent,
-					Channel:     serverstore.AppChannelOrg,
-					Name:        p.Name,
-					Version:     p.Version,
-					DisplayName: displayNameOrAppTitle(p.DisplayName, p.Name, agentApps),
-					Description: p.Description,
-					Author:      p.Author,
-					Owner:       agentApps[p.Name].Owner,
-					Status:      string(p.Status),
-					Reason:      p.Reason,
-					Quality:     p.Quality,
-					CreatedAt:   p.CreatedAt.Format("2006-01-02 15:04:05"),
-					Downloads:   p.Downloads,
-					Official:    agentOfficials[p.Name],
-					Enabled:     agentDists.Of(p.Name).Enabled,
-					BasePath:    "/api/server/admin/agent-presets/" + pathEscape(p.Name) + "/" + pathEscape(p.Version),
-					GrantsBase:  "/api/server/admin/agent-presets/" + pathEscape(p.Name),
-					PreviewPath: "/api/server/admin/agent-presets/" + pathEscape(p.Name) + "/" + pathEscape(p.Version) + "/preview",
+					Channel:     serverstore.AppChannelMarket,
+					Name:        r.AppID,
+					Version:     r.Version,
+					DisplayName: displayNameOrAppTitle(r.Title, r.AppID, agentApps),
+					Description: r.Description,
+					Author:      r.Publisher,
+					Owner:       agentApps[r.AppID].Owner,
+					Status:      string(r.Status),
+					Reason:      r.Reason,
+					Quality:     r.Quality,
+					CreatedAt:   r.CreatedAt.Format("2006-01-02 15:04:05"),
+					Downloads:   r.Downloads,
+					Official:    agentOfficials[r.AppID],
+					Enabled:     agentDists.Of(r.AppID).Enabled,
+					BasePath:    "/api/server/admin/agents/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version),
+					GrantsBase:  "/api/server/admin/agents/" + pathEscape(r.AppID),
+					PreviewPath: "/api/server/admin/agents/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version) + "/preview",
 				})
 			}
-			// market 渠道的待审智能体版本（与技能分支逐条同源，见上面的长注释）。
-			if marketPendingIncluded(status) {
-				rows, err := serverstore.ListReleasesByStatus(db, serverstore.AppKindAgent, serverstore.ReleaseStatusPending)
-				if err != nil {
-					serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-					return
-				}
-				channels, err := serverstore.AppChannelMap(db, serverstore.AppKindAgent)
-				if err != nil {
-					serverauth.WriteError(c, http.StatusInternalServerError, "INTERNAL", "查询失败")
-					return
-				}
-				for _, r := range rows {
-					if channels[r.AppID] != serverstore.AppChannelMarket {
-						continue
-					}
-					out = append(out, ApprovalRow{
-						Kind:        KindAgent,
-						Channel:     serverstore.AppChannelMarket,
-						Name:        r.AppID,
-						Version:     r.Version,
-						DisplayName: displayNameOrAppTitle(r.Title, r.AppID, agentApps),
-						Description: r.Description,
-						Author:      r.Publisher,
-						Owner:       agentApps[r.AppID].Owner,
-						Status:      string(r.Status),
-						Reason:      r.Reason,
-						Quality:     r.Quality,
-						CreatedAt:   r.CreatedAt.Format("2006-01-02 15:04:05"),
-						Downloads:   r.Downloads,
-						Official:    agentOfficials[r.AppID],
-						Enabled:     agentDists.Of(r.AppID).Enabled,
-						BasePath:    "/api/server/admin/agents/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version),
-						GrantsBase:  "/api/server/admin/agents/" + pathEscape(r.AppID),
-						PreviewPath: "/api/server/admin/agents/" + pathEscape(r.AppID) + "/" + pathEscape(r.Version) + "/preview",
-					})
-				}
-			}
 		}
-		c.JSON(http.StatusOK, gin.H{"approvals": out})
 	}
+	return out, nil
 }
 
 // marketPendingIncluded 回答「这张审批表要不要并入 market 渠道的待审行」

@@ -847,6 +847,12 @@ const maxPage = 100000
 //   - size:非法/越界(<1 或非数字)→ defaultSize;> maxSize → defaultSize
 //
 // 返回值是钳制后的页码、页大小,以及可直接交给 DAO 的 offset。
+// Paginate 是 paginate 的导出入口：其它管理面包（如 capabilities 审批队列）分页时
+// 复用同一份夹取口径，不各写一套。
+func Paginate(c *gin.Context, defaultSize, maxSize int) (page, size, offset int) {
+	return paginate(c, defaultSize, maxSize)
+}
+
 func paginate(c *gin.Context, defaultSize, maxSize int) (page, size, offset int) {
 	page, _ = strconv.Atoi(c.DefaultQuery("page", "1"))
 	size, _ = strconv.Atoi(c.DefaultQuery("size", strconv.Itoa(defaultSize)))

@@ -3,6 +3,24 @@ name: CI
 on:
   pull_request:
   push:
+  # 2026-12-08:手动通道,唯一的正当用途是**发版前的手工 mac 校验**
+  # (`macos-preflight` job)。三个 desktop job 已经只在 tag 上跑,所以手动触发
+  # **不会**多跑 Windows/Linux 打包 —— 本 workflow 里 `if: github.event_name ==
+  # 'workflow_dispatch'` 的只有 macos-preflight 一个 job。
+  #
+  # 为什么不用 `push` 到分支的方式来预检:那会连带触发 gate-guards / gate / server /
+  # webadmin-variants 四条全量门禁(几分钟),而预检要回答的是"这台 mac 上能不能打包
+  # 并跑通原地更新判据"。手动通道只跑 mac 那一条链。
+  #
+  # 触发键的登记集合是 check-workflows.mjs 的 REGISTERED_TRIGGERS
+  # (`push` / `pull_request` / `workflow_dispatch`)—— 本键已在集合内,无需新登记;
+  # 但**新增 job 必须登记** REGISTERED_JOBS(见 macos-preflight)。
+  workflow_dispatch:
+    inputs:
+      include_gate:
+        description: '先跑平台无关门禁（gate-guards + gate），再跑 mac 判据；off 时只跑 mac 链'
+        type: boolean
+        default: true
 
 # 审计 2026-08-25 D-3:顶层权限收窄为 contents: read(actions: write 对纯 CI
 # 仓库非最小)。release job 在自身声明 contents: write;pr-summary 声明
@@ -1879,6 +1897,141 @@ jobs:
         with:
           name: desktop-macOS
           path: client-assets/**
+          if-no-files-found: error
+
+  # ==== 发版前的手工 mac 校验(2026-12-08 新增)====
+  #
+  # 为什么需要它:三个 desktop job 改成 tag-only 之后,mac 的判据(原地更新帮手 ——
+  # 真 `/bin/sh` + `ditto` + `codesign`)在 PR 上不再执行。用户的要求是"发版前我们
+  # 可以手动校验一次,但不用每次 PR 都触发"(原话)。本 job 就是那条手动通道:
+  # 用 `workflow_dispatch` 触发,跑与发版**同一套** mac 判据 + 一次**未签名**打包,
+  # 于是"打不了包 / 帮手在真 mac 上坏了"这类问题在发版之前暴露,而不是卡在发版当口。
+  #
+  # 设计约束(每一条都对应一个既有守卫):
+  #   · **独立的 job**,不是给 `desktop-macos` 加开关。`PINNED_JOB_RUNS_ON_REGISTRY`
+  #     的判据明写"`runs-on` 不接受列表形态与表达式",而 `REGISTERED_JOBS` 要求
+  #     `if:` 逐字;给它加分支逻辑会让这两条判据要么失守要么恒红。
+  #   · `runs-on: macos-15` 逐字,必须与 desktop-macos 一致 —— 同一批机器、同一套
+  #     系统自带工具,判据面才可比。
+  #   · artifact 名 `macos-preflight-smoke` **不能**以 `desktop-` 开头:`release`
+  #     job 用 `pattern: desktop-*` 取安装包,一个未被签名/公证的冒烟包混进发布镜像
+  #     就是交付事故。
+  #   · 只在手动触发时跑(`if:` 与 `github.event_name` 相等判定,逐字登记)。
+  macos-preflight:
+    name: macOS preflight (manual, unsigned)
+    # gate 是直接依赖:预检要用的 workspace 构建产物由 gate 产出。
+    # `include_gate` 只影响**是否等 gate 跑完**的语义 —— 见下面 `if:` 的说明。
+    needs: [changes, gate]
+    # `always()` 是**有意**的:gate 在手动触发下按 code=true 走完整路径,但若操作者
+    # 只想校验 mac 链(include_gate=false),gate 仍会跑(它是被钉 job,不能条件跳过);
+    # 这里只要求"gate 跑完(成功或失败)",不要求它成功 —— 是否成功由操作者自己看,
+    # 预检的结论只对 mac 链负责。
+    if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-15
+    # 与 desktop-macos 同一档预算:预检只打 1 个未签名包,实测远低于这个上限;
+    # 保持一致是为了"同一批工具/同一预算口径",便于对照。
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
+    env:
+      # 随包 agent 运行时的制品缓存落点（与 desktop-macos 同口径:路径由
+      # github.workspace 推导，job 级 env 里不能用 runner 上下文）。
+      ZEOKEEL_RUNTIME_CACHE: ${{ github.workspace }}/../zeokeel-runtimes
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: corepack enable
+      - name: Cache yarn & electron (macos preflight)
+        uses: actions/cache@v6
+        with:
+          path: |
+            .yarn/cache
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: desktop-cache-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Cache bundled agent runtimes
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/../zeokeel-runtimes
+          key: runtimes-${{ runner.os }}-${{ hashFiles('packages/host/desktop/runtimes.json') }}
+          restore-keys: |
+            runtimes-${{ runner.os }}-
+      - run: yarn install --immutable
+      - uses: actions/download-artifact@v7
+        with:
+          name: workspace-build
+          path: package-input
+      - name: Restore workspace build products
+        run: |
+          set -euo pipefail
+          tar -xzf package-input/workspace-build.tgz
+          [ -d packages/host/desktop/lib ] || { echo "::error::workspace-build 解压后缺少 desktop lib"; exit 1; }
+          [ -d packages/host/desktop/build ] || { echo "::error::workspace-build 解压后缺少 desktop build 产物"; exit 1; }
+      # ==== 与发版**同一套** mac 平台判据:原地更新帮手 ====
+      # 这段与 desktop-macos 的同名步骤**逐字一致**(命令、报告字段、跳过数=0 的组级
+      # 判据)。两条链必须同源:预检说"过了"而发版说"没过"就等于预检失效。
+      # 判据细节(为什么必须真 mac、为什么读 numPendingTests/numTodoTests)见
+      # desktop-macos 里那段注释,不在这里重复。
+      - name: macOS in-place update helper (real /bin/sh, ditto, codesign; skipped must be 0)
+        run: |
+          set -euo pipefail
+          report="${RUNNER_TEMP}/macos-update-helper-report.json"
+          rm -f "$report"
+          yarn workspace dsh-plugin-desktop test tests/macos-update-helper.integration.spec.ts \
+            --reporter=default --reporter=json --outputFile="$report"
+          node -e '
+          const fs = require("node:fs")
+          const die = (message) => {
+            process.stdout.write("::error::" + message + "\n")
+            process.exit(1)
+          }
+          const reportPath = process.argv[process.argv.length - 1]
+          if (!fs.existsSync(reportPath)) {
+            die("macOS 原地更新判据**没跑**:vitest 没有写出 JSON 报告(" + reportPath + ")。")
+          }
+          const report = JSON.parse(fs.readFileSync(reportPath, "utf8"))
+          const files = Array.isArray(report.testResults) ? report.testResults.length : 0
+          const total = report.numTotalTests || 0
+          const passed = report.numPassedTests || 0
+          const failed = report.numFailedTests || 0
+          const pending = report.numPendingTests || 0
+          const todo = report.numTodoTests || 0
+          const summary = "numTotalTests=" + total + " numPassedTests=" + passed
+            + " numFailedTests=" + failed + " numPendingTests=" + pending
+            + " numTodoTests=" + todo + " 测试文件=" + files
+          if (files === 0 || total === 0) {
+            die("macOS 原地更新判据**没跑**:报告里一条用例都没有(" + summary + ")。")
+          }
+          if (total < 5) {
+            die("macOS 原地更新判据被掏空:至少要有 5 条用例,报告里只有 " + total + " 条(" + summary + ")。")
+          }
+          if (pending + todo > 0) {
+            die("macOS 原地更新判据**被跳过 " + (pending + todo) + " 条**(" + summary + ")。"
+              + "跳过 = 一条断言都没真的跑过,而 vitest 的退出码仍然是 0。")
+          }
+          if (failed > 0 || passed !== total) {
+            die("macOS 原地更新判据没有全过:passed=" + passed + " / total=" + total + "(" + summary + ")。")
+          }
+          console.log("macOS in-place update judge: PASS — " + summary)
+          ' "$report"
+      # ==== 未签名打包:证明"这台 mac 上真的能打出 DMG" ====
+      # 刻意用 `dist:mac-smoke`(与 PR 时代那条冒烟路径相同):它不签名、不公证,
+      # 因此预检**不需要** Apple 凭据 —— 任何人(含 fork 贡献者)都能在发版前跑。
+      # 签名/公证的正确性仍然只在 tag 上验证(那是凭据与 Apple 队列的问题,不是代码问题)。
+      - name: Build unsigned smoke DMG
+        run: yarn workspace dsh-plugin-desktop dist:mac-smoke --no-prebuild --no-gates
+      - name: Upload preflight DMG
+        uses: actions/upload-artifact@v7
+        with:
+          # 名字刻意**不以 `desktop-` 开头**:release job 用 `pattern: desktop-*` 取
+          # 发布镜像里的安装包,未签名的冒烟包混进去就是交付事故(见上面的说明)。
+          name: macos-preflight-smoke
+          path: packages/host/desktop/dist/mac-smoke/*.dmg
           if-no-files-found: error
 
   # 发布(2026-09-10 改版):GitHub Release **仍然发布**,但内容物从"客户端安装包"

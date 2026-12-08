@@ -2384,6 +2384,13 @@ const PINNED_JOB_PERMISSIONS_REGISTRY = [
     why: '同上（macOS 打包/冒烟）。',
   },
   {
+    job: 'macos-preflight',
+    permissions: { contents: 'read', actions: 'write' },
+    why: '手动预检 job(2026-12-08):检出 + 下载 `workspace-build` 制品 + 上传 '
+      + '`macos-preflight-smoke`(actions: write)。它**不签名不公证**,所以不需要任何 '
+      + 'Apple 凭据,也就没有任何理由拿 `id-token` 或写仓库内容的权限。',
+  },
+  {
     job: 'release',
     permissions: { contents: 'write' },
     why: '发布 job：`gh release create/edit` 要写仓库的 Release 面（`contents: write` 是它的'
@@ -3511,6 +3518,35 @@ const PINNED_STEP_POLICIES = [
     },
   },
   {
+    // 2026-12-08:手动预检通道的**同一条判据**(macos-preflight job)。
+    // 与上一条是同一个 spec、同一套组级判据,只是执行面不同 —— 所以载荷检查逐字相同。
+    // 为什么必须单列而不是放宽上一条的 `match`:上一条钉的是"tag 发版那条链必须在跑",
+    // 这一条钉的是"发版前手工校验那条链也必须真的在判定";把两者合成一个宽松 match,
+    // 删掉其中任意一条都会因为另一条命中而全绿。
+    id: 'macos-preflight-inplace-helper-tests',
+    label: '`yarn workspace dsh-plugin-desktop test tests/macos-update-helper.integration.spec.ts`（手动预检通道：同一 spec / 同一组级判据）',
+    match: (script, item) => item?.jobId === 'macos-preflight'
+      && executedCommands(script).some(entry => entry.command === 'yarn'
+        && (entry.argv[0] ?? '') === 'workspace'
+        && (entry.argv[1] ?? '') === 'dsh-plugin-desktop'
+        && (entry.argv[2] ?? '') === 'test'
+        && (entry.argv[3] ?? '') === 'tests/macos-update-helper.integration.spec.ts'),
+    ifPolicy: 'never',
+    payload: script => {
+      if (!/macos-update-helper\.integration\.spec\.ts/u.test(script)) {
+        return '它没有跑 `tests/macos-update-helper.integration.spec.ts`（换 spec = 换判据面）'
+      }
+      if (!/--reporter=json/u.test(script)) {
+        return '它没有产出 JSON 报告:`跳过数必须为 0` 这条组级判据就没有输入'
+      }
+      if (!/numPendingTests/u.test(script) || !/numTodoTests/u.test(script)) {
+        return '它的报告判据不再检查 `numPendingTests` / `numTodoTests`'
+          + '（vitest 4.1.8 的"跳过"就在这两个字段里,`numSkipped` 根本不存在）'
+      }
+      return null
+    },
+  },
+  {
     // 2026-10-14 独立审计 P1-4（P1 第三片）：服务端构建变体矩阵。
     id: 'ci-check-go-build-tags',
     label: '`node scripts/check-go-build-tags.mjs --expect-cut`（服务端构建变体矩阵）',
@@ -3747,6 +3783,20 @@ const REQUIRED_CI_STEPS = [
       + ' job 当时只打包（每条命令都带 `--no-gates`）⇒ 它们在 CI 上**从未执行**，实测 5 skipped、'
       + '退出码 0 —— 与"通过"不可区分。删掉这一步 / 给它加 `if: false` / 换掉 spec 路径，都会让'
       + '"帮手真的能替换应用"重新变成没人看守的承诺',
+  },
+  {
+    file: 'ci.yml',
+    job: 'macos-preflight',
+    argv: ['yarn', 'workspace', 'dsh-plugin-desktop', 'test'],
+    // 2026-12-08:同一条判据现在有**两个执行者**(tag 上的 desktop-macos、手动预检的
+    // macos-preflight),所以这里登记两次。两条链跑的是同一个 spec、同一套组级判据
+    // (跳过数必须为 0 / 用例数 ≥ 5),删掉任一条都会让"帮手真的能替换应用"在对应的
+    // 触发面(DESKTOP 发版 / 手工预检)上重新变成没人看守的承诺。
+    pinnedId: 'macos-preflight-inplace-helper-tests',
+    label: '`yarn workspace dsh-plugin-desktop test tests/macos-update-helper.integration.spec.ts`（手动预检通道的同一判据）',
+    why: '2026-12-08 新增的手动预检 job 必须与发版 job 跑**同一套** mac 判据:预检说"过了"'
+      + '而发版说"没过"就等于预检失效。删掉这一步 / 换 spec / 去掉 JSON 报告,都会让'
+      + '"发版前的 mac 校验"变成一次只打包不判定的空跑。',
   },
   {
     file: 'ci.yml',
@@ -4196,6 +4246,14 @@ const PINNED_JOB_RUNS_ON_REGISTRY = [
     why: 'macOS 交付物 job:含 2026-10-12 起被钉的 `macos-inplace-helper-tests` 判据步 —— '
       + '那一步真跑 `/bin/sh` + `ditto` + `codesign`，**镜像自带的这三个工具就是判据的一部分**'
       + '（判据的全部意义是"在真 macOS 上跑得通"）；换标签/换自托管 runner 必须进 diff。',
+  },
+  {
+    job: 'macos-preflight',
+    runsOn: 'macos-15',
+    why: '手动预检 job(2026-12-08):跑与 desktop-macos **同一条** mac 判据(原地更新帮手,'
+      + '真 `/bin/sh` + `ditto` + `codesign`)。**必须与 desktop-macos 用同一个标签**:'
+      + '两者的意义就是"预检的结论对发版有效",换了镜像/换成自托管,同一 spec 在两条链上'
+      + '就可能在两套系统工具下得出不同结论,预检随即失去参考价值。',
   },
 ]
 
@@ -5458,6 +5516,17 @@ const REGISTERED_JOBS = [
       + '用户原话"PR 不需要预检 mac,只有发版才用 mac")。发版前的手工校验走 '
       + '`macos-preflight`(workflow_dispatch),那是独立 job,不依赖本 job 的 `if:`。'
       + 'tag 上保留 docs-only 的 fail-safe 合取项。',
+  },
+  {
+    file: 'ci.yml',
+    job: 'macos-preflight',
+    ifPolicy: 'exact',
+    ifValue: "always() && github.event_name == 'workflow_dispatch'",
+    why: '**发版前的手工 mac 校验通道**(2026-12-08 新增)。三个 desktop job 改成 tag-only '
+      + '之后,mac 的原地更新判据在 PR 上不再执行;用户要求"发版前可以手动校验一次,但不用'
+      + '每次 PR 都触发"。`always()` 是有意的(include_gate 只影响读不读 gate 的产物,不影响'
+      + '是否等它跑完),`event_name == workflow_dispatch` 是这个 job 的**全部**触发面 —— '
+      + '把它改成无条件运行等于让每次 PR 都重新占用一个 mac runner,正是本次要解决的问题。',
   },
   {
     file: 'ci.yml',

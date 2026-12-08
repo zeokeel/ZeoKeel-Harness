@@ -57,14 +57,12 @@ func i4PoolWithSearchPath(t *testing.T, db *sql.DB, path string) *sql.DB {
 	if err := side.Ping(); err != nil {
 		t.Fatalf("search_path 池 ping: %v", err)
 	}
-	var sp string
-	if err := side.QueryRow("SHOW search_path").Scan(&sp); err != nil {
-		t.Fatal(err)
-	}
+	// 敌对前提在裸连接上自检（生产连接器会把旁路池钉回 public，见 RawDSNSearchPath）。
+	sp := RawDSNSearchPath(t, u.String())
 	if sp != path {
-		t.Fatalf("旁路池 search_path=%q，want %q（夹具无效）", sp, path)
+		t.Fatalf("敌对 DSN 在裸连接上 search_path=%q，want %q（夹具无效）", sp, path)
 	}
-	t.Logf("旁路池 search_path=%q", sp)
+	t.Logf("敌对 DSN search_path=%q", sp)
 	return side
 }
 

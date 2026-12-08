@@ -311,8 +311,11 @@ func ensureTestPartitions(db *sql.DB) error {
 // 连接必须走生产 `openPG`（`?`→`$N` 重写层在这儿；裸 `sql.Open("pgx")` 会让每条
 // 带 `?` 的语句变成 42601 假失败 —— R12-A 的 P3 实测）。
 //
-// 夹具自检 fail-loud：`SHOW search_path` 的第一段必须**是**传入的 schema，否则
-// 调用方的"敌对"前提不成立，判据会静默变成"在 public 上跑"。
+// 夹具自检 fail-loud：同一 DSN 在**未经生产连接器的裸连接**上 `SHOW search_path`
+// 的第一段必须**是**传入的 schema，否则调用方的"敌对"前提不成立，判据会静默变成
+// "在 public 上跑"。自检不看旁路池本身：按 AUDIT-2026-12-08 §6.2 O-1，生产连接器在
+// 连接建立时把 search_path 钉成 public（会话级 SET 覆盖 DSN options 与角色/库级设置），
+// 旁路池上读到的就是 public —— 那正是被测的保障，而不是夹具失效。
 //
 // @param t - the calling test (used for cleanup and fatal reporting).
 // @param db - an already-open pool on the target database (any search_path).
@@ -340,12 +343,28 @@ func OpenShadowSearchPathPool(t *testing.T, db *sql.DB, schema string) *sql.DB {
 	if err := side.Ping(); err != nil {
 		t.Fatalf("旁路池 ping: %v", err)
 	}
-	var sp string
-	if err := side.QueryRow("SHOW search_path").Scan(&sp); err != nil {
-		t.Fatalf("SHOW search_path: %v", err)
-	}
-	if !strings.HasPrefix(sp, schema) {
-		t.Fatalf("旁路池 search_path=%q，第一段必须是 %s（夹具无效）", sp, schema)
+	if sp := RawDSNSearchPath(t, u.String()); !strings.HasPrefix(sp, schema) {
+		t.Fatalf("敌对 DSN 在裸连接上 search_path=%q，第一段必须是 %s（夹具无效）", sp, schema)
 	}
 	return side
+}
+
+// RawDSNSearchPath 用**裸 pgx 连接**（不经 openPG 的生产连接器）读 dsn 生效的
+// search_path —— 敌对 search_path 夹具的唯一自检口径（导出给跨包判据）。
+//
+// 为什么不在旁路池上 SHOW：生产连接器在连接建立时钉 search_path = public
+// （AUDIT-2026-12-08 §6.2 O-1），旁路池上永远读到 public；要证明"敌对前提确实成立"，
+// 只能看同一 DSN 在没有这层保障时会解析成什么。
+func RawDSNSearchPath(t *testing.T, dsn string) string {
+	t.Helper()
+	raw, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("开裸连接: %v", err)
+	}
+	defer raw.Close()
+	var sp string
+	if err := raw.QueryRow("SHOW search_path").Scan(&sp); err != nil {
+		t.Fatalf("裸连接 SHOW search_path: %v", err)
+	}
+	return sp
 }

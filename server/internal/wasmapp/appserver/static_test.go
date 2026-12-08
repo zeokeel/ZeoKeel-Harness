@@ -102,7 +102,7 @@ func TestStatic_VersionIsolation(t *testing.T) {
 	if gerr != nil {
 		t.Fatalf("读 v1: %v", gerr)
 	}
-	if _, _, derr := serverstore.DeployWasmRelease(t.Context(), e.db, serverstore.DeployWasmReleaseInput{
+	if _, _, derr := e.deployDirect(serverstore.DeployWasmReleaseInput{
 		AppID: appID, ReleaseID: v1Row.ID, Kind: serverstore.DeployKindRollback,
 		Actor: "alice", ActorRole: serverstore.ActorRoleOwner, Message: "回滚到 v1",
 	}); derr != nil {

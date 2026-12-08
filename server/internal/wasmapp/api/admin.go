@@ -857,10 +857,13 @@ func (h *Handlers) approveDeployRelease(ctx context.Context, appID string, app *
 	if g, gerr := serverstore.GetWasmApp(ctx, h.opt.DB, appID); gerr == nil {
 		fresh = g
 	}
+	if changed {
+		// 生效版本已切换：路由缓存与旧版本驻留立即失效（W-9，见 evictApp）。
+		h.evictApp(appID)
+	}
 	if perr := h.applyProjectionForRelease(ctx, appID, fresh, rel); perr != nil {
 		return "", dep, perr
 	}
-	_ = changed
 	return rel.Version, dep, nil
 }
 

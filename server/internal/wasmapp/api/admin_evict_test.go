@@ -62,6 +62,8 @@ func newEvictEnv(t *testing.T) (*testEnv, *evictRecorder) {
 func TestAdminUnpublishEvictsRuntime(t *testing.T) {
 	e, rec := newEvictEnv(t)
 	e.publishOK(e.tokens["alice"], "evict-unpub", "1.0.0", testGuestModule(t), goodConfig())
+	// 发布即生效本身也会通知一次（切换生效版本，AUDIT-2026-12-08 W-9）；本用例只数处置动作。
+	rec.reset()
 
 	e.decodeJSON(e.req(http.MethodPost, "/api/server/admin/wasm-apps/evict-unpub/unpublish", "", nil),
 		http.StatusOK, &struct{}{})
@@ -87,6 +89,8 @@ func TestAdminUnpublishEvictsRuntime(t *testing.T) {
 func TestAdminFreezeEvictsRuntime(t *testing.T) {
 	e, rec := newEvictEnv(t)
 	e.publishOK(e.tokens["alice"], "evict-freeze", "1.0.0", testGuestModule(t), goodConfig())
+	// 发布即生效本身也会通知一次（切换生效版本，AUDIT-2026-12-08 W-9）；本用例只数处置动作。
+	rec.reset()
 
 	e.decodeJSON(e.req(http.MethodPost, "/api/server/admin/wasm-apps/evict-freeze/freeze", "", nil),
 		http.StatusOK, &struct{}{})

@@ -1645,6 +1645,8 @@ func (h *Handlers) commitRelease(c *gin.Context, st *staged, in commitInput) (*r
 		}
 		out.Current = true
 		out.CurrentVersion = in.version
+		// 发布即生效：路由缓存与旧版本驻留立即失效（W-9，见 evictApp）。
+		h.evictApp(in.appID)
 		// 审计：detail 含 deployment_id / version / kind / actor_role（设计 §3.3 不变量）。
 		h.auditApp(in.appID, in.publisher, "wasm_app_deploy",
 			auditDetail(in.appID, in.title, "部署 deployment_id="+strconv.FormatInt(dep.ID, 10)+

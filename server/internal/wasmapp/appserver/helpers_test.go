@@ -405,6 +405,16 @@ func legacyWhitelistConfig(whitelist ...string) string {
 }
 
 // publishApp 建应用 + 版本（资源折成 wasm 自定义段），返回**重新读回**的版本行。
+// deployDirect 绕过 api 直接走部署事务，并模拟 api 部署成功后的路由失效（见 publishApp）。
+func (e *env) deployDirect(in serverstore.DeployWasmReleaseInput) (*serverstore.WasmDeployment, bool, error) {
+	e.t.Helper()
+	dep, changed, err := serverstore.DeployWasmRelease(e.t.Context(), e.db, in)
+	if err == nil && changed {
+		e.srv.routes.invalidate(in.AppID)
+	}
+	return dep, changed, err
+}
+
 func (e *env) publishApp(spec appSpec) *serverstore.WasmRelease {
 	e.t.Helper()
 	if spec.appID == "" {
@@ -465,6 +475,10 @@ func (e *env) publishApp(spec appSpec) *serverstore.WasmRelease {
 	if err := serverstore.SetWasmAppCurrentRelease(ctx, e.db, spec.appID, id); err != nil {
 		e.t.Fatalf("SetWasmAppCurrentRelease: %v", err)
 	}
+	// 生产的发布/部署经 api 的 OnAppEvict → EvictApp 失效路由缓存（AUDIT-2026-12-08 W-9）；
+	// 夹具绕过 api 直接写库，这里只模拟其中"路由失效"那一半 —— 模块/资源缓存的行为
+	// 由各自用例单独断言，不能被一次全量逐出顺手清掉。
+	e.srv.routes.invalidate(spec.appID)
 
 	// assets_dir 列本身保留（DB schema 不动），但发布链路已不再写它、也没有任何代码
 	// 读它 —— 这里只在用例显式要求时写一个值，用来做"它确实不再被读"的反向断言。

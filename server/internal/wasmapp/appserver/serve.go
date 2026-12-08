@@ -62,7 +62,14 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 		edge.WriteAppNotFound(w, r, appID, s.selfOrigin(r))
 		return
 	}
-	app, err := serverstore.GetWasmAppByHost(r.Context(), s.opt.DB, appID)
+	// 路由缓存（W-9，见 routecache.go）：命中时①②都不查库。gen 是查库前的世代号，
+	// 回填时用它判定"期间是否发生过失效"。
+	route, routeGen, routeHit := s.routes.get(appID)
+	app := route.app
+	var err error
+	if !routeHit {
+		app, err = serverstore.GetWasmAppByHost(r.Context(), s.opt.DB, appID)
+	}
 	switch {
 	case errors.Is(err, serverstore.ErrNotFound):
 		// 未登记 ⇒ 404。
@@ -119,7 +126,14 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// ⚠️ 取的是**当前部署指针**（apps.current_release_id）指向的版本，不是 max(id) approved：
 	// 回滚 = 用旧版本再部署一次，只改指针不改 id 顺序（2026-10-22 反证审计 P0）。
 	// 用 LatestApprovedWasmReleaseMeta 会让"回滚"在管理台成功、在用户侧无效。
-	rel, rerr := serverstore.CurrentWasmReleaseMeta(r.Context(), s.opt.DB, appID)
+	rel := route.rel
+	var rerr error
+	if rel == nil {
+		rel, rerr = serverstore.CurrentWasmReleaseMeta(r.Context(), s.opt.DB, appID)
+		if rerr == nil {
+			s.routes.put(appID, routeGen, app, rel)
+		}
+	}
 	switch {
 	case errors.Is(rerr, serverstore.ErrNotFound):
 		s.writeHTMLFailure(w, r, http.StatusNotFound, apperr.CodeNotFound,
@@ -147,7 +161,8 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// ===== ③ 身份（§7.1 身份契约 / §8.2）=====
 	// 身份是**注入**的（客户端已持员工会话，见 client.go）：不读任何 Cookie，
 	// 也不查应用会话表（那张表随旧模型一起删，见迁移 0073）。
-	user := s.clientFrameUser(r.Context(), clientUser, app)
+	// 帧内身份（展示名/部门要多查一次库）推迟到真正交给 wasm 之前再投影（W-9）：
+	// 准入只看"有没有身份"，静态资源与 304 用不到帧。
 
 	// ===== ④ 随包资源 + 应用配置（§4.2 / R24/R25）=====
 	// 随包资源（wasm 自定义段）**不再落盘**（2026-09-20 定案）：这里按
@@ -193,7 +208,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// 历史配置里的 `access=public` 在读取侧即 `login`（`RequiresLogin()` 恒真，
 	// 见 appcfg 的兼容读）：平台没有匿名面，`legacyAnonymous` 那条分支随旧子域路径
 	// 一起删除（W4 的两段时序：W1 清语义 / W4 删代码，见 §8.4）。
-	if cfg.RequiresLogin() && user == nil {
+	if cfg.RequiresLogin() && clientUser == nil {
 		// 客户端模式：没有浏览器换票这一跳，也不该让应用看到匿名身份
 		//（R25 的语义是"要求登录"，不是"尽量登录"）⇒ 结构化 401，由客户端
 		// 引导员工登录后重试。forceJSON=false：页面导航拿可读 HTML，应用内 API
@@ -248,6 +263,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	}
 
 	// ===== ⑧ 交给 wasm（§6.1 ⑤）=====
+	user := s.clientFrameUser(r.Context(), clientUser, app)
 	s.serveWasm(w, r, appID, rel, coldFull, cfg, entry.set, user, sessionKey)
 }
 

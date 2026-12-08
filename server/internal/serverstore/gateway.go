@@ -1412,9 +1412,18 @@ func ModelHasUsage(db *sql.DB, name string) (bool, error) {
 		return false, err
 	}
 	defer rd.Close() //nolint:errcheck // 只读事务回滚
-	var n int
-	err = rd.QueryRow(`SELECT COUNT(*) FROM usage WHERE model = ?`, name).Scan(&n)
-	return n > 0, err
+	return modelHasUsageQ(rd, name)
+}
+
+// modelHasUsageQ 是存在性判定的唯一语句实现。
+//
+// S-12（AUDIT-2026-12-08）：用 EXISTS 而不是 COUNT(*) —— 只需知道"有没有"，
+// 命中第一行（idx_usage_model_time）即停；COUNT(*) 要数完该模型在全部保留期分区里的
+// 每一行，而 ModelHasUsageTx 还是在持 models 行锁时执行的。
+func modelHasUsageQ(q rowQuerier, name string) (bool, error) {
+	var has bool
+	err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM usage WHERE model = ?)`, name).Scan(&has)
+	return has, err
 }
 
 // ModelHasUsageTx 是 ModelHasUsage 的**调用方事务**形态（R16C-01）。
@@ -1424,11 +1433,7 @@ func ModelHasUsage(db *sql.DB, name string) (bool, error) {
 // 连接 —— 池上限 = 并发数时两边互等，且 `BeginTx(context.Background())` 没有 deadline
 // ⇒ 池不可恢复（R14-K 的 AST 守卫当场点出这条 hold-and-wait，本函数就是它的修法）。
 func ModelHasUsageTx(tx *sql.Tx, name string) (bool, error) {
-	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM usage WHERE model = ?`, name).Scan(&n); err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return modelHasUsageQ(tx, name)
 }
 
 // DeleteModel removes a model;若被删模型是 gateway.default_model,重置为空串

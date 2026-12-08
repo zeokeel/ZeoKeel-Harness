@@ -429,6 +429,7 @@ var r13geSearchPathInventory = map[string]r13gePinMode{
 	"DeleteModelTx":                     r13geViaCaller, // gateway.go
 	"UpdateModelTx":                     r13geViaCaller, // gateway.go —— R16C-01：llmgateway admin 的"改价 + 审计"同事务
 	"ModelHasUsageTx":                   r13geViaCaller, // gateway.go —— R16C-01：updateModel 的改名防护（事务内读，避免 hold-and-wait）
+	"modelHasUsageQ":                    r13geViaCaller, // gateway.go —— S-12：ModelHasUsage / ModelHasUsageTx 共用的 EXISTS 语句
 	"GetGatewayProviderTx":              r13geViaCaller, // gateway.go
 	"GetModelTx":                        r13geViaCaller, // gateway.go
 	"SetSettingTx":                      r13geViaCaller, // settings.go
@@ -487,6 +488,7 @@ var r13geViaCallerOwners = map[string]string{
 	"DeleteModelTx":               "DeleteModel（usageWriteTx）/ llmgateway admin 的显式事务",
 	"UpdateModelTx":               "UpdateModel（usageWriteTx）/ llmgateway admin 的改价事务（R16C-01：审计同事务）",
 	"ModelHasUsageTx":             "llmgateway admin 的 updateModel 事务（R16C-01：避免事务内 hold-and-wait）",
+	"modelHasUsageQ":              "ModelHasUsage（newUsageReadConn）/ ModelHasUsageTx（调用方已钉事务）",
 	"SyncProviderModelsTx":        "SyncProviderModel 的调用方事务（llmgateway admin，已钉）",
 	"UpdateGatewayProviderTx":     "llmgateway admin 的 provider 更新事务（usageWriteTx 同源）",
 	"AddExcludedModelTx":          "llmgateway admin 的排除名单事务",

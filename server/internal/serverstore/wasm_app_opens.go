@@ -377,14 +377,14 @@ func SetUsageAppID(db *sql.DB, id int64, appID string) error {
 	}
 	// R13-GE（V2-2 写面同族）：usage 的池上写入口经唯一实现 withUsageSearchPath。
 	return withUsageSearchPath(db, func(tx *sql.Tx) error {
-		return setUsageAppIDTx(tx, id, label)
+		return setUsageAppIDTx(tx, db, id, label)
 	})
 }
 
 // setUsageAppIDTx 是归因写入的**唯一一份语句实现**（只碰 app_id 这一列）。
-func setUsageAppIDTx(tx *sql.Tx, id int64, label string) error {
-	_, err := tx.Exec(`UPDATE usage SET app_id = ? WHERE id = ?`, label, id)
-	return err
+// scope 只用于查 S-2 的分区键记忆（带上 created_at ⇒ 单分区定位）。
+func setUsageAppIDTx(tx *sql.Tx, scope *sql.DB, id int64, label string) error {
+	return execUsageRowByID(tx, scope, id, `UPDATE usage SET app_id = ?`, label)
 }
 
 // SetUsageAppIDVerified 是**带存在性校验**的归因写入（R14-K · D-04）：在**同一个已钉
@@ -422,7 +422,7 @@ func SetUsageAppIDVerified(db *sql.DB, id int64, appID string) (bool, error) {
 			return nil
 		}
 		written = true
-		return setUsageAppIDTx(tx, id, label)
+		return setUsageAppIDTx(tx, db, id, label)
 	})
 	if err != nil {
 		return false, err

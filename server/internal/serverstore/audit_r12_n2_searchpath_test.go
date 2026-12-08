@@ -418,7 +418,7 @@ var r13geSearchPathInventory = map[string]r13gePinMode{
 	"moveRowsIntoUsage":                    r13gePinned,    // usage_ledger.go
 	"probeUsagePartitionBudget":            r13gePinned,    // partitions.go
 	"reclaimUsagePartitionAtomically":      r13gePinned,    // usage_ledger.go
-	"recordUsageKindAtCached":              r13gePinned,    // usage.go
+	"insertUsageRow":                       r13gePinned,    // usage.go（recordUsageKindAtCached 的落账事务）
 	"updateUsageTokensAtCached":            r13gePinned,    // usage.go
 	"usageMonthHasDetail":                  r13gePinned,    // usage_ledger.go
 	"usageMonthDetailAhead":                r13gePinned,    // usage_ledger.go —— R24-X4 B4：可比事实上界探测（newUsageReadConn）

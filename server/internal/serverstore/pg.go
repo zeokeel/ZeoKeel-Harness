@@ -76,6 +76,8 @@ const (
 	pgSQLStateUniqueViolation = "23505"
 	// 23503 外键冲突。
 	pgSQLStateForeignKeyViolation = "23503"
+	// 42P01 关系不存在（计量写入撞上被摘掉的 usage 树时，S-4 的就绪记忆据此失效）。
+	pgSQLStateUndefinedTable = "42P01"
 )
 
 // pgSQLStateCodes 是 pgErrorCode 回落路径会去错误串里找的码集合。
@@ -92,6 +94,7 @@ var pgSQLStateCodes = []string{
 	pgSQLStateUniqueViolation,
 	pgSQLStateForeignKeyViolation,
 	pgSQLStateLockNotAvailable,
+	pgSQLStateUndefinedTable,
 }
 
 // pgErrorCode 抽出 err 携带的 PG SQLSTATE 码，两级判定：

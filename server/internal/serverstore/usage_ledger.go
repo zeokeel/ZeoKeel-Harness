@@ -2396,6 +2396,9 @@ func CleanupUsageRetention(db *sql.DB) (err error) {
 		round.EndedAt = time.Now()
 		recordUsageRetentionRound(round, err)
 	}()
+	// S-4（AUDIT-2026-12-08）：本轮可能 DETACH/DROP 分区 ⇒ 写入热路径的"分区就绪"
+	// 记忆整库作废（无论本轮成败：失败的轮次也可能已经动过一部分关系）。
+	defer usagePartitionsReady.forgetDB(db)
 
 	n, err := EffectiveRetentionMonths(db)
 	if err != nil {

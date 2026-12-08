@@ -70,6 +70,10 @@ func resetSharedLimitersForTest() {
 	// 2026-11-03:扫码登录的容量拒绝计数是同一类包级单例(生产读者 =
 	// server-info 的 qr.capacity_rejections),沿用同一条复位纪律。
 	qrFlowCapacityRejections.Store(0)
+	// A-1（AUDIT-2026-12-08）：限流审计节流器同样是包级单例，键含库指针（会被复用）。
+	rateLimitedAudit.mu.Lock()
+	rateLimitedAudit.entries = map[string]*throttledAuditEntry{}
+	rateLimitedAudit.mu.Unlock()
 }
 
 // ipBucketCount 白盒观测共享 IP 桶里某个键当前的失败次数。

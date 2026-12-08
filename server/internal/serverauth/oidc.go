@@ -316,7 +316,7 @@ func (a *API) handleOIDCLoginWith(p BrowserProvider) gin.HandlerFunc {
 		// (loginIPBudgetKey 的注释),所以不留第二个构造点。
 		flowKey := oidcFlowBudgetKey(c)
 		if a.oidcFlowLimiter.blocked(flowKey) {
-			_ = serverstore.AuditLog(a.DB, "oidc-login", "login_fail", "rate_limited ip="+c.ClientIP())
+			rateLimitedAudit.record(a.DB, c.ClientIP(), "oidc-login", "login_fail", "rate_limited")
 			writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "登录请求过于频繁,请稍后再试")
 			return
 		}
@@ -349,10 +349,8 @@ func (a *API) handleOIDCLoginWith(p BrowserProvider) gin.HandlerFunc {
 		//     不落在客户端可见面。
 		recordFlowCapacityRejection := func(reason string) {
 			oidcFlowCapacityRejections.Add(1)
-			if a.DB != nil {
-				_ = serverstore.AuditLog(a.DB, "oidc-login", "oidc_flow_capacity",
-					"capacity_rejected reason="+reason+" ip="+c.ClientIP())
-			}
+			rateLimitedAudit.record(a.DB, c.ClientIP(), "oidc-login", "oidc_flow_capacity",
+				"capacity_rejected reason="+reason)
 		}
 		state, err := randomHex(16)
 		if err != nil {
@@ -470,7 +468,7 @@ func (a *API) handleOIDCCallbackWith(p BrowserProvider) gin.HandlerFunc {
 		// 2026-09-23 E-01:allow 判定即记账(成功回调由 oidcCallbackSucceeded 清空)
 		// —— 旧"只对失败回调计数"由调用方 record,并发回调同样能穿透。
 		if !a.oidcCallbackAllowed(c) {
-			_ = serverstore.AuditLog(a.DB, "oidc-callback", "login_fail", "rate_limited ip="+c.ClientIP())
+			rateLimitedAudit.record(a.DB, c.ClientIP(), "oidc-callback", "login_fail", "rate_limited")
 			return
 		}
 		// 先取出 returnServer(HandleCallback 会删除 state,state 单次使用)

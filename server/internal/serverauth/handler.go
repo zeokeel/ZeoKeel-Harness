@@ -562,7 +562,7 @@ func (a *API) handleLogin(c *gin.Context) {
 		return
 	}
 	if !a.loginAllowed(c, req.Username) {
-		_ = serverstore.AuditLog(a.DB, req.Username, "login_fail", "rate_limited ip="+c.ClientIP())
+		rateLimitedAudit.record(a.DB, c.ClientIP(), req.Username, "login_fail", "rate_limited")
 		return
 	}
 

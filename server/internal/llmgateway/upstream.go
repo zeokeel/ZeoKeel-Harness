@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sync"
 	"time"
 
 	"github.com/zeokeel/zeokeel-harness/server/internal/serverstore"
@@ -35,12 +34,10 @@ func safeModelForLog(model string) string {
 // 30s TTL 内管理端变更最多延迟 30s 生效(路由一致性可接受,换来热路径 0 DB)。
 const upstreamTTL = 30 * time.Second
 
-var (
-	upstreamCacheMu sync.Mutex
-	upstreamCache   []Upstream
-	upstreamCacheAt time.Time
-	upstreamCacheDB *sql.DB // 缓存绑定的 DB 实例:不同 DB(测试)不共享
-)
+// upstreamCache 是路由缓存:按 *sql.DB 隔离(测试逐用例建库),过期后由一个调用方
+// 在锁外重载、其余调用方先用旧值(S-11 singleflight);InvalidateUpstreams 之后
+// 所有调用方等新值(M-2)。
+var upstreamCache = refreshCache[[]Upstream]{ttl: upstreamTTL}
 
 // notifyModelsChanged 是 provider/模型配置写入**提交后**的唯一通知出口
 // (AUDIT-2026-12-08 M-2)。直接失效本包的路由缓存,不依赖 serverstore 回调是否注册:
@@ -54,36 +51,10 @@ func notifyModelsChanged() {
 }
 
 // InvalidateUpstreams 主动失效上游缓存(管理端增删 provider/模型时调用)。
-func InvalidateUpstreams() {
-	upstreamCacheMu.Lock()
-	defer upstreamCacheMu.Unlock()
-	upstreamCache = nil
-	upstreamCacheDB = nil
-}
+func InvalidateUpstreams() { upstreamCache.invalidate() }
 
-// withCache 包装 LoadUpstreams 内部逻辑,附加缓存(供测试无缓存路径)。
-// 兼容签名:测试直接调 LoadUpstreams;缓存命中返回上次结果。
-// DB 实例绑定:测试用独立临时库(不同 *sql.DB),缓存按 DB 隔离——
-// 同一进程内不同 DB 的测试不会相互污染。
 func loadUpstreamsCached(db *sql.DB) ([]Upstream, error) {
-	upstreamCacheMu.Lock()
-	if upstreamCache != nil && upstreamCacheDB == db && time.Since(upstreamCacheAt) < upstreamTTL {
-		c := upstreamCache
-		upstreamCacheMu.Unlock()
-		return c, nil
-	}
-	upstreamCacheMu.Unlock()
-
-	ups, err := loadUpstreamsDB(db)
-	if err != nil {
-		return nil, err
-	}
-	upstreamCacheMu.Lock()
-	upstreamCache = ups
-	upstreamCacheAt = time.Now()
-	upstreamCacheDB = db
-	upstreamCacheMu.Unlock()
-	return ups, nil
+	return upstreamCache.get(db, true, func() ([]Upstream, error) { return loadUpstreamsDB(db) })
 }
 
 // LoadUpstreams returns all enabled providers with their model lists.

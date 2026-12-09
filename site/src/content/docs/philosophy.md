@@ -69,7 +69,7 @@ ZeoKeel Harness 不是「一堆功能的集合」，而是一组**有明确边�
 - 权限是**两个旋钮**（沙箱 + 审批）捆成的预设，上游 `packages/interaction/permission-presets` 的默认表只有 `workspace-write`（+ 审批 `ask`）与 `danger-full-access`（+ 审批 `never`），新会话默认就是前者；审批是**逐次**的，没有「总是允许」。
 - 沙箱按平台落地：Linux 走 Landlock、Windows 走目录 ACL、macOS 走 Seatbelt；Windows 上 `workspace-write` 需要先给工作区根写 DACL，拿不到就 **fail-closed**（该工作区每条命令都起不来），报错明说这是目录 DACL 而不是命令语法问题。
 - 本地写面要求**持有性证明**：`packages/host/desktop/src/write-proof.ts` 对非 GET 请求校验上游 `connection` 的 `dsh-auth-*` cookie，证明不足返回 403，证明机制缺席返回 503——绝不放行。
-- 连接器出站是 fail-closed 的：`packages/host/connectors/src/outbound.ts` 只允许 https（或回环 http），拒绝私网/链路本地/元数据地址，`redirect: 'manual'` 不跟随 3xx；域名解析不可验证（解析失败、超时、空答案）与解析到非公网**同等拒绝**，并把已校验的地址钉给连接使用，杜绝「判完了再解析一次」的 TOCTOU。
+- 连接器出站的默认拒绝落在**传输层**，不是地址白名单：`packages/host/connectors/src/outbound.ts` 接受 http/https 的任意主机（公网、私网、回环、IP 字面量、单标签内网名；访问控制归连接器目录的所有者），拒绝的是传输层不会说或不该说的东西——不可解析的 URL、非 http(s)、URL 里的 `user:password@`；`redirect: 'manual'` 不跟随 3xx，域名只解析一次并把地址钉给连接（杜绝「判完了再解析一次」的 TOCTOU），解析失败/超时/空答案一律 fail-closed 拒绝连接，所有请求都带截止时间与响应体上限。
 - 渲染进程默认没有任何权限：主窗口的权限处理器对非本应用顶层文档一律拒绝，只对本安装回环源的顶层文档放行剪贴板（内嵌浏览器与应用窗口各有自己的权限面）。
 - 出站代理默认禁止：`packages/host/desktop/src/network-policy.ts` 忽略系统代理、代理环境变量、PAC 与 `--proxy-server`；退路只有渠道字段 `desktop.allow_system_proxy` 或**真实进程环境变量** `ZEOKEEL_ALLOW_SYSTEM_PROXY=1`。
 - 服务端侧同样是默认拒绝：项目内容未授权不可见（404 不泄露存在性），管理面每条路由都要申报权限点，登录限流只对**失败**计数（成功即清空）。

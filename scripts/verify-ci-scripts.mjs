@@ -7083,6 +7083,9 @@ exit 0
     }
   }
   // 三个平台各自都要有"tag 传全量"的上传步骤。
+  // 2026-12-09（2026-12-08 审计 P3-3）：循环此前只有 Linux / Windows —— macOS 的非 tag
+  // fallback 从来没被这条反向判据覆盖（删掉 mac fallback 的那次改动也就没有判据看守）。
+  // 三个平台都是"只在 tag 上打包"，任何 official-only fallback 都是死代码。
   //
   // 2026-12-08 改判据(用户拍板"PR 不需要可下载安装包",见
   // docs/decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md):
@@ -7096,7 +7099,7 @@ exit 0
   //   ② tag 上传必须覆盖 client-assets/(品牌产物由 transfer 搬走后剩下的 official/beta)。
   // 另外补一条**反向**判据:若有人把 fallback 步骤加回来,必须同时把 job 的 `if:`
   // 放宽 —— 只加步骤不改 `if:` 就是死代码,这里主动报出来。
-  for (const artifact of ['desktop-Linux', 'desktop-Windows-installer']) {
+  for (const artifact of ['desktop-Linux', 'desktop-Windows-installer', 'desktop-macOS']) {
     const names = []
     for (const [id, steps] of jobs) {
       for (const candidate of steps) {

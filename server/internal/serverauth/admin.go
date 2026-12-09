@@ -1232,6 +1232,13 @@ func (a *AdminAPI) usage(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// AUDIT-2026-12-08 A-7：窗口跨度上限必须与 /usage/overview、/usage/requests 同
+	// 口径。此前只有后两者接了这道闸，而本端点（只读 auditor 角色即可调用、用量
+	// 中心的 models/members/departments 页直接打它）仍接受任意 from/to ⇒ 一次请求
+	// 触发全保留期聚合。校验必须在任何聚合之前（此处还没有任何 DB 往返）。
+	if !usageWindowWithinMax(c, from, to) {
+		return
+	}
 	group := c.DefaultQuery("group", "day")
 	if group != "day" && group != "week" && group != "month" && group != "model" &&
 		group != "user" && group != "dept" && group != "provider" {

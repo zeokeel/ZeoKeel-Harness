@@ -51,3 +51,50 @@ func TestA7UsageWindowBoundary(t *testing.T) {
 		}
 	}
 }
+
+// A-7 回归（审计 P2-2）：主聚合端点 GET /api/server/admin/usage（只读 auditor 角色
+// 可达，用量中心的 models/members/departments 页直接打它）原来没有窗口上限 ——
+// 大窗口会直接进入聚合（修前 nil DB 下 panic，真库下做全保留期聚合）。修后必须与
+// overview/requests 同口径，在任何聚合之前回 400 VALIDATION。
+func TestA7UsageEndpointRejectsWideWindow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	a := &AdminAPI{} // 校验在 DB 之前：nil DB 也安全，证明没有进入聚合
+	r := gin.New()
+	r.GET("/usage", a.usage)
+
+	for _, q := range []string{
+		"from=2000-01-01&to=2026-12-09&group=day",
+		"from=2026-01-01&to=2026-04-01&group=model", // 91 天（闭区间）
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/usage?"+q, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d %s, want 400", q, w.Code, w.Body.String())
+		}
+		if code := errorCode(t, w.Body.String()); code != "VALIDATION" {
+			t.Fatalf("%s: code = %q, want VALIDATION", q, code)
+		}
+	}
+}
+
+// TestA7UsageEndpointAcceptsNormalWindow：90 天以内照常聚合（真实 DB；空库也必须
+// 200 而不是被窗口闸误伤）。
+func TestA7UsageEndpointAcceptsNormalWindow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := mustDB(t)
+	a := &AdminAPI{DB: db}
+	r := gin.New()
+	r.GET("/usage", a.usage)
+
+	for _, q := range []string{
+		"from=2026-12-01&to=2026-12-08&group=day",
+		"from=2026-12-01&to=2026-12-08&group=model",
+		"from=2026-12-01&to=2026-12-08&group=user",
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/usage?"+q, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d %s, want 200", q, w.Code, w.Body.String())
+		}
+	}
+}

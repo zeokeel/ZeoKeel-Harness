@@ -890,8 +890,10 @@ func TestAdminUsageCost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// group=model:单桶,避免按日补零把 rows[0] 变成 2000 年的空桶
-	w, out = doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from=2000-01-01&to=2100-12-31", "", hdr())
+	// group=model:单桶,避免按日补零把 rows[0] 变成 2000 年的空桶。
+	// A-7：窗口跨度上限 90 天（与 overview/requests 同口径），用北京当日做窄窗口。
+	today := serverstore.BeijingNow().Format("2006-01-02")
+	w, out = doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from="+today+"&to="+today, "", hdr())
 	if w.Code != http.StatusOK {
 		t.Fatalf("usage: %d %s", w.Code, w.Body.String())
 	}
@@ -1199,20 +1201,21 @@ func TestAdminUsageAggregateModelKindFilter(t *testing.T) {
 	if _, err := serverstore.RecordUsageKind(db, uid, "vision-model", 2000, 800, "chat"); err != nil {
 		t.Fatal(err)
 	}
-	// 无过滤:两模型都有(group=model 无补零桶)
-	_, all := doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from=2000-01-01&to=2100-12-31", "", hdr)
+	// 无过滤:两模型都有(group=model 无补零桶)。A-7：窗口跨度上限 90 天，用北京当日。
+	today := serverstore.BeijingNow().Format("2006-01-02")
+	_, all := doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from="+today+"&to="+today, "", hdr)
 	rows := all["rows"].([]any)
 	if len(rows) != 2 {
 		t.Fatalf("aggregate rows = %v, want 2 models", rows)
 	}
 	// model 过滤:只含 text-model
-	_, mf := doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from=2000-01-01&to=2100-12-31&model=text-model", "", hdr)
+	_, mf := doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from="+today+"&to="+today+"&model=text-model", "", hdr)
 	rows2 := mf["rows"].([]any)
 	if len(rows2) != 1 || rows2[0].(map[string]any)["prompt_tokens"].(float64) != 1000 {
 		t.Fatalf("model filter rows = %v", rows2)
 	}
 	// kind 过滤:不存在的 kind → 空结果
-	_, kf := doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from=2000-01-01&to=2100-12-31&kind=search", "", hdr)
+	_, kf := doJSON(t, r, "GET", "/api/server/admin/usage?group=model&from="+today+"&to="+today+"&kind=search", "", hdr)
 	rows3 := kf["rows"]
 	if rows3 == nil || len(rows3.([]any)) != 0 {
 		t.Fatalf("kind filter rows = %v, want empty", rows3)

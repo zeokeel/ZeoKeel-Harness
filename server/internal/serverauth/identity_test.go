@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -512,8 +513,9 @@ func TestLookupExternalIdentityUnavailableAndNotFound(t *testing.T) {
 		http.NotFound(w, r)
 	})
 	saveIdentitySettings(t, db, srv.URL+"/internal/v1/identity/resolve", "tok", false, "wecom", true, 3000)
-	if _, err := LookupExternalIdentity(context.Background(), db, "wecom", "u1"); err == nil {
-		t.Fatal("404 must be reported as unavailable")
+	// A-6（AUDIT-2026-12-08）：404 是"明确没有绑定"，与服务故障区分。
+	if _, err := LookupExternalIdentity(context.Background(), db, "wecom", "u1"); !errors.Is(err, ErrExternalIdentityNotBound) {
+		t.Fatalf("404 must be reported as not bound, got %v", err)
 	}
 
 	// endpoint/token 缺失时不得发起请求（未配置 = 回退扫码，不是登录失败）。

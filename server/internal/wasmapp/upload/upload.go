@@ -160,9 +160,11 @@ type Store struct {
 	opt  Options
 	root string
 
-	// lockMu 保护 locks 表本身；每个会话一把独立的 mutex（见 lockSession）。
-	lockMu sync.Mutex
-	locks  map[string]*sessionLock
+	// lockMu 保护 locks / pubLocks 两张表本身；每个会话一把独立的 mutex（见 lockSession），
+	// 每个发起者一把开会话 mutex（见 lockPublisher）。
+	lockMu   sync.Mutex
+	locks    map[string]*sessionLock
+	pubLocks map[string]*sessionLock
 
 	// doneMu 保护"已完成会话 → 成功响应体"的幂等重放缓存。
 	doneMu    sync.Mutex
@@ -196,10 +198,11 @@ func New(opt Options) *Store {
 		opt.Logger = log.Printf
 	}
 	return &Store{
-		opt:   opt,
-		root:  filepath.Join(opt.DataRoot, limits.AppsDirName, DirName),
-		locks: map[string]*sessionLock{},
-		done:  map[string]completedEntry{},
+		opt:      opt,
+		root:     filepath.Join(opt.DataRoot, limits.AppsDirName, DirName),
+		locks:    map[string]*sessionLock{},
+		pubLocks: map[string]*sessionLock{},
+		done:     map[string]completedEntry{},
 	}
 }
 
@@ -399,11 +402,24 @@ func (s *Store) lockSession(id string) func() {
 	if !ValidID(id) {
 		return func() {}
 	}
+	return s.lockKeyed(s.locks, id)
+}
+
+// lockPublisher 是"开会话"的每发起者互斥（AUDIT-2026-12-08 W-4）：Create 的
+// "统计该用户已有会话 → 建目录写 meta"必须是一个临界区，否则并发 Create 各自读到
+// 旧计数、全部通过，会话数与磁盘配额两道闸门都能被绕过（实测 32 并发成功 15 个）。
+// 只按发起者串行：不同用户的开会话互不影响。
+func (s *Store) lockPublisher(publisher string) func() {
+	return s.lockKeyed(s.pubLocks, publisher)
+}
+
+// lockKeyed 是按键互斥 + 无人使用即回收表项的共用实现。
+func (s *Store) lockKeyed(table map[string]*sessionLock, key string) func() {
 	s.lockMu.Lock()
-	lk := s.locks[id]
+	lk := table[key]
 	if lk == nil {
 		lk = &sessionLock{}
-		s.locks[id] = lk
+		table[key] = lk
 	}
 	lk.waiters++
 	s.lockMu.Unlock()
@@ -413,11 +429,11 @@ func (s *Store) lockSession(id string) func() {
 		lk.mu.Unlock()
 		s.lockMu.Lock()
 		lk.waiters--
-		// 无人持有且无人在等 ⇒ 回收表项（锁表因此只与"同时在用的会话数"同阶）。
+		// 无人持有且无人在等 ⇒ 回收表项（锁表因此只与"同时在用的键数"同阶）。
 		// 回收与新建都在 lockMu 之下，且等待者计数在加锁**之前**已 +1 ⇒
 		// 不存在"新来的拿到新锁、旧的等待者拿到旧锁"的双持有窗口。
 		if lk.waiters <= 0 {
-			delete(s.locks, id)
+			delete(table, key)
 		}
 		s.lockMu.Unlock()
 	}
@@ -504,6 +520,9 @@ func (s *Store) Create(publisher string, in CreateInput) (*Session, *apperr.Erro
 			WithHint("请增大 chunk_bytes（每片 ≤ " + humanBytes(limits.UploadChunkMaxBytes) + "）")
 	}
 
+	// 统计与建目录在同一临界区（W-4，见 lockPublisher）。
+	releasePub := s.lockPublisher(publisher)
+	defer releasePub()
 	now := s.now()
 	// 每用户并发会话数与磁盘配额：先回收该用户**已过期**的会话，再判定。
 	// 顺序有语义：过期会话不该继续占着槽位（那会让"等 30 分钟"变成唯一的自救方式）。
@@ -550,8 +569,7 @@ func (s *Store) Create(publisher string, in CreateInput) (*Session, *apperr.Erro
 	//     ">8 MiB 走分片 + 续传"，而每个用户的编译并发恒为 1 ⇒ 大会话本来就是串行用的），
 	//     而一条真的会触发的闸门能防住"循环开会话占盘"。
 	//
-	// 已知边界（如实记录）：Create 不是原子的（两个并发 Create 可能各读到旧值，都通过判定），
-	// 瞬时上界因此最多超出一笔（+WasmMaxBytes）。会话数闸门有同样的性质。
+	// 并发：同一发起者的 Create 由 lockPublisher 串行（W-4），两道闸门都是严格上界。
 	quota := int64(limits.UploadDiskQuotaPerUserBytes)
 	if reserved+in.TotalBytes > quota {
 		return nil, apperr.Newf(apperr.CodeBodyTooLarge,
@@ -608,18 +626,105 @@ func (s *Store) Create(publisher string, in CreateInput) (*Session, *apperr.Erro
 // 幂等：同一 index 重复上传是**覆盖**该片（续传的自然语义 —— 客户端不知道上一次
 // 那片到底落盘了没有，重传必须能修好一个截断的片）。
 //
-// body 已经在内存里（api 层读体时已按 Content-Length + MaxBytesReader 限过一次）。
-// 这里再判一次尺寸是**唯一权威**：本包的调用者不止 HTTP 层，不变量的归属必须是本包。
-//
-// 关键顺序（§4.2「单片超限 ⇒ 413 且不落盘」）：**全部尺寸/累计判定都在写文件之前**。
+// body 已在内存里的便捷入口（测试与非 HTTP 调用者）；HTTP 层走 PutFrom 流式写盘。
 func (s *Store) Put(publisher, id string, index int, body []byte) (*Session, *apperr.Error) {
+	return s.PutFrom(publisher, id, index, int64(len(body)), func(dst io.Writer) *apperr.Error {
+		if _, err := dst.Write(body); err != nil {
+			return internalErr("分片写入失败", err)
+		}
+		return nil
+	})
+}
+
+// PutFrom 写入第 index 片，片内容由 copyBody 流式写进临时文件。
+//
+// 为什么要流式 + 两段锁（AUDIT-2026-12-08 W-3）：修前 api 层先把请求体读满 8 MiB
+// 再交给存储层校验归属，任意登录用户对不存在/别人的 upload_id 并发请求，每连接都常驻
+// 8 MiB。现在顺序是：
+//
+//  1. 会话锁内：归属/过期（openLocked）→ 序号 → 单片尺寸 → 增量累计，全部用**声明**
+//     尺寸判定 —— §4.2「超限 ⇒ 拒绝且不落盘」仍在读第一个字节之前成立；
+//  2. 释放会话锁，把请求体流式写进**本请求独占**的临时文件（同会话的并行分片照样并行
+//     收取，慢客户端也不会把 status/complete 卡在锁上）；实际字节数必须等于声明尺寸；
+//  3. 重新取会话锁：会话可能已被 complete/discard/过期回收 ⇒ 删临时文件并按当时的
+//     状态报错；否则**重新判一遍**全部闸门（别的请求可能已改写同一片或别的片），
+//     再 rename 落位、更新 meta。complete 与"落位"仍在同一把会话锁下互斥。
+//
+// 临时文件名 `chunk-<i>.<随机>.tmp`：scanChunks 只认无后缀的 `chunk-<数字>`，
+// 不会把在途文件当成已收片；进程崩溃留下的残件由 Cleanup 的 removeStaleTemps 回收。
+func (s *Store) PutFrom(publisher, id string, index int, size int64, copyBody func(dst io.Writer) *apperr.Error) (*Session, *apperr.Error) {
 	dir, derr := s.dirChecked(id)
 	if derr != nil {
 		return nil, derr
 	}
+	if _, gerr := s.putGatesLocked(dir, publisher, id, index, size); gerr != nil {
+		return nil, gerr
+	}
+
+	tmp, cerr := os.CreateTemp(dir, s.chunkName(index)+".*"+tmpSuffix)
+	if cerr != nil {
+		// 目录在两段锁之间被 complete/discard 删掉：与"不存在"同解。
+		if errors.Is(cerr, os.ErrNotExist) {
+			return nil, NotFoundError()
+		}
+		return nil, internalErr("分片写入失败", cerr)
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	cw := &countingWriter{w: tmp}
+	berr := copyBody(cw)
+	if closeErr := tmp.Close(); berr == nil && closeErr != nil {
+		berr = internalErr("分片写入失败", closeErr)
+	}
+	if berr != nil {
+		return nil, berr
+	}
+	if cw.n != size {
+		return nil, apperr.New(apperr.CodeValidation, "分片实际字节数与声明不符（上传被中断）").
+			WithDetail("index", index).
+			WithDetail("declared_bytes", size).
+			WithDetail("got_bytes", cw.n).
+			WithHint("直接重传该片即可：同一序号是覆盖语义，重传不会产生重复片")
+	}
+
 	release := s.lockSession(id)
 	defer release()
+	sess, gerr := s.putGatesHeld(dir, publisher, id, index, size)
+	if gerr != nil {
+		return nil, gerr
+	}
+	if err := os.Rename(tmpPath, s.chunkPath(dir, index)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, NotFoundError()
+		}
+		return nil, internalErr("分片落位失败", err)
+	}
+	keep = true
+	sess.Received = mergeIndex(sess.Received, index)
+	sess.receivedBytes += size
+	// meta.json 是**持久镜像**（磁盘目录才是真源）：崩在 rename 与 writeMeta 之间时，
+	// 下一次读取会用目录扫描把这一片补回来（见 openLocked）—— 这正是"续传不丢片"。
+	if werr := s.writeMeta(dir, sess); werr != nil {
+		return nil, internalErr("上传会话元数据更新失败", werr)
+	}
+	return sess, nil
+}
 
+// putGatesLocked 取会话锁跑一遍 putGatesHeld（PutFrom 第 1 段）。
+func (s *Store) putGatesLocked(dir, publisher, id string, index int, size int64) (*Session, *apperr.Error) {
+	release := s.lockSession(id)
+	defer release()
+	return s.putGatesHeld(dir, publisher, id, index, size)
+}
+
+// putGatesHeld 是写一片前的全部闸门（调用方持有会话锁）。返回的会话里 receivedBytes
+// 已扣掉本片旧内容，调用方落位后加上 size 即为新累计。
+func (s *Store) putGatesHeld(dir, publisher, id string, index int, size int64) (*Session, *apperr.Error) {
 	sess, oerr := s.openLocked(dir, publisher, id, s.now())
 	if oerr != nil {
 		return nil, oerr
@@ -628,42 +733,35 @@ func (s *Store) Put(publisher, id string, index int, body []byte) (*Session, *ap
 	if index < 0 || index >= count {
 		return nil, indexErr(index, count)
 	}
-	if serr := checkChunkSize(index, count, int64(len(body))); serr != nil {
+	if serr := checkChunkSize(index, count, size); serr != nil {
 		return nil, serr
 	}
 	// 增量闸门：累计（不含本片旧内容）加上这一片不得越过 total_bytes。
 	// 必须先扣掉"本片已收到的旧尺寸"，否则重传一片会被自己上一次的字节挤爆。
-	incoming := int64(len(body))
 	if prev, ok := s.chunkSize(dir, index); ok {
 		sess.receivedBytes -= prev
 	}
-	if sess.receivedBytes+incoming > sess.TotalBytes {
-		return nil, totalOverflowErr(sess.receivedBytes, incoming, sess.TotalBytes)
+	if sess.receivedBytes+size > sess.TotalBytes {
+		return nil, totalOverflowErr(sess.receivedBytes, size, sess.TotalBytes)
 	}
 	// 纵深防御：total_bytes 已在 Create 卡过 32 MiB，这里再按实际累计判一次
 	// （meta.json 若被外部改坏，也不能让内存分配越过 WasmMaxBytes）。
-	if sess.receivedBytes+incoming > limits.WasmMaxBytes {
-		return nil, chunkTooLargeErr(sess.receivedBytes+incoming, limits.WasmMaxBytes)
-	}
-
-	// 原子落盘：写 `<dir>/chunk-<i>.tmp` 再 rename（崩溃不会留下截断的片）。
-	tmp := s.chunkPath(dir, index) + tmpSuffix
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return nil, internalErr("分片写入失败", err)
-	}
-	if err := os.Rename(tmp, s.chunkPath(dir, index)); err != nil {
-		_ = os.Remove(tmp)
-		return nil, internalErr("分片落位失败", err)
-	}
-	sess.Received = mergeIndex(sess.Received, index)
-	sess.receivedBytes += incoming
-	// meta.json 是**持久镜像**（磁盘目录才是真源）：崩在 rename 与 writeMeta 之间时，
-	// 下一次读取会用目录扫描把这一片补回来（见 openLocked）—— 这正是"续传不丢片"。
-	if werr := s.writeMeta(dir, sess); werr != nil {
-		return nil, internalErr("上传会话元数据更新失败", werr)
+	if sess.receivedBytes+size > limits.WasmMaxBytes {
+		return nil, chunkTooLargeErr(sess.receivedBytes+size, limits.WasmMaxBytes)
 	}
 	return sess, nil
+}
+
+// countingWriter 记录写入的字节数（PutFrom 核对"实际 == 声明"）。
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // checkChunkSize 是单片尺寸规则（PUT 与 complete 的**同一份**判据）。

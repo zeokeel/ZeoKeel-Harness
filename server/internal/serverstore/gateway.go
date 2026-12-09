@@ -859,7 +859,14 @@ func InvalidateModelConfig() { modelConfigCache.invalidateAll() }
 // 都可能，`err=nil`，所有健康出口报绿）。`*Q` 变体是这些函数的**唯一语句实现**：
 // q 是已钉事务的语句入口，scope 只用于 TTL 缓存的作用域绑定（缓存按原池绑定，
 // 钉 search_path 不改变缓存语义）。
+//
+// S-3（AUDIT-2026-12-08）：池上入口**先查 TTL 缓存**，命中直接返回（零往返）；
+// 只有未命中才开已钉只读事务。修前是先 BEGIN + SET LOCAL 再查缓存 ⇒ 命中也要
+// 3 次往返（流式请求热路径上每条请求 4 次以上）。
 func ModelDefaultParams(db *sql.DB, name string) (string, error) {
+	if v, ok := modelDefaultParamsCached(db, name); ok {
+		return v, nil
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return "", err
@@ -868,9 +875,17 @@ func ModelDefaultParams(db *sql.DB, name string) (string, error) {
 	return modelDefaultParamsQ(rd, db, name)
 }
 
-func modelDefaultParamsQ(q rowQuerier, scope *sql.DB, name string) (string, error) {
+// modelDefaultParamsCached 只查缓存（S-3 的池上入口先走它）。
+func modelDefaultParamsCached(scope *sql.DB, name string) (string, bool) {
 	if v := modelConfigCache.get(scope, "dp:"+name); v != nil {
-		return v.(string), nil
+		return v.(string), true
+	}
+	return "", false
+}
+
+func modelDefaultParamsQ(q rowQuerier, scope *sql.DB, name string) (string, error) {
+	if v, ok := modelDefaultParamsCached(scope, name); ok {
+		return v, nil
 	}
 	var params string
 	err := q.QueryRow(`SELECT default_params FROM models WHERE name = ? AND catalog_missing = FALSE ORDER BY provider_id LIMIT 1`, name).Scan(&params)
@@ -893,6 +908,9 @@ func modelDefaultParamsQ(q rowQuerier, scope *sql.DB, name string) (string, erro
 // 此时唯一比"用停用行的价"更差的选项就是"返回 0"(= 免费)。取参/取缓存价的
 // 退化方向是安全的(未找到 ⇒ 回落默认窗口 / 回落输入价),取价不是。
 func ModelPrices(db *sql.DB, name string) (inputPer1M, outputPer1M, offpeak float64) {
+	if p, ok := modelPricesForProviderCached(db, 0, name); ok { // S-3：缓存优先
+		return p[0], p[1], p[2]
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return 0, 0, 0
@@ -902,8 +920,7 @@ func ModelPrices(db *sql.DB, name string) (inputPer1M, outputPer1M, offpeak floa
 }
 
 func modelPricesQ(q rowQuerier, scope *sql.DB, name string) (inputPer1M, outputPer1M, offpeak float64) {
-	if v := modelConfigCache.get(scope, "price:"+name); v != nil {
-		p := v.([3]float64)
+	if p, ok := modelPricesForProviderCached(scope, 0, name); ok {
 		return p[0], p[1], p[2]
 	}
 	var in, out, off sql.NullFloat64
@@ -930,6 +947,9 @@ func modelPricesQ(q rowQuerier, scope *sql.DB, name string) (inputPer1M, outputP
 // 优先 (provider_id, name);该组合不存在(模型被迁移/删除)或 providerID==0
 // (历史行)时回退到 name 口径(ModelPrices 自身已带确定性排序,不再随物理行序漂移)。
 func ModelPricesForProvider(db *sql.DB, providerID int64, name string) (inputPer1M, outputPer1M, offpeak float64) {
+	if p, ok := modelPricesForProviderCached(db, providerID, name); ok { // S-3：缓存优先
+		return p[0], p[1], p[2]
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		// 与 ModelPrices 的失败语义同形（取价失败 ⇒ 0 = 不加价，由调用方照旧落账）
@@ -939,20 +959,42 @@ func ModelPricesForProvider(db *sql.DB, providerID int64, name string) (inputPer
 	return modelPricesForProviderQ(rd, db, providerID, name)
 }
 
+// modelPriceCacheKey 是"按 provider 取价"的缓存键（providerID<=0 = name 口径）。
+func modelPriceCacheKey(providerID int64, name string) string {
+	if providerID <= 0 {
+		return "price:" + name
+	}
+	return fmt.Sprintf("pprice:%d:%s", providerID, name)
+}
+
+// modelPricesForProviderCached 只查缓存（S-3 的池上入口先走它）。
+func modelPricesForProviderCached(scope *sql.DB, providerID int64, name string) ([3]float64, bool) {
+	if v := modelConfigCache.get(scope, modelPriceCacheKey(providerID, name)); v != nil {
+		return v.([3]float64), true
+	}
+	return [3]float64{}, false
+}
+
 func modelPricesForProviderQ(q rowQuerier, scope *sql.DB, providerID int64, name string) (inputPer1M, outputPer1M, offpeak float64) {
 	if providerID <= 0 {
 		return modelPricesQ(q, scope, name)
 	}
-	key := fmt.Sprintf("pprice:%d:%s", providerID, name)
-	if v := modelConfigCache.get(scope, key); v != nil {
-		p := v.([3]float64)
+	key := modelPriceCacheKey(providerID, name)
+	if p, ok := modelPricesForProviderCached(scope, providerID, name); ok {
 		return p[0], p[1], p[2]
 	}
 	var in, out, off sql.NullFloat64
 	err := q.QueryRow(`SELECT input_price_per_1m, output_price_per_1m, offpeak_discount
 		FROM models WHERE provider_id = ? AND name = ?`, providerID, name).Scan(&in, &out, &off)
 	if errors.Is(err, sql.ErrNoRows) {
-		return modelPricesQ(q, scope, name) // 该 provider 下无此模型行 → 回退 name 口径
+		// 该 provider 下无此模型行 → 回退 name 口径。S-3：回退结果成功取到（name 口径
+		// 已入缓存）时也记在 provider 键下，否则这类组合的池上入口永远缓存未命中、
+		// 每次都要开事务。失效面相同（同一个 modelConfigCache、同一次 InvalidateModelConfig）。
+		i, o, f := modelPricesQ(q, scope, name)
+		if _, ok := modelPricesForProviderCached(scope, 0, name); ok {
+			modelConfigCache.set(scope, key, [3]float64{i, o, f})
+		}
+		return i, o, f
 	}
 	if err != nil {
 		return 0, 0, 0
@@ -988,6 +1030,19 @@ func ModelPricesForProviders(db *sql.DB, providerIDs []int64, name string) (map[
 	if len(providerIDs) == 0 {
 		return out, nil // 空集合不开事务（零往返）
 	}
+	// S-3：全部候选都命中缓存时不开事务（零往返）。
+	allCached := true
+	for _, providerID := range providerIDs {
+		p, ok := modelPricesForProviderCached(db, providerID, name)
+		if !ok {
+			allCached = false
+			break
+		}
+		out[providerID] = p
+	}
+	if allCached {
+		return out, nil
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return nil, err
@@ -1002,6 +1057,9 @@ func ModelPricesForProviders(db *sql.DB, providerIDs []int64, name string) (map[
 
 // ModelCachePriceForProvider 是 ModelCachePrice 的 provider 维度版本(P1-6)。
 func ModelCachePriceForProvider(db *sql.DB, providerID int64, name string) float64 {
+	if v, ok := modelCachePriceForProviderCached(db, providerID, name); ok { // S-3：缓存优先
+		return v
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return 0
@@ -1010,19 +1068,40 @@ func ModelCachePriceForProvider(db *sql.DB, providerID int64, name string) float
 	return modelCachePriceForProviderQ(rd, db, providerID, name)
 }
 
+// modelCachePriceCacheKey 是"按 provider 取缓存价"的缓存键（providerID<=0 = name 口径）。
+func modelCachePriceCacheKey(providerID int64, name string) string {
+	if providerID <= 0 {
+		return "cache:" + name
+	}
+	return fmt.Sprintf("pcache:%d:%s", providerID, name)
+}
+
+// modelCachePriceForProviderCached 只查缓存（S-3 的池上入口先走它）。
+func modelCachePriceForProviderCached(scope *sql.DB, providerID int64, name string) (float64, bool) {
+	if v := modelConfigCache.get(scope, modelCachePriceCacheKey(providerID, name)); v != nil {
+		return v.(float64), true
+	}
+	return 0, false
+}
+
 func modelCachePriceForProviderQ(q rowQuerier, scope *sql.DB, providerID int64, name string) float64 {
 	if providerID <= 0 {
 		return modelCachePriceQ(q, scope, name)
 	}
-	key := fmt.Sprintf("pcache:%d:%s", providerID, name)
-	if v := modelConfigCache.get(scope, key); v != nil {
-		return v.(float64)
+	key := modelCachePriceCacheKey(providerID, name)
+	if v, ok := modelCachePriceForProviderCached(scope, providerID, name); ok {
+		return v
 	}
 	var cache sql.NullFloat64
 	err := q.QueryRow(`SELECT cache_input_price_per_1m FROM models WHERE provider_id = ? AND name = ?`,
 		providerID, name).Scan(&cache)
 	if errors.Is(err, sql.ErrNoRows) {
-		return modelCachePriceQ(q, scope, name)
+		// 回退 name 口径；成功取到时同样记在 provider 键下（理由见 modelPricesForProviderQ）。
+		v := modelCachePriceQ(q, scope, name)
+		if _, ok := modelCachePriceForProviderCached(scope, 0, name); ok {
+			modelConfigCache.set(scope, key, v)
+		}
+		return v
 	}
 	if err != nil || !cache.Valid {
 		return 0
@@ -1034,6 +1113,9 @@ func modelCachePriceForProviderQ(q rowQuerier, scope *sql.DB, providerID int64, 
 // ModelCachePrice returns the cache-hit input price (yuan per 1M tokens,
 // 0029). 0 = 未配置缓存价(命中按输入价计费)。
 func ModelCachePrice(db *sql.DB, name string) float64 {
+	if v, ok := modelCachePriceForProviderCached(db, 0, name); ok { // S-3：缓存优先
+		return v
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return 0
@@ -1043,8 +1125,8 @@ func ModelCachePrice(db *sql.DB, name string) float64 {
 }
 
 func modelCachePriceQ(q rowQuerier, scope *sql.DB, name string) float64 {
-	if v := modelConfigCache.get(scope, "cache:"+name); v != nil {
-		return v.(float64)
+	if v, ok := modelCachePriceForProviderCached(scope, 0, name); ok {
+		return v
 	}
 	var cache sql.NullFloat64
 	// P1-6:同上,确定性取价。N-4:同样排除目录缺失行 —— 退化方向是把缓存价
@@ -1095,6 +1177,9 @@ type modelPriceInputs struct {
 // 失败语义与旧实现逐字一致：打不开只读事务时返回零值输入（= 不加价 / 无峰谷
 // 折扣），由调用方照旧落账 —— 不改变"计量优先于计费精度"这一既有取向。
 func loadModelPriceInputs(db *sql.DB, providerID int64, name string) modelPriceInputs {
+	if pi, ok := cachedModelPriceInputs(db, providerID, name); ok { // S-3：缓存优先，零往返
+		return pi
+	}
 	var out modelPriceInputs
 	rd, err := newUsageReadConn(db)
 	if err != nil {
@@ -1123,12 +1208,50 @@ func loadModelPriceInputsQ(q rowQuerier, scope *sql.DB, providerID int64, name s
 	out.peakWindows = loadPeakWindowsQ(q, scope)
 	// 0085：Search 按次单价与价目同属"计价输入"，必须取自同一个已钉句柄。
 	// 读取侧对非法/缺失值一律按 0 处理（fail-safe：不凭空多收）；写入侧 400。
-	if raw, ok, err := getSettingQ(q, scope, SearchPriceSetting); err == nil && ok {
-		if v, valid := ParseSearchPricePer1K(raw); valid {
-			out.searchPer1K = v
-		}
-	}
+	raw, ok, err := getSettingQ(q, scope, SearchPriceSetting)
+	out.searchPer1K = searchPriceFromSetting(raw, ok, err)
 	return out
+}
+
+// searchPriceFromSetting 把 settings 读数解释成按次单价（唯一实现：非法/缺失 ⇒ 0）。
+func searchPriceFromSetting(raw string, ok bool, err error) float64 {
+	if err != nil || !ok {
+		return 0
+	}
+	if v, valid := ParseSearchPricePer1K(raw); valid {
+		return v
+	}
+	return 0
+}
+
+// cachedModelPriceInputs 只从 TTL 缓存拼出计价输入（S-3）：价目、缓存价、峰谷窗口、
+// 按次单价四项**全部**命中才返回 ok；任一未命中由调用方开事务走 loadModelPriceInputsQ。
+// 解释规则与 loadModelPriceInputsQ 同源（ParsePeakWindows / searchPriceFromSetting）。
+func cachedModelPriceInputs(scope *sql.DB, providerID int64, name string) (modelPriceInputs, bool) {
+	var out modelPriceInputs
+	p, ok := modelPricesForProviderCached(scope, providerID, name)
+	if !ok {
+		return out, false
+	}
+	cache, ok := modelCachePriceForProviderCached(scope, providerID, name)
+	if !ok {
+		return out, false
+	}
+	peakRaw, peakOK, hit := getSettingCached(scope, PeakWindowsSetting)
+	if !hit {
+		return out, false
+	}
+	searchRaw, searchOK, hit := getSettingCached(scope, SearchPriceSetting)
+	if !hit {
+		return out, false
+	}
+	out.inputPer1M, out.outputPer1M, out.offpeak = p[0], p[1], p[2]
+	out.cachePer1M = cache
+	if peakOK {
+		out.peakWindows = ParsePeakWindows(peakRaw)
+	}
+	out.searchPer1K = searchPriceFromSetting(searchRaw, searchOK, nil)
+	return out, true
 }
 
 // AddModel inserts a model row(autocommit;插入成功后失效模型缓存)。
@@ -1289,9 +1412,18 @@ func ModelHasUsage(db *sql.DB, name string) (bool, error) {
 		return false, err
 	}
 	defer rd.Close() //nolint:errcheck // 只读事务回滚
-	var n int
-	err = rd.QueryRow(`SELECT COUNT(*) FROM usage WHERE model = ?`, name).Scan(&n)
-	return n > 0, err
+	return modelHasUsageQ(rd, name)
+}
+
+// modelHasUsageQ 是存在性判定的唯一语句实现。
+//
+// S-12（AUDIT-2026-12-08）：用 EXISTS 而不是 COUNT(*) —— 只需知道"有没有"，
+// 命中第一行（idx_usage_model_time）即停；COUNT(*) 要数完该模型在全部保留期分区里的
+// 每一行，而 ModelHasUsageTx 还是在持 models 行锁时执行的。
+func modelHasUsageQ(q rowQuerier, name string) (bool, error) {
+	var has bool
+	err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM usage WHERE model = ?)`, name).Scan(&has)
+	return has, err
 }
 
 // ModelHasUsageTx 是 ModelHasUsage 的**调用方事务**形态（R16C-01）。
@@ -1301,11 +1433,7 @@ func ModelHasUsage(db *sql.DB, name string) (bool, error) {
 // 连接 —— 池上限 = 并发数时两边互等，且 `BeginTx(context.Background())` 没有 deadline
 // ⇒ 池不可恢复（R14-K 的 AST 守卫当场点出这条 hold-and-wait，本函数就是它的修法）。
 func ModelHasUsageTx(tx *sql.Tx, name string) (bool, error) {
-	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM usage WHERE model = ?`, name).Scan(&n); err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return modelHasUsageQ(tx, name)
 }
 
 // DeleteModel removes a model;若被删模型是 gateway.default_model,重置为空串

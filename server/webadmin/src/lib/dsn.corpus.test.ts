@@ -18,7 +18,7 @@ import {
  * 任一侧规则漂移(为 loopback 放行、改了中文文案、动了私网判定)都会让对侧变红
  * —— 这是 P0-1(服务端权威)与 P0-2(webadmin 前置校验)"逐字一致"的机械化保证,
  * 范式同 `server/internal/serverstore/audit_r4_url_parity_test.go` 的
- * `TestConnectorBlockedNetworksMatchClientOutbound`。
+ * `TestConnectorURLParityWithClientSource`。
  */
 
 interface CorpusCase {

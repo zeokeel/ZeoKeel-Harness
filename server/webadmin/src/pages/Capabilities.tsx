@@ -18,6 +18,7 @@ import {
   SOURCE_LABEL, STATUS_LABEL,
 } from '../lib/capability-display'
 import { hasPermission, PERM_CAP_READ, PERM_CAP_WRITE } from '../lib/rbac'
+import { isAbortError, useAbortScope } from '../lib/use-abort-scope'
 
 /**
  * 能力中心·统一审批(决策 2026-08-25 Phase 3,2026-09 恢复):共享技能与
@@ -149,12 +150,40 @@ export const MARKET_PENDING_HINT = (kind: ApprovalRow['kind']): string =>
  * 名字预先锁定(占名),防止员工抢占官方命名。
  */
 
+interface StatusCounts { all: number; pending: number; approved: number; rejected: number }
+const ZERO_COUNTS: StatusCounts = { all: 0, pending: 0, approved: 0, rejected: 0 }
+
+function countsFromRows(rows: ApprovalRow[]): StatusCounts {
+  return {
+    all: rows.length,
+    pending: rows.filter(r => r.status === 'pending').length,
+    approved: rows.filter(r => r.status === 'approved').length,
+    rejected: rows.filter(r => r.status === 'rejected').length,
+  }
+}
+
+/** `counts_only=1` 的响应形状校验:任一字段缺失/非非负整数即视为"服务端不支持",走回退。 */
+function parseCounts(v: unknown): StatusCounts | null {
+  if (typeof v !== 'object' || v === null) return null
+  const o = v as Record<string, unknown>
+  const out = { ...ZERO_COUNTS }
+  for (const k of Object.keys(ZERO_COUNTS) as (keyof StatusCounts)[]) {
+    const n = o[k]
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) return null
+    out[k] = n
+  }
+  return out
+}
+
 export default function Capabilities() {
   const [allRows, setAllRows] = useState<ApprovalRow[]>([])
-  // 独立的全状态计数数据(仅 tab 徽章用);allRows 只含当前 status 过滤后的
+  // 独立的全状态计数(仅 tab 徽章用);allRows 只含当前 status 过滤后的
   // 列表,不能用于跨状态计数(否则其它 tab 的徽章恒为 0,2026-09-01 审计发现)。
-  const [countRows, setCountRows] = useState<ApprovalRow[]>([])
+  const [counts, setCounts] = useState<StatusCounts>(ZERO_COUNTS)
   const [tab, setTab] = useState('pending')
+  // 计数 effect 只跟 typeFilter 走,读当前 tab 用 ref(F-1:tab=all 时计数由 load 顺带算出)。
+  const tabRef = useRef(tab)
+  tabRef.current = tab
   const [typeFilter, setTypeFilter] = useState<'all' | 'skill' | 'agent'>('all')
   const [error, setError] = useState('')
   /**
@@ -199,6 +228,7 @@ export default function Capabilities() {
       .catch(() => { /* 单用户授权仍可用 */ })
   }, [])
   const loadSeq = useRef(0)
+  const aborts = useAbortScope()
 
   const load = useCallback(async (status: string, kind: 'all' | 'skill' | 'agent') => {
     const current = ++loadSeq.current
@@ -211,11 +241,15 @@ export default function Capabilities() {
       // status=all 必须显式传(服务端缺省=仅 pending);type 缺省=全部。
       const qs = new URLSearchParams({ status })
       if (kind !== 'all') qs.set('type', kind)
-      const data = await request<{ approvals: ApprovalRow[] }>(`${ADMIN_API}/capabilities/approvals?${qs}`)
+      const data = await request<{ approvals: ApprovalRow[] }>(
+        `${ADMIN_API}/capabilities/approvals?${qs}`, { signal: aborts.signal('list') })
       if (current !== loadSeq.current) return
-      setAllRows(data.approvals ?? [])
+      const rows = data.approvals ?? []
+      setAllRows(rows)
+      // F-1:status=all 的列表就是徽章要的那份数据(同一 type 过滤),直接算,不再另拉。
+      if (status === 'all') setCounts(countsFromRows(rows))
     } catch (err: any) {
-      if (current !== loadSeq.current) return
+      if (current !== loadSeq.current || isAbortError(err)) return
       // R15C-W-02（审计 2026-09-25，P2）：失败必须把**行**清掉。此前只 setError，
       // 切 tab 后失败仍渲染上一个 tab 的行，而行内「删除/通过/拒绝/下架」全部可点
       // —— 管理员点「已拒绝」本意是清理已拒绝的版本，屏幕上却是待审版本，删除还会
@@ -225,28 +259,49 @@ export default function Capabilities() {
     } finally {
       if (current === loadSeq.current) setLoading(false)
     }
-  }, [])
+  }, [aborts])
 
   // tab/type 变化都触发重拉(服务端过滤);计数用独立的全状态数据。
   // F-48:没有 capability:read 时不发必然 403 的请求。
   useEffect(() => { if (canRead) void load(tab, typeFilter) }, [canRead, load, tab, typeFilter])
 
-  // tab 徽章计数:status=all 全量(与当前 tab/type 无关——计数反映每种
-  // 状态的真实总量;type 筛选时同样按 type 拉全状态)。
+  // tab 徽章计数:status=all 口径(与当前 tab 无关——计数反映每种状态的真实总量;
+  // type 筛选时同样按 type 计)。
   // P2 F-23：动作成功后必须显式刷新；此前 effect 只依赖 typeFilter，表变了而
   // 徽章停在旧值（表空却显示「待审核(1)」）。
+  // F-1（AUDIT-2026-12-08）：服务端 approvals 不分页、返回全部历史版本，此前为了几个
+  // 数字每次都整份拉下来。先问 `counts_only=1`（服务端支持时只回计数）；老服务端会忽略
+  // 这个参数照常回 approvals，就从**同一份响应**计数，不补发；请求失败才回退到全量。
   const refreshCounts = useCallback(async (): Promise<void> => {
     const qs = new URLSearchParams({ status: 'all' })
     if (typeFilter !== 'all') qs.set('type', typeFilter)
+    const fast = new URLSearchParams(qs)
+    fast.set('counts_only', '1')
     try {
-      const data = await request<{ approvals: ApprovalRow[] }>(`${ADMIN_API}/capabilities/approvals?${qs}`)
-      setCountRows(data.approvals ?? [])
+      const data = await request<{ counts?: unknown; approvals?: ApprovalRow[] }>(
+        `${ADMIN_API}/capabilities/approvals?${fast}`, { signal: aborts.signal('counts') })
+      const direct = parseCounts(data?.counts)
+      if (direct) { setCounts(direct); return }
+      if (Array.isArray(data?.approvals)) { setCounts(countsFromRows(data.approvals)); return }
+    } catch (err) {
+      if (isAbortError(err)) return
+    }
+    try {
+      const data = await request<{ approvals: ApprovalRow[] }>(
+        `${ADMIN_API}/capabilities/approvals?${qs}`, { signal: aborts.signal('counts') })
+      setCounts(countsFromRows(data.approvals ?? []))
     } catch {
       // 徽章保持上次值，不阻塞列表。
     }
-  }, [typeFilter])
+  }, [typeFilter, aborts])
 
-  useEffect(() => { if (canRead) void refreshCounts() }, [canRead, refreshCounts])
+  // tab=all 时 load 会顺带算计数(见 load),这里不再发同一个请求。
+  useEffect(() => { if (canRead && tabRef.current !== 'all') void refreshCounts() }, [canRead, refreshCounts])
+  /** 动作成功后的重拉:tab=all 的 load 已经更新了计数。 */
+  const reloadAfterAction = async (): Promise<void> => {
+    await load(tab, typeFilter)
+    if (tab !== 'all') await refreshCounts()
+  }
 
   const shown = allRows
 
@@ -271,8 +326,7 @@ export default function Capabilities() {
       }
       setConfirm(null)
       setReason('')
-      await load(tab, typeFilter)
-      await refreshCounts()
+      await reloadAfterAction()
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -297,8 +351,7 @@ export default function Capabilities() {
     setError('')
     try {
       await request(`${row.grants_base}/enabled`, { method: 'PUT', body: JSON.stringify({ enabled }) })
-      await load(tab, typeFilter)
-      await refreshCounts()
+      await reloadAfterAction()
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -312,8 +365,7 @@ export default function Capabilities() {
     setError('')
     try {
       await request(`${row.base_path}/quality`, { method: 'PUT', body: JSON.stringify({ quality }) })
-      await load(tab, typeFilter)
-      await refreshCounts()
+      await reloadAfterAction()
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -340,13 +392,6 @@ export default function Capabilities() {
 
   // 归属转移(2026-09-02):行按钮只打开公共 TransferOwnerDialog,
   // PUT /apps/:kind/:app_id/owner 与错误展示在弹窗组件内,审计由服务端留痕。
-  const counts = {
-    all: countRows.length,
-    pending: countRows.filter(r => r.status === 'pending').length,
-    approved: countRows.filter(r => r.status === 'approved').length,
-    rejected: countRows.filter(r => r.status === 'rejected').length,
-  }
-
   // F-48:没有 capability:read 时给确定态（不发请求、不渲染任何操作）。
   if (!canRead) {
     return (

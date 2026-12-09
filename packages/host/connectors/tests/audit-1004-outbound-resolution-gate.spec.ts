@@ -21,13 +21,14 @@
  * "resolution succeeded and the address is non-public" verdict, so a user
  * reading a connector row can tell "fix your DNS" from "this URL is refused".
  *
- * **C3-07 (P2)** — both address tables missed four siblings of the
- * already-refused `64:ff9b::/96`: `2002::/16` (6to4, wraps the IPv4 gateway —
- * `2002:7f00:1::` reaches 127.0.0.1, `2002:a9fe:a9fe::` reaches
- * 169.254.169.254), `2001::/32` (Teredo), `64:ff9b:1::/48` (local-use NAT64),
- * `fec0::/10` (deprecated site-local). Both tables now refuse all four, in the
- * same "refuse the whole prefix" 口径 as the sibling (reasoning on
- * `buildBlockedList`).
+ * **C3-07 (P2)** — superseded. It added IPv6 transition prefixes to the
+ * address tables; the 2026-12-08 owner decision ("whatever network the
+ * employee can reach, the agent's connectors may reach too") removed the
+ * address tables altogether, so those literals are now accepted and dialled as
+ * literals. What survives from C3-06 is the bounded resolution with stable
+ * failure codes: a name that cannot be resolved still fails before any byte
+ * leaves the process (there is nothing to dial), with a code that says
+ * "fix your DNS".
  *
  * Everything here runs the real functions. The resolver is injected (or, for
  * the fence — which has no seam by design — `node:dns/promises` is proxied so
@@ -55,14 +56,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createMcpOutboundFetch } from '../src/mcp-transport-fence.ts'
 import {
-  assertResolvedOutboundAddressAllowed,
-  isBlockedResolvedAddress,
   isOutboundUrlAllowed,
   outboundFetch,
   OUTBOUND_REQUEST_TIMEOUT_MS,
   OUTBOUND_RESOLUTION_TIMEOUT_MS,
   OutboundResolutionUnverifiedError,
   OutboundUrlBlockedError,
+  resolveOutboundTarget,
   type OutboundHostResolver,
 } from '../src/outbound.ts'
 
@@ -146,8 +146,8 @@ describe('C3-06: an unverifiable NAME is refused, and nothing is fetched', () =>
     // `timeoutMs` is the REQUEST deadline and deliberately does not shorten the
     // gate's separate 5 s resolution budget, so the short budget is injected
     // here rather than waiting 5 s.
-    const error = await assertResolvedOutboundAddressAllowed(
-      new URL('https://idp.example.com/token'),
+    const error = await resolveOutboundTarget(
+      'https://idp.example.com/token',
       'OAuth token 端点',
       'zh',
       { resolve: () => new Promise<readonly string[]>(() => {}), timeoutMs: 50 },
@@ -262,76 +262,30 @@ describe('C3-06: the fence call site (every MCP transport request) shares the sa
   })
 })
 
-describe('C3-07: the IPv6 transition/translation prefixes are refused on the resolved-name path', () => {
-  const refused: ReadonlyArray<readonly [string, string]> = [
-    ['2002:7f00:1::', '6to4 wrapping 127.0.0.1'],
-    ['2002:a9fe:a9fe::', '6to4 wrapping 169.254.169.254'],
-    ['2001::1', 'Teredo'],
-    ['64:ff9b:1::1', 'local-use NAT64 (RFC 8215)'],
-    ['fec0::1', 'deprecated site-local (RFC 3879)'],
-    ['64:ff9b::a00:1', 'well-known NAT64 — refused since v2.8.1, kept as the sibling baseline'],
-  ]
-  it.each(refused)('refuses %s (%s)', (address) => {
-    expect(isBlockedResolvedAddress(address)).toBe(true)
-  })
-
-  const allowed: ReadonlyArray<readonly [string, string]> = [
-    ['2606:4700:4700::1111', 'Cloudflare'],
-    ['2001:4860:4860::8888', 'public address INSIDE 2001::/16 but outside the Teredo /32'],
-    ['2a00:1450:4001:80a::200e', 'Google'],
-    ['198.18.0.1', 'fake-IP range the resolved-name table deliberately allows'],
-    ['2001:db8::1', 'documentation range: refused as a LITERAL, allowed for a resolved NAME (the two tables stay different on purpose)'],
-    ['93.184.216.34', 'public IPv4'],
-  ]
-  it.each(allowed)('still allows %s (%s)', (address) => {
-    expect(isBlockedResolvedAddress(address)).toBe(false)
-  })
-
-  it('the 6to4 fixtures really wrap the private targets the finding named', () => {
-    // Fixture self-check (not a re-implementation of the policy): C3-07's
-    // evidence is about the EMBEDDED address, so the wrapped forms used above
-    // must be shown to carry 127.0.0.1 / 169.254.169.254 and not some harmless
-    // address that would make the refusal above vacuous.
-    const embedded = (address: string): string => {
-      const groups = address.split(':').slice(1, 3).map(group => Number.parseInt(group, 16))
-      return [groups[0] >> 8, groups[0] & 0xff, groups[1] >> 8, groups[1] & 0xff].join('.')
-    }
-    expect(embedded('2002:7f00:1::')).toBe('127.0.0.1')
-    expect(embedded('2002:a9fe:a9fe::')).toBe('169.254.169.254')
-  })
-})
-
-describe('C3-07: the same spellings are refused as URL literals and never leave the process', () => {
+describe('2026-12-08: IPv6 transition literals are no longer refused (address policy removed)', () => {
   const literals = [
     'https://[2002:7f00:1::]/',
     'https://[2002:a9fe:a9fe::]/',
     'https://[2001::1]/',
-    'https://[64:ff9b:1::1]/',
-    'https://[fec0::1]/',
+    'http://[64:ff9b:1::1]/',
+    'http://[fec0::1]/',
   ]
-  it.each(literals)('isOutboundUrlAllowed(%s) === false', (url) => {
-    expect(isOutboundUrlAllowed(url)).toBe(false)
+  it.each(literals)('isOutboundUrlAllowed(%s) === true', (url) => {
+    expect(isOutboundUrlAllowed(url)).toBe(true)
   })
 
-  it('does not refuse public IPv6 literals (the tables are not "block all IPv6")', () => {
-    expect(isOutboundUrlAllowed('https://[2606:4700:4700::1111]/')).toBe(true)
-    expect(isOutboundUrlAllowed('https://[2001:4860:4860::8888]/')).toBe(true)
-  })
-
-  it('outboundFetch refuses them by the syntax rule, without resolving and without fetching', async () => {
+  it('outboundFetch dials them as literals, without resolving', async () => {
     const requested = stubFetch()
     let calls = 0
     const resolve: OutboundHostResolver = async () => {
       calls += 1
       return ['93.184.216.34']
     }
-    for (const url of ['https://[2002:7f00:1::]/', 'https://[fec0::1]/']) {
-      const error = await outboundFetch(url, 'MCP 端点', {}, { resolve }).catch((cause: unknown) => cause)
-      expect(error, url).toBeInstanceOf(OutboundUrlBlockedError)
-      expect(error, url).not.toBeInstanceOf(OutboundResolutionUnverifiedError)
+    for (const url of ['https://[2002:7f00:1::]/', 'http://[fec0::1]/']) {
+      await expect(outboundFetch(url, 'MCP 端点', {}, { resolve }), url).resolves.toBeInstanceOf(Response)
     }
-    expect(calls, 'a blocked literal is decided before DNS').toBe(0)
-    expect(requested).toHaveLength(0)
+    expect(calls, 'an IP literal is pinned to itself, never resolved').toBe(0)
+    expect(requested).toHaveLength(2)
   })
 })
 
@@ -404,15 +358,6 @@ describe('C3-06 gap ②: an unreadable ANSWER SHAPE is refused as unverified, ne
     }
     expect(allowedPrivate).toBeInstanceOf(Response)
   })
-
-  it('keeps the exported predicate fail-closed for a value it cannot read', () => {
-    // The gate no longer routes unreadable entries here (they are classified
-    // above), but a direct caller of the predicate must still be refused rather
-    // than told "this value is fine".
-    expect(isBlockedResolvedAddress('not-an-ip')).toBe(true)
-    expect(isBlockedResolvedAddress('10.0.0.5')).toBe(true)
-    expect(isBlockedResolvedAddress('93.184.216.34')).toBe(false)
-  })
 })
 
 /**
@@ -452,8 +397,8 @@ describe('C3-06 gap ①: the DEFAULT resolution budget is bounded, and it really
     vi.useFakeTimers()
     try {
       let outcome: unknown = 'still-pending'
-      void assertResolvedOutboundAddressAllowed(
-        new URL('https://hung.example/token'),
+      void resolveOutboundTarget(
+        'https://hung.example/token',
         'OAuth token 端点',
         'zh',
         { resolve: () => new Promise<readonly string[]>(() => {}) },

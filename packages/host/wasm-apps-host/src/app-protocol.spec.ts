@@ -227,6 +227,35 @@ describe('response envelope', () => {
     }
   })
 
+  /**
+   * AUDIT-2026-12-08 H-5：解码改为"先解码再校验"后，判据必须与修前的严格正则**逐例等价**
+   * （参考实现即修前代码）。伪随机输入覆盖字母表外字符、URL 安全字母、错位填充与空白。
+   */
+  it('decode-then-validate agrees with the strict-regex reference on every input', () => {
+    const reference = (text: string): Uint8Array | null => {
+      const normalized = text.replace(/\s+/gu, '')
+      if (normalized === '') return new Uint8Array(0)
+      if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(normalized) || normalized.length % 4 !== 0) return null
+      return new Uint8Array(Buffer.from(normalized, 'base64'))
+    }
+    const alphabet = 'AQz9+/=-_!\n \t\u00e9'
+    let seed = 0x2026_1208
+    const next = (): number => {
+      seed = (seed * 1_103_515_245 + 12_345) >>> 0
+      return seed
+    }
+    const hex = (value: Uint8Array | null): string => value === null ? 'null' : Buffer.from(value).toString('hex')
+    for (let i = 0; i < 20_000; i += 1) {
+      let input = ''
+      const length = next() % 14
+      for (let j = 0; j < length; j += 1) input += alphabet[next() % alphabet.length]
+      expect(hex(decodeBase64Body(input)), JSON.stringify(input)).toBe(hex(reference(input)))
+    }
+    for (const fixed of ['AB-_', 'AA==AAAA', 'QQ=', 'Q===', '====', 'QUJD\nRA==']) {
+      expect(hex(decodeBase64Body(fixed)), fixed).toBe(hex(reference(fixed)))
+    }
+  })
+
   it('classifies document navigations vs app fetches', () => {
     expect(wantsHtml(new Headers({ accept: 'text/html,application/xhtml+xml' }))).toBe(true)
     expect(wantsHtml(new Headers({ accept: 'application/json' }))).toBe(false)

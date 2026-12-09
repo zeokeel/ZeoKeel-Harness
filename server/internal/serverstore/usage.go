@@ -3,6 +3,7 @@ package serverstore
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -213,6 +214,12 @@ func ValidatePeakWindows(v string) string {
 // 输入" ⇒ 也必须与判据看同一个库。池上入口走已钉 search_path 的只读事务
 // （唯一实现 usageReadConn）。
 func loadPeakWindows(db *sql.DB) []PeakWindow {
+	if v, ok, hit := getSettingCached(db, PeakWindowsSetting); hit { // S-3：缓存优先
+		if !ok {
+			return nil
+		}
+		return ParsePeakWindows(v)
+	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return nil
@@ -360,8 +367,8 @@ func SetUsageProvider(db *sql.DB, id, providerID int64) error {
 	// provider 绑定静默落到 shadow 行（真 PG 实测 shadow 侧 `0→7`、public 一行未动），
 	// 于是该行的定价回落到 name 口径 —— 没有任何错误面。
 	return withUsageSearchPath(db, func(tx *sql.Tx) error {
-		_, err := tx.Exec(`UPDATE usage SET provider_id = ? WHERE id = ?`, providerID, id)
-		return err
+		// S-2：带分区键，单分区定位（落空回落按 id，见 execUsageRowByID）。
+		return execUsageRowByID(tx, db, id, `UPDATE usage SET provider_id = ?`, providerID)
 	})
 }
 
@@ -392,45 +399,78 @@ func recordUsageKindAtCached(db *sql.DB, userID, providerID int64, model string,
 	// 拒掉(fail-closed,不交付)。所以失败必须同时记进**可观测面**(/readyz 的
 	// usage_retention.write_blocked_*),不能只留一行日志 —— 此前"当月全站不可用"
 	// 与"一切正常"在所有健康出口上逐字同形。
-	if err := ensureUsagePartition(db, now); err != nil {
+	//
+	// S-4（AUDIT-2026-12-08）：已确认就绪的月份走进程内记忆（零往返）；插入撞上
+	// 23514/42P01 说明记忆已过期（分区被摘/被删），失效后重走完整 ensure 再试一次。
+	if err := ensureUsagePartitionCached(db, now); err != nil {
 		noteUsagePartitionWriteFailure(now, err)
 		return 0, fmt.Errorf("ensure usage partition: %w", err)
 	}
 	noteUsagePartitionWriteOK(now)
-	// created_at 显式 = now(请求时刻):与 cost 计费时点同源,回填时使用该
-	// 时刻折价(审计修复 2026-P M4:跨高峰/空闲边界的流式请求按发起时点计价)。
-	//
-	// 0061/0062: usage 落账与余额扣减在同一事务 —— 「记了账一定扣了钱」,
-	// 崩溃/并发下不会出现费用已入账而余额未扣(或反之)的半提交。
-	// 0062:扣减收敛为「把该行的计费金额结算到 cost」(settleUsageCostTx),
-	// 未开通余额账户的用户不扣不记(闸门关闭期间同样记账,开关只管拦不拦)。
-	tx, err := db.Begin()
+	row := usageInsertRow{userID: userID, providerID: providerID, model: model, prompt: promptTokens,
+		completion: completionTokens, cache: cacheTokens, search: searchRequests, kind: kind, cost: cost, at: now, estimated: estimated}
+	id, createdAt, err := insertUsageRow(db, row)
+	if err != nil && isUsagePartitionGoneErr(err) {
+		usagePartitionsReady.forgetMonth(db, now)
+		if perr := ensureUsagePartitionCached(db, now); perr != nil {
+			noteUsagePartitionWriteFailure(now, perr)
+			return 0, fmt.Errorf("ensure usage partition: %w", perr)
+		}
+		id, createdAt, err = insertUsageRow(db, row)
+	}
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	// S-2：登记分区键，后续按 id 的回填/绑定/删除只触达这一个分区。
+	usageRowKeys.remember(db, id, createdAt)
+	return id, nil
+}
+
+// usageInsertRow 是一次计量落账的列值（insertUsageRow 的入参）。
+type usageInsertRow struct {
+	userID, providerID                int64
+	model, kind                       string
+	prompt, completion, cache, search int64
+	cost                              float64
+	at                                time.Time
+	estimated                         bool
+}
+
+// insertUsageRow 在一个事务里插入 usage 行并结算余额，返回行 id 与 PG 回传的
+// created_at（S-2 的分区键）。
+//
+// created_at 显式 = now(请求时刻):与 cost 计费时点同源,回填时使用该
+// 时刻折价(审计修复 2026-P M4:跨高峰/空闲边界的流式请求按发起时点计价)。
+//
+// 0061/0062: usage 落账与余额扣减在同一事务 —— 「记了账一定扣了钱」,
+// 崩溃/并发下不会出现费用已入账而余额未扣(或反之)的半提交。
+// 0062:扣减收敛为「把该行的计费金额结算到 cost」(settleUsageCostTx),
+// 未开通余额账户的用户不扣不记(闸门关闭期间同样记账,开关只管拦不拦)。
+func insertUsageRow(db *sql.DB, r usageInsertRow) (int64, time.Time, error) {
 	// R11A-02（P2）：写入路径与清理路径的判据必须看到同一个对象。清理侧一律把
 	// 判据硬钉在 `public.`（`n.nspname = 'public'` / `to_regclass('public.'||…)`），
 	// 而这条 `INSERT INTO usage` 用的是**未限定名** ⇒ 会话/角色/库级 search_path
 	// 前置了同名 shadow schema 时，计量行会落进 shadow 树、从产品的全部读面上
-	// 消失（而所有健康出口报绿）。
-	// R12-N2（P1-02）：唯一实现 = `pinUsageSearchPath`（本事务的第一条语句，
-	// 必须在任何关系引用之前执行），不再在调用点抄那句字面量。
-	if err := pinUsageSearchPath(tx); err != nil {
-		return 0, err
+	// 消失（而所有健康出口报绿）。唯一实现 = usageWriteTx（O-1 起生产池在连接级
+	// 钉住，事务里不再多一句 SET LOCAL；不经 openPG 的池回落逐事务钉）。
+	tx, err := usageWriteTx(db)
+	if err != nil {
+		return 0, time.Time{}, err
 	}
+	defer tx.Rollback()
 	var id int64
-	if err := tx.QueryRow(`INSERT INTO usage (user_id, model, provider_id, prompt_tokens, completion_tokens, cache_prompt_tokens, search_requests, kind, cost, created_at, estimated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-		userID, model, providerID, promptTokens, completionTokens, cacheTokens, searchRequests, kind, cost, now, estimated).Scan(&id); err != nil {
-		return 0, err
+	var createdAt time.Time
+	if err := tx.QueryRow(`INSERT INTO usage (user_id, model, provider_id, prompt_tokens, completion_tokens, cache_prompt_tokens, search_requests, kind, cost, created_at, estimated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, created_at`,
+		r.userID, r.model, r.providerID, r.prompt, r.completion, r.cache, r.search, r.kind, r.cost, r.at, r.estimated).Scan(&id, &createdAt); err != nil {
+		return 0, time.Time{}, err
 	}
-	if err := settleUsageCostTx(tx, id, userID, cost, false); err != nil {
-		return 0, err
+	if err := settleUsageCostTx(tx, id, r.userID, r.cost, false); err != nil {
+		return 0, time.Time{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
-	return id, nil
+	return id, createdAt, nil
 }
 
 // UpdateUsageTokensCachedEstimatedOverdraft 是**流式**回填的结算入口
@@ -478,19 +518,28 @@ func updateUsageTokensAtCached(db *sql.DB, id, promptTokens, completionTokens, c
 	//     真实 pending 行**永不结算**（余额不扣、cost 停在 pending 值），随后
 	//     `CleanupPendingUsage` 又只删 shadow ⇒ pending 无界堆积。
 	// 现在读与写同事务、同 pin：`no rows` 只可能来自"这一行真的不在 public"。
-	tx, err := db.Begin()
+	tx, err := usageWriteTx(db)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := pinUsageSearchPath(tx); err != nil {
-		return err
-	}
 	var userID, providerID int64
 	var model string
 	var createdAt any
-	if err := tx.QueryRow("SELECT user_id, model, created_at, provider_id FROM usage WHERE id = ?", id).
-		Scan(&userID, &model, &createdAt, &providerID); err != nil {
+	// S-2（AUDIT-2026-12-08）：本函数里三条按 id 的语句都带分区键（已知时），
+	// 只触达一个月分区，而不是打开并锁住全部保留期分区。
+	// 带了键却读不到（库外改写过 created_at）⇒ 丢掉记忆按 id 重读，后两条语句
+	// 随之改用按 id 的形态 —— 记忆只影响性能，不会让回填落空。
+	where, whereArgs, keyed := usageRowWhere(db, id)
+	err = tx.QueryRow("SELECT user_id, model, created_at, provider_id FROM usage"+where, whereArgs...).
+		Scan(&userID, &model, &createdAt, &providerID)
+	if keyed && errors.Is(err, sql.ErrNoRows) {
+		usageRowKeys.forget(db, id)
+		where, whereArgs = usageRowByIDOnly(id)
+		err = tx.QueryRow("SELECT user_id, model, created_at, provider_id FROM usage"+where, whereArgs...).
+			Scan(&userID, &model, &createdAt, &providerID)
+	}
+	if err != nil {
 		return err
 	}
 	// created_at(SQLite localtime 字符串 / PG TIMESTAMPTZ)解析回本地时刻;
@@ -511,11 +560,11 @@ func updateUsageTokensAtCached(db *sql.DB, id, promptTokens, completionTokens, c
 	cost := costOfAt(billAt, promptTokens, completionTokens, cacheTokens, pi.inputPer1M, pi.outputPer1M, pi.cachePer1M, pi.offpeak, pi.peakWindows) +
 		searchFee(searchRequests, pi.searchPer1K)
 	// 锁住 usage 行:并发回填按行串行,避免同一行的差额被算两次。
-	if _, err := tx.Exec("SELECT id FROM usage WHERE id = ? FOR UPDATE", id); err != nil {
+	if _, err := tx.Exec("SELECT id FROM usage"+where+" FOR UPDATE", whereArgs...); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE usage SET prompt_tokens = ?, completion_tokens = ?, cache_prompt_tokens = ?, search_requests = ?, cost = ?, estimated = ? WHERE id = ?",
-		promptTokens, completionTokens, cacheTokens, searchRequests, cost, estimated, id); err != nil {
+	if _, err := tx.Exec("UPDATE usage SET prompt_tokens = ?, completion_tokens = ?, cache_prompt_tokens = ?, search_requests = ?, cost = ?, estimated = ?"+where,
+		append([]any{promptTokens, completionTokens, cacheTokens, searchRequests, cost, estimated}, whereArgs...)...); err != nil {
 		return err
 	}
 	if err := settleUsageCostTx(tx, id, userID, cost, allowOverdraft); err != nil {
@@ -530,10 +579,14 @@ func DeleteUsage(db *sql.DB, id int64) error {
 	// R12-N2（P1-02）：与同族入口同一口径 —— 判据与动作看同一个对象
 	// （旧实现裸 `db.Exec` + 未限定名 ⇒ shadow 在场时删的是 shadow 行，public 的
 	// 待删行仍在，而 `err=nil`）。
-	return withUsageSearchPath(db, func(tx *sql.Tx) error {
-		_, err := tx.Exec("DELETE FROM usage WHERE id = ?", id)
-		return err
+	err := withUsageSearchPath(db, func(tx *sql.Tx) error {
+		// S-2：带分区键，单分区定位（落空回落按 id，见 execUsageRowByID）。
+		return execUsageRowByID(tx, db, id, "DELETE FROM usage")
 	})
+	if err == nil {
+		usageRowKeys.forget(db, id)
+	}
+	return err
 }
 
 // CleanupPendingUsage deletes zero-token chat/search rows older than cutoff
@@ -943,18 +996,40 @@ func UserDayUsageCost(db *sql.DB, userID int64, day time.Time) (usage int64, cos
 	return usage, cost, err
 }
 
-// UserTotalUsageCost 返回用户全历史 tokens 与费用(SUM(cost),无日期过滤)。
+// UserTotalUsageCost 返回用户全历史 tokens 与费用。
+//
+// S-9（AUDIT-2026-12-08）：全历史 = 明细（usage）∪ 永久月账本里**该用户在该月已没有
+// 明细行**的月份（userLedgerOnlyMonthsSQL）。修前只读明细 ⇒ 保留期 DROP 掉过期月分区
+// 之后"累计"会变小（钱花了，累计却回退）。
 func UserTotalUsageCost(db *sql.DB, userID int64) (usage int64, cost float64, err error) {
 	rd, err := newUsageReadConn(db)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer rd.Close() //nolint:errcheck // 只读事务回滚
-	err = rd.QueryRow(`SELECT COALESCE(SUM(prompt_tokens),0) + COALESCE(SUM(completion_tokens),0),
-		COALESCE(SUM(cost),0)
-		FROM usage WHERE user_id = ?`, userID).Scan(&usage, &cost)
+	err = rd.QueryRow(`SELECT d.t + l.t, d.c + l.c FROM
+		(SELECT COALESCE(SUM(prompt_tokens + completion_tokens),0) AS t, COALESCE(SUM(cost),0) AS c
+		   FROM usage WHERE user_id = ?) d
+		CROSS JOIN (`+userLedgerOnlyMonthsSQL+`) l`, userID, userID).Scan(&usage, &cost)
 	return usage, cost, err
 }
+
+// userLedgerOnlyMonthsSQL 汇总某用户（唯一参数 `?` = user_id）在永久月账本里、但该月
+// **已没有任何明细行**的那些月（明细已被保留期回收，只剩账本）。
+//
+// 为什么按"该用户该月有没有明细"切而不是按"该月分区在不在"：这是每 10s 一次的员工面
+// 读（账户卡），不应每次都跑分区目录扫描；而"有明细就以明细为准"恰好避开了重复计数
+// （当月/保留期内的月份明细是事实源，账本只是降维缓存，可能滞后）。月份边界与
+// usageMonthPartitionSpec 同口径：北京月初 00:00（= UTC 前一日 16:00）。
+// 关联子查询按 (user_id, created_at) 走 idx_usage_user_time，账本行数 = 月数 × 模型数。
+const userLedgerOnlyMonthsSQL = `SELECT COALESCE(SUM(um.prompt_tokens + um.completion_tokens),0) AS t,
+		COALESCE(SUM(um.cost),0) AS c
+	FROM usage_monthly um
+	WHERE um.user_id = ? AND NOT EXISTS (
+		SELECT 1 FROM usage u
+		 WHERE u.user_id = um.user_id
+		   AND u.created_at >= ((um.month::timestamp - interval '8 hours') AT TIME ZONE 'UTC')
+		   AND u.created_at < ((um.month::timestamp + interval '1 month' - interval '8 hours') AT TIME ZONE 'UTC'))`
 
 // UsageSummary 员工用量概览(客户端余额/统计展示的数据源)。
 type UsageSummary struct {
@@ -969,8 +1044,12 @@ type UsageSummary struct {
 }
 
 // UserUsageSummary 一次取齐员工用量概览(月度/今日/昨日/总计)。
-// 月度复用 UserMonthlyUsage/UserMonthlyCost(与配额判定同一口径);
-// 今日/昨日/总计各一条聚合 SQL,量级为 O(user 行数,走 idx_usage_user_time)。
+//
+// S-9（AUDIT-2026-12-08）：账户卡每 10s 调一次。修前是 5 个只读事务、5 条聚合；现在是
+// **一个**只读事务里的**一条**语句：明细按 user_id 扫一遍，月/今日/昨日用 FILTER 分桶，
+// 全历史再并上永久月账本里"该用户该月已无明细"的月份（保留期回收后累计不再变小）。
+// 窗口口径与旧的逐项入口逐字一致（UserMonthlyUsage 的北京月初、UserDayUsageCost 的
+// [北京日 00:00, 次日 00:00)）。
 //
 // 字段集是**跨端契约**(客户端账号卡的"昨日用量"),只解释取值口径,**不许**改名/增删:
 // 契约对拍在 `server/internal/serverauth/usage_contract_test.go` ↔
@@ -1014,23 +1093,37 @@ func UserUsageSummary(db *sql.DB, userID int64) (*UsageSummary, error) {
 // `usage_yesterday_tz_test.go` 在两个切换方向各构造一组输入，断言"正确的北京昨日"
 // 是唯一被算进来的那一桶。
 func userUsageSummaryAt(db *sql.DB, userID int64, now time.Time) (*UsageSummary, error) {
+	today := BeijingDay(now)
+	yesterday := today.AddDate(0, 0, -1)
+	rd, err := newUsageReadConn(db)
+	if err != nil {
+		return nil, err
+	}
+	defer rd.Close() //nolint:errcheck // 只读事务回滚
 	s := &UsageSummary{}
-	var err error
-	if s.MonthlyUsage, err = UserMonthlyUsage(db, userID); err != nil {
+	var histT int64
+	var histC float64
+	err = rd.QueryRow(`SELECT d.mt, d.mc, d.tt, d.tc, d.yt, d.yc, d.at, d.ac, l.t, l.c FROM (
+		SELECT
+		  COALESCE(SUM(prompt_tokens + completion_tokens) FILTER (WHERE created_at >= ?::timestamptz),0) AS mt,
+		  COALESCE(SUM(cost) FILTER (WHERE created_at >= ?::timestamptz),0) AS mc,
+		  COALESCE(SUM(prompt_tokens + completion_tokens) FILTER (WHERE created_at >= ?::timestamptz AND created_at < ?::timestamptz),0) AS tt,
+		  COALESCE(SUM(cost) FILTER (WHERE created_at >= ?::timestamptz AND created_at < ?::timestamptz),0) AS tc,
+		  COALESCE(SUM(prompt_tokens + completion_tokens) FILTER (WHERE created_at >= ?::timestamptz AND created_at < ?::timestamptz),0) AS yt,
+		  COALESCE(SUM(cost) FILTER (WHERE created_at >= ?::timestamptz AND created_at < ?::timestamptz),0) AS yc,
+		  COALESCE(SUM(prompt_tokens + completion_tokens),0) AS at,
+		  COALESCE(SUM(cost),0) AS ac
+		FROM usage WHERE user_id = ?) d
+		CROSS JOIN (`+userLedgerOnlyMonthsSQL+`) l`,
+		pgInstantArg(BeijingMonthInstant(now)), pgInstantArg(BeijingMonthInstant(now)),
+		dayStartArg(today), dayEndArgInclusive(today), dayStartArg(today), dayEndArgInclusive(today),
+		dayStartArg(yesterday), dayEndArgInclusive(yesterday), dayStartArg(yesterday), dayEndArgInclusive(yesterday),
+		userID, userID).Scan(&s.MonthlyUsage, &s.MonthlyCost, &s.TodayUsage, &s.TodayCost,
+		&s.YesterdayUsage, &s.YesterdayCost, &s.TotalUsage, &s.TotalCost, &histT, &histC)
+	if err != nil {
 		return nil, err
 	}
-	if s.MonthlyCost, err = UserMonthlyCost(db, userID); err != nil {
-		return nil, err
-	}
-	if s.TodayUsage, s.TodayCost, err = UserDayUsageCost(db, userID, BeijingDay(now)); err != nil {
-		return nil, err
-	}
-	yesterday := BeijingDay(now).AddDate(0, 0, -1)
-	if s.YesterdayUsage, s.YesterdayCost, err = UserDayUsageCost(db, userID, yesterday); err != nil {
-		return nil, err
-	}
-	if s.TotalUsage, s.TotalCost, err = UserTotalUsageCost(db, userID); err != nil {
-		return nil, err
-	}
+	s.TotalUsage += histT
+	s.TotalCost += histC
 	return s, nil
 }

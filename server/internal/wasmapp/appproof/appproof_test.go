@@ -381,6 +381,44 @@ func TestReplayGuardIsBoundedAndFIFO(t *testing.T) {
 	}
 }
 
+// AUDIT-2026-12-08 P1-6：过期条目必须从 head 及时弹出，而不是等存量过半后
+// 在锁下整表扫描。修前存量 < capacity/2 时过期键一直留在 seen 里（Len 不降），
+// 存量过半后又每次 Consume 都扫全表；修后每次 Consume 只弹出 head 处已过期的前缀。
+func TestReplayGuardPopsExpiredFromHead(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	g := NewReplayGuard(100, 10*time.Second, func() time.Time { return now })
+	for i := 0; i < 10; i++ {
+		g.Consume("old-" + strconv.Itoa(i))
+	}
+	now = now.Add(11 * time.Second)
+	if !g.Consume("fresh") {
+		t.Fatal("新键首次消费应通过")
+	}
+	if n := g.Len(); n != 1 {
+		t.Fatalf("过期条目应在下一次 Consume 时从 head 弹出：seen = %d, want 1", n)
+	}
+	if n := g.OrderLen(); n > 2 {
+		t.Fatalf("order 应随弹出收缩：len = %d", n)
+	}
+}
+
+// AUDIT-2026-12-08 P1-6 附带缺陷：同一键过期后被重新消费，order 里会留下它的旧条目。
+// FIFO 挤出时若不核对条目世代，就会顺着旧条目把**新的**在册键删掉 ⇒ TTL 内可重放。
+func TestReplayGuardStaleDuplicateDoesNotEvictLiveKey(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	g := NewReplayGuard(2, 10*time.Second, func() time.Time { return now })
+	g.Consume("a")
+	now = now.Add(11 * time.Second) // a 过期
+	g.Consume("b")
+	if !g.Consume("a") { // a 重新消费：order 里同时有 a 的旧、新两条
+		t.Fatal("过期键应可再次使用")
+	}
+	g.Consume("c") // 超容量：应挤出最旧的在册键 b，而不是 a
+	if g.Consume("a") {
+		t.Fatal("a 在 TTL 内被重放：FIFO 挤出顺着旧条目误删了新条目")
+	}
+}
+
 func TestConsumeJTIIsPerProof(t *testing.T) {
 	f := newFixture(t)
 	c := &Claims{JTI: "jti-1"}

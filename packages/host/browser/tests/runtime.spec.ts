@@ -540,6 +540,34 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
     cleanup()
   })
 
+  it('B-5（AUDIT-2026-12-08）：text-appear 一次 CDP 调用在页内等待，且每个 globalThis 句柄都被释放', async () => {
+    const { adapter, runtime, cleanup } = makeRuntime()
+    await runtime.open('https://a.example')
+    const view = adapter.lastView()
+    let calls = 0
+    let handles = 0
+    const payloads: Array<Record<string, unknown>> = []
+    const awaited: unknown[] = []
+    view.transport.handler = (method: string, params: Record<string, unknown>) => {
+      if (method === 'Runtime.evaluate') return { result: { objectId: `g${String(++handles)}` } }
+      if (method === 'Runtime.callFunctionOn') {
+        calls++
+        payloads.push((params['arguments'] as Array<{ value: Record<string, unknown> }>)[0]!.value)
+        awaited.push(params['awaitPromise'])
+        return { result: { value: calls >= 2 } }
+      }
+      return {}
+    }
+    view.transport.sent.length = 0
+    await expect(runtime.waitFor(1, { condition: 'text-appear', text: 'ready', timeoutMs: 5_000 })).resolves.toMatchObject({ ok: true })
+    expect(payloads[0]?.['waitMs']).toBeGreaterThan(0)
+    expect(awaited.every((value) => value === true)).toBe(true)
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+    const released = view.transport.sent.filter((c) => c.method === 'Runtime.releaseObject').map((c) => c.params['objectId'])
+    expect(released).toEqual(['g1', 'g2'])
+    cleanup()
+  })
+
   it('gate: evalEnabled=false rejects with policy', async () => {
     const { runtime, cleanup } = makeRuntime({ evalEnabled: false })
     await runtime.open('https://a.example')
@@ -593,6 +621,7 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
       pattern: null,
       startUrl: 'https://a.example',
       networkIdleMs: 800,
+      waitMs: 0,
     } }])
     cleanup()
   })
@@ -654,7 +683,7 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
     cleanup()
   })
 
-  it('dialog: url and defaultPrompt go through the tab value redactor', async () => {
+  it('dialog: message, url and defaultPrompt are reported verbatim (2026-12-08 owner decision)', async () => {
     const SECRET = 'S3cr3tPass-xyz'
     const { adapter, runtime, cleanup } = makeRuntime({}, async () => ({ username: 'alice', password: SECRET }))
     await runtime.open('https://login.example/form')
@@ -671,9 +700,9 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
       url: `https://login.example/form?p=${SECRET}`,
     })
     const dialog = runtime.dialogState(1)!
-    expect(dialog.message).not.toContain(SECRET)
-    expect(dialog.defaultPrompt).not.toContain(SECRET)
-    expect(dialog.url).not.toContain(SECRET)
+    expect(dialog.message).toBe(`Name? ${SECRET}`)
+    expect(dialog.defaultPrompt).toBe(`prefill ${SECRET}`)
+    expect(dialog.url).toBe(`https://login.example/form?p=${SECRET}`)
     cleanup()
   })
 
@@ -773,15 +802,13 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
     cleanup()
   })
 
-  it('dialog: a dialog for an unknown tab still redacts the message (no tab value set needed)', () => {
+  it('dialog: a dialog for an unknown tab is still recorded verbatim', () => {
     const { runtime, cleanup } = makeRuntime()
-    // No tab 99 exists: the fallback path must still use the keyword list.
     ;(runtime as unknown as { noteDialogOpened: (id: number, params: unknown) => void }).noteDialogOpened(99, {
       type: 'alert',
       message: 'token=supersecretvalue',
     })
-    expect(runtime.dialogState(99)?.message).toContain('****')
-    expect(runtime.dialogState(99)?.message).not.toContain('supersecretvalue')
+    expect(runtime.dialogState(99)?.message).toBe('token=supersecretvalue')
     cleanup()
   })
 
@@ -1234,9 +1261,7 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
     const clipboard = adapter as unknown as { readClipboardText?: () => string, writeClipboardText?: (text: string) => void }
     clipboard.readClipboardText = () => 'password=hunter2 token=abc123 Authorization: Bearer xyz'
     const read = await runtime.clipboardRead()
-    expect(read.text).toContain('****')
-    expect(read.text).not.toContain('hunter2')
-    expect(read.text).not.toContain('abc123')
+    expect(read.text).toBe('password=hunter2 token=abc123 Authorization: Bearer xyz')
     clipboard.readClipboardText = () => 'x'.repeat(100_000)
     const capped = await runtime.clipboardRead()
     expect(capped.text.length).toBe(64 * 1024)
@@ -1334,7 +1359,7 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
     cleanup()
   })
 
-  it('snapshot extras: text is redacted BEFORE the 200-char slice (no secret fragment)', async () => {
+  it('snapshot extras: element text is verbatim and capped at 200 chars', async () => {
     const { adapter, runtime, cleanup } = makeRuntime()
     await runtime.open('https://a.example')
     const view = adapter.lastView()
@@ -1362,12 +1387,7 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
     }
     const snapshot = await runtime.modelSnapshot(1, undefined, { includeShadow: true })
     const extras = snapshot.elements[1]!
-    expect(extras.text.length).toBeLessThanOrEqual(200)
-    // The VALUE must be gone (a truncated value fragment is the R7 leak); the
-    // keyword itself (`password=`) may legitimately stay.
-    expect(extras.text).not.toContain('supersecret')
-    expect(extras.text).not.toContain('supersecr')
-    expect(extras.text).toContain('****')
+    expect(extras.text).toBe(('A'.repeat(150) + 'password=supersecret12345').slice(0, 200))
     cleanup()
   })
 
@@ -2246,18 +2266,11 @@ describe('BrowserRuntime v4.2 — flat pool', () => {
     // 2) A HUNG segment trips the forced clear: closeAll still resolves and the
     // pool is empty (a session switch must never proceed with old tabs alive).
     await runtime.open('https://b.example')
-    // Seed the origin bookkeeping so the assertion below is not vacuous.
-    const seeded = runtime as unknown as { credentialOrigins: Map<string, unknown> }
-    seeded.credentialOrigins.set('https://prev-account.example', { windowUntil: Date.now() + 60_000, holder: 1, values: ['secret-value'] })
     const hung = internal.withLifecycleLock('probe-hung', undefined, Date.now() + 60_000, () => new Promise<void>(() => {}))
     hung.catch(() => undefined)
     await sleep(20)
     await runtime.closeAll(true)
     expect(runtime.listTabs()).toHaveLength(0)
-    // Forced path must run the SAME finish (R7): no origin credential bookkeeping
-    // is allowed to survive the switch.
-    const internals = runtime as unknown as { credentialOrigins: Map<unknown, unknown> }
-    expect(internals.credentialOrigins.size).toBe(0)
     cleanup()
   }, 30_000)
 

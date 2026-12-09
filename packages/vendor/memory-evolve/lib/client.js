@@ -6323,6 +6323,9 @@ function initialSnapshot(sessionId) {
     notice: null
   };
 }
+function pageHidden() {
+  return typeof document !== "undefined" && document.hidden === true;
+}
 async function fetchJson2(path, init) {
   const res = await fetch(`${API3}${path}`, {
     headers: { "content-type": "application/json" },
@@ -6400,6 +6403,9 @@ var AdvisorSessionStore = class {
   };
   getSnapshot = () => this.snapshot;
   patch(patch) {
+    const current = this.snapshot;
+    const changed = Object.entries(patch).some(([key, value]) => !Object.is(current[key], value));
+    if (!changed) return;
     this.snapshot = { ...this.snapshot, ...patch };
     for (const listener of this.listeners) listener();
   }
@@ -6427,13 +6433,20 @@ var AdvisorSessionStore = class {
   handleConnectionReset = () => {
     this.resetCursorAndLive(this.t("advisor.notice.reconnected"));
   };
+  /** 隐藏期间轮询被暂停（见 schedulePoll）；重新可见且没有在途/待发轮询时立刻补一轮。 */
+  handleVisibilityChange = () => {
+    if (pageHidden() || !this.started) return;
+    if (this.pollTimer === null && this.pollAbort === null) this.schedulePoll(0);
+  };
   installBrowserResetListeners() {
     window.addEventListener(ADVISOR_CONNECTION_RESET_EVENT, this.handleConnectionReset);
     window.addEventListener("online", this.handleConnectionReset);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", this.handleVisibilityChange);
   }
   removeBrowserResetListeners() {
     window.removeEventListener(ADVISOR_CONNECTION_RESET_EVENT, this.handleConnectionReset);
     window.removeEventListener("online", this.handleConnectionReset);
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.handleVisibilityChange);
   }
   /**
    * connection/reset、重新联网、页面重新可见都从 after=0 重新对齐。
@@ -6463,6 +6476,8 @@ var AdvisorSessionStore = class {
   schedulePoll(delay) {
     if (!this.started) return;
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    if (pageHidden()) return;
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = null;
       void this.pollEvents();
@@ -12310,6 +12325,7 @@ function createSessionFilter(texts) {
   let observer = null;
   let pollTimer = null;
   let countRaf = 0;
+  let observeRaf = 0;
   let snapshot = { total: 0, groups: [] };
   const updateCount = () => {
     if (disposed || !enabled) return;
@@ -12405,12 +12421,16 @@ function createSessionFilter(texts) {
   const startObserver = () => {
     if (observer !== null || disposed) return;
     observer = new MutationObserver(() => {
-      if (disposed || !enabled) return;
-      if (document.getElementById(FILTER_BAR_ID) === null) {
-        ensureBar();
-        return;
-      }
-      ensureBadges();
+      if (disposed || !enabled || observeRaf !== 0) return;
+      observeRaf = requestAnimationFrame(() => {
+        observeRaf = 0;
+        if (disposed || !enabled) return;
+        if (document.getElementById(FILTER_BAR_ID) === null) {
+          ensureBar();
+          return;
+        }
+        ensureBadges();
+      });
     });
     observer.observe(document.body, { childList: true, subtree: true });
   };
@@ -12434,6 +12454,10 @@ function createSessionFilter(texts) {
           cancelAnimationFrame(countRaf);
           countRaf = 0;
         }
+        if (observeRaf !== 0) {
+          cancelAnimationFrame(observeRaf);
+          observeRaf = 0;
+        }
         if (pollTimer !== null) {
           clearInterval(pollTimer);
           pollTimer = null;
@@ -12450,6 +12474,10 @@ function createSessionFilter(texts) {
       if (countRaf !== 0) {
         cancelAnimationFrame(countRaf);
         countRaf = 0;
+      }
+      if (observeRaf !== 0) {
+        cancelAnimationFrame(observeRaf);
+        observeRaf = 0;
       }
       if (pollTimer !== null) {
         clearInterval(pollTimer);
@@ -12524,6 +12552,11 @@ function createContextMeterWarn() {
   let enabled = false;
   let disposed = false;
   let observer = null;
+  let frame = 0;
+  const cancelFrame = () => {
+    if (frame !== 0) cancelAnimationFrame(frame);
+    frame = 0;
+  };
   const apply2 = () => {
     if (disposed) return;
     const warn = resolveColor(WARN_COLOR_VAR, "#d97706");
@@ -12539,7 +12572,11 @@ function createContextMeterWarn() {
   const startObserver = () => {
     if (observer !== null || disposed) return;
     observer = new MutationObserver(() => {
-      apply2();
+      if (frame !== 0) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (enabled) apply2();
+      });
     });
     observer.observe(document.body, {
       childList: true,
@@ -12556,6 +12593,7 @@ function createContextMeterWarn() {
         apply2();
         startObserver();
       } else {
+        cancelFrame();
         observer?.disconnect();
         observer = null;
         for (const ring of findRings()) ring.style.removeProperty("stroke");
@@ -12563,6 +12601,7 @@ function createContextMeterWarn() {
     },
     dispose() {
       disposed = true;
+      cancelFrame();
       observer?.disconnect();
       observer = null;
       for (const ring of findRings()) ring.style.removeProperty("stroke");

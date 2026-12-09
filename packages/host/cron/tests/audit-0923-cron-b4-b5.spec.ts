@@ -36,6 +36,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { HostCronLedger } from '../src/host-ledger.ts'
 import { HostCronService } from '../src/host-service.ts'
 import { registerCronTools } from '../src/tools.ts'
+import { CALLER_EXEC, fakePresets } from './helpers/presets.ts'
 import { parseActionEnvelope } from '../src/protocol.ts'
 import { nextRunAtMs, nextRunAtMsWithGaps } from '../src/cron.ts'
 import { rollNextRunWithGaps, type JobRecord } from '../src/jobs.ts'
@@ -48,7 +49,7 @@ const NO_GAP_PROBE = fileURLToPath(new URL('./helpers/dst-nongap-probe.mjs', imp
 /** Fixed clock: no fixture may depend on the wall clock. */
 const T0 = new Date(2026, 8, 23, 9, 0, 0).getTime()
 
-const EXEC = {} as never
+const EXEC = CALLER_EXEC
 
 let dir: string
 const probeDirs: string[] = []
@@ -129,7 +130,7 @@ function toolHarness(): {
     ledger: new HostCronLedger({ dshHomeDir: home }),
     now: () => T0,
   })
-  registerCronTools(ctx, service, { permissions: () => ['read'] })
+  registerCronTools(ctx, service, { permissionPresets: () => fakePresets(['read']) })
   return {
     tools,
     service,

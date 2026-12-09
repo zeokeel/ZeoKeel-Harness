@@ -1,0 +1,37 @@
+{
+  "id": "2026-12-08-wa-replay-guard-head-pop",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 P1-6：wasm 应用防重放表在存量超过容量一半后，每次 Consume 都在全局锁下遍历整张表却删不掉 TTL 内条目，存量 10 万时单次约 1.5ms，把全服非幂等写请求串行压到约千次每秒；同时 FIFO 挤出不核对条目世代，会顺着过期键的旧条目误删新条目导致 TTL 内可重放。",
+    "en": "AUDIT-2026-12-08 P1-6: once the wasm-app replay guard held more than half its capacity, every Consume scanned the whole table under a global mutex without being able to delete in-TTL entries (~1.5ms per call at 100k), serializing all non-idempotent app writes; FIFO eviction also ignored entry generations and could delete a re-consumed live key via its stale entry, allowing replay within TTL."
+  },
+  "modules": [
+    "server/internal/wasmapp/appproof/registry.go",
+    "server/internal/wasmapp/appproof/appproof_test.go",
+    "server/internal/wasmapp/appproof/replay_bench_test.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "TestReplayGuardPopsExpiredFromHead 与 TestReplayGuardStaleDuplicateDoesNotEvictLiveKey 在修复前失败（seen=11 want 1；a 在 TTL 内被重放），修复后与既有 ReplayGuard 用例（含 R5-A-28 低速率有界用例）全部通过。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/wasmapp/appproof/ -run ReplayGuard -count=1"
+    },
+    {
+      "criterion": "存量 10 万时单次 Consume 从毫秒级降到微秒以下，且不随存量 4万→10万 呈数量级增长。",
+      "evidence": "probe",
+      "command": "cd server && go test ./internal/wasmapp/appproof/ -run '^$' -bench ReplayGuardConsumeAtStock -benchtime 2000x"
+    }
+  ],
+  "risk": "防重放语义：容量与 TTL 契约不变；世代核对只让挤出更准确。墙钟回拨时过期键可能晚一些出列，仍受容量 FIFO 与 2*capacity 兜底重建约束。",
+  "rollback": "git revert 本提交；纯内存结构，无迁移。",
+  "verification": [
+    {
+      "command": "cd server && go test ./internal/wasmapp/appproof/ -run ReplayGuard -count=1",
+      "result": "修复前：FAIL TestReplayGuardPopsExpiredFromHead（seen = 11, want 1）、FAIL TestReplayGuardStaleDuplicateDoesNotEvictLiveKey；修复后：ok（全包 go test ./internal/wasmapp/appproof/ -count=1 通过）"
+    },
+    {
+      "command": "cd server && go test ./internal/wasmapp/appproof/ -run '^$' -bench ReplayGuardConsumeAtStock -benchtime 2000x",
+      "result": "Intel N150：修复前 40000=134ns/op、60000=788178ns/op、100000=1530970ns/op；修复后 40000=145ns/op、60000=440ns/op、100000=836ns/op（10 万存量约 1830 倍）"
+    }
+  ]
+}

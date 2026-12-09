@@ -1,0 +1,64 @@
+{
+  "id": "2026-12-08-connectors-outbound-open",
+  "status": "verified",
+  "intent": {
+    "zh": "所有者 2026-12-08 决定 agent 是员工的分身：员工能到达的网络，连接器（MCP、OAuth 端点、发现文档、token 端点）也能到达；客户端出站守卫拒绝内网/回环/链路本地等地址、http 只限回环，挡住了大量内网部署，因此只保留 URL 格式校验。同批修复 AUDIT-2026-12-08 P1-5（gzip 正文断流/停住时读取永不结束，卡住串行生命周期队列）与 B-7（淘汰的 keep-alive Agent 与空闲 socket 泄漏、第三方 JSON 不限解压后大小）。",
+    "en": "Owner decision 2026-12-08: the agent is the employee's avatar, so connectors may reach any network the employee can; the client outbound guard refused private/loopback/link-local addresses and plain http to non-loopback, blocking intranet deployments, so only URL format checks remain. Also fixes AUDIT-2026-12-08 P1-5 (a truncated or stalled gzip body never settled and parked the serial lifecycle chain) and B-7 (evicted keep-alive agents and idle sockets leaked; third-party JSON reads had no decoded-size cap)."
+  },
+  "modules": [
+    "packages/host/connectors/src/outbound.ts",
+    "packages/host/connectors/src/pinned-http.ts",
+    "packages/host/connectors/src/auth.ts",
+    "packages/host/connectors/src/host-copy.ts",
+    "packages/host/connectors/src/mcp-transport-fence.ts",
+    "packages/host/connectors/src/proxy-route.ts",
+    "packages/host/connectors/src/index.ts",
+    "packages/host/connectors/src/mcp-oauth-provider.ts",
+    "packages/host/connectors/tests"
+  ],
+  "acceptance": [
+    {
+      "criterion": "http://10.0.0.5/mcp、http://127.0.0.1:8080/、https://192.168.1.10/、http://intranet-wiki/mcp 等被接受；ftp://x、无法解析的字符串、带 userinfo 的 URL 仍被拒；内网 http 发现链完整走通；旧实现下这些接受用例为红。",
+      "evidence": "test",
+      "command": "cd packages/host/connectors && node_modules/.bin/vitest run tests/outbound-url-policy-table.spec.ts tests/outbound-loopback-names.spec.ts tests/oauth-outbound.spec.ts tests/mcp-spawn-guard.spec.ts"
+    },
+    {
+      "criterion": "gzip 正文中途断开 2s 内 reject；gzip 只发头后停住，AbortSignal/outboundFetch 截止时间触发后 2s 内 reject；淘汰的 Agent 空闲 socket 被关闭且在途请求不被切断；空闲 socket 超时关闭；gzip 炸弹按解压后字节数被拒（auth.ts token 读取同样受限）。把 pipeline 改回 pipe、去掉 retireAgent、去掉 Agent timeout、auth.ts 改回 response.json() 时对应用例分别变红。",
+      "evidence": "test",
+      "command": "cd packages/host/connectors && node_modules/.bin/vitest run tests/pinned-http-body-and-pool.spec.ts"
+    },
+    {
+      "criterion": "连接器单包门禁通过（构建 + 全量测试 + 根守卫）。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-connectors"
+    }
+  ],
+  "risk": "客户端不再按地址类别拦截连接器出站：连接器定义（由服务端目录控制）指向的任何 http(s) 地址都会被访问，包括员工本机与内网。仍保留：URL 格式/协议/userinfo 校验、不跟随重定向、MCP 传输的已登记来源范围与凭据头只发同源。服务端 SafeOutbound 不受影响。",
+  "rollback": "git revert 本变更即可恢复旧的地址类别拦截；无数据迁移。",
+  "verification": [
+    {
+      "command": "cd packages/host/connectors && node_modules/.bin/vitest run tests/outbound-url-policy-table.spec.ts tests/outbound-loopback-names.spec.ts tests/oauth-outbound.spec.ts tests/mcp-spawn-guard.spec.ts",
+      "result": "Test Files 4 passed (4); Tests 122 passed (122)"
+    },
+    {
+      "command": "cd packages/host/connectors && node_modules/.bin/vitest run tests/pinned-http-body-and-pool.spec.ts",
+      "result": "Test Files 1 passed (1); Tests 11 passed (11)"
+    },
+    {
+      "command": "cd packages/host/connectors && node_modules/.bin/vitest run",
+      "result": "Test Files 73 passed；修改前 94 条失败用例（地址策略相关）全部改写或删除，新增 pinned-http-body-and-pool.spec.ts 11 条通过（client-foot-entry 需先构建 panel-surface/foot-menu 依赖）"
+    },
+    {
+      "command": "变异自证：pipeline→pipe / 去掉 retireAgent / 去掉 Agent timeout / auth.ts 改回 response.json()",
+      "result": "分别 3 / 2 / 1 / 1 条用例变红，恢复后 11/11 通过"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-connectors",
+      "result": "check-workspaces: VERDICT PASS planned=21 executed=21；✓ @zeokeel/dsh-connectors 193.9s（需先构建 panel-surface / foot-menu 的 lib；silent-auth-auto-connect 一条用例在并行负载下曾因等待竞态失败，已改为等待诊断行出现）"
+    },
+    {
+      "command": "node scripts/check-no-real-domains.mjs",
+      "result": "check-no-real-domains: 零命中 ✅"
+    }
+  ]
+}

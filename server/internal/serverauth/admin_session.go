@@ -152,8 +152,9 @@ func ValidateAdminSession(db *sql.DB, id string) (*serverstore.User, error) {
 	// （会话仍按上一次成功刷新的时刻计空闲超时，方向仍 fail-closed），而把它当
 	// 依赖故障回 500 会让只读副本 / 写路径抖动期间**管理员连读取都做不到** ——
 	// 比"窗口不前进"严重得多。出错必须留痕，不得静默。
-	if _, uerr := db.Exec("UPDATE admin_sessions SET last_used_at = ? WHERE secret_hash = ?",
-		time.Now().UTC().Format(time.RFC3339), sessionSecretHash(id)); uerr != nil {
+	// S-13（AUDIT-2026-12-08）：同一会话 1 分钟内只写一次，避免每个管理请求都 UPDATE。
+	// 空闲到期按分钟级判定，1 分钟的刷新粒度不改变到期语义。
+	if uerr := serverstore.TouchAdminSessionLastUsed(db, sessionSecretHash(id)); uerr != nil {
 		log.Printf("auth: admin session idle-window refresh failed (non-fatal bookkeeping): %v", uerr)
 	}
 	return u, nil

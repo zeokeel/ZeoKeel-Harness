@@ -155,9 +155,8 @@ func DeleteSetting(db *sql.DB, key string) (bool, error) {
 // 落在 public。所以池上读入口同样走已钉 search_path 的只读事务（唯一实现
 // usageReadConn）；缓存命中时不产生任何数据库往返（TTL 30s）。
 func GetSetting(db *sql.DB, key string) (string, bool, error) {
-	if v := settingsCache.get(db, "s:"+key); v != nil {
-		e := v.(cacheEntryVal)
-		return e.value, e.ok, nil
+	if v, ok, hit := getSettingCached(db, key); hit {
+		return v, ok, nil
 	}
 	rd, err := newUsageReadConn(db)
 	if err != nil {
@@ -182,9 +181,8 @@ func GetSettingTx(tx *sql.Tx, scope *sql.DB, key string) (string, bool, error) {
 
 // getSettingQ 是 GetSetting 的语句实现（唯一一份；q 为已钉事务的语句入口）。
 func getSettingQ(q rowQuerier, scope *sql.DB, key string) (string, bool, error) {
-	if v := settingsCache.get(scope, "s:"+key); v != nil {
-		e := v.(cacheEntryVal)
-		return e.value, e.ok, nil
+	if v, ok, hit := getSettingCached(scope, key); hit {
+		return v, ok, nil
 	}
 	var v string
 	err := q.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&v)
@@ -197,6 +195,16 @@ func getSettingQ(q rowQuerier, scope *sql.DB, key string) (string, bool, error) 
 	}
 	settingsCache.set(scope, "s:"+key, cacheEntryVal{value: v, ok: true})
 	return v, true, nil
+}
+
+// getSettingCached 只查 settings 缓存：hit=false 表示缓存未命中（需要读库）；
+// hit=true 时 ok 区分"键存在"与"键缺失"（缺失同样被缓存，防反复 miss 查询）。
+func getSettingCached(scope *sql.DB, key string) (value string, ok, hit bool) {
+	if v := settingsCache.get(scope, "s:"+key); v != nil {
+		e := v.(cacheEntryVal)
+		return e.value, e.ok, true
+	}
+	return "", false, false
 }
 
 // cacheEntryVal settings 缓存值(ok=false 表示 key 不存在,防反复 miss 查询)。

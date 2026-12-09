@@ -3,7 +3,6 @@ import {
   EVAL_HELPERS,
   MAX_EVAL_PROGRAM,
   MAX_EVAL_RESULT_BYTES,
-  maskEvalResult,
   serializeEvalResult,
   validateEvalExpression,
   wrapEvalExpression,
@@ -283,47 +282,6 @@ describe('wrapEvalExpression', () => {
   })
 })
 
-describe('serializeEvalResult: secret masking', () => {
-  it('masks credential-keyed values and whole-string credentials', () => {
-    expect(serializeEvalResult({ token: 'abc-token-123' })).toBe('{"token":"****"}')
-    expect(serializeEvalResult({ secret: 'verysecret' })).toBe('{"secret":"****"}')
-    expect(serializeEvalResult({ password: 'hunter2secret' })).toBe('{"password":"****"}')
-    expect(serializeEvalResult('Bearer abc.def.ghi')).toBe('"****"')
-    expect(serializeEvalResult({ apiKey: 'api_key_12345' })).toBe('{"apiKey":"****"}')
-    expect(serializeEvalResult({ sessionId: 'session-id-xyz' })).toBe('{"sessionId":"****"}')
-  })
-
-  it('keeps short secret-looking strings (length < 6) unmasked', () => {
-    expect(serializeEvalResult('token')).toBe('"token"')
-    expect(serializeEvalResult({ code: 'token' })).toBe('{"code":"token"}')
-  })
-
-  it('keeps ordinary values unchanged', () => {
-    expect(serializeEvalResult({ name: 'Alice', age: 1 })).toBe('{"name":"Alice","age":1}')
-    expect(serializeEvalResult([1, 'two', null, true])).toBe('[1,"two",null,true]')
-    expect(serializeEvalResult(undefined)).toBe('null')
-  })
-
-  it('masks a secret-shaped string longer than the per-string cap', () => {
-    const cookie = 'SID=OPAQUESECRETVALUE; theme=dark; pad=' + 'y'.repeat(4200)
-    expect(serializeEvalResult(cookie)).toBe('"****"')
-    // The per-string cap was raised to 32 KiB (2026-10-23), so a 4 KB body is no
-    // longer truncated at all — the secret inside it is still masked in place.
-    const longToken = 'prefix ' + 'y'.repeat(4200) + ' token=super-secret-value'
-    const longOut = serializeEvalResult(longToken)
-    expect(longOut).not.toContain('super-secret-value')
-    expect(longOut).toContain('token=****')
-    // A body past the per-string cap is still cut (with the ellipsis marker).
-    const giant = 'plain text '.repeat(4000) + ' token=super-secret-value'
-    const giantOut = serializeEvalResult(giant)
-    expect(giantOut).not.toContain('super-secret-value')
-    expect(giantOut.endsWith('…"')).toBe(true)
-    const shortToken = serializeEvalResult('prefix token=super-secret-value')
-    expect(shortToken).not.toContain('super-secret-value')
-    expect(shortToken).toContain('token=****')
-  })
-})
-
 describe('serializeEvalResult: size / depth / key caps (raised 2026-10-23)', () => {
   it('truncates oversized results with an ellipsis', () => {
     const big = Array.from({ length: 512 }, (_, i) => `value-${i}-` + 'x'.repeat(200))
@@ -341,9 +299,9 @@ describe('serializeEvalResult: size / depth / key caps (raised 2026-10-23)', () 
     expect(() => JSON.parse(serializeEvalResult(deep))).not.toThrow()
   })
 
-  it('maskEvalResult returns [depth-limit] beyond the cap directly', () => {
-    expect(maskEvalResult('x', 13)).toBe('[depth-limit]')
-    expect(maskEvalResult('x', 12)).toBe('x')
+  it('passes credential-shaped keys and values through verbatim (2026-12-08 owner decision)', () => {
+    const value = { password: 'hunter2', cookie: 'sid=abc; csrftoken=def', note: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.sig' }
+    expect(JSON.parse(serializeEvalResult(value))).toEqual(value)
   })
 
   it('truncates objects with more than 512 keys and marks the tail', () => {

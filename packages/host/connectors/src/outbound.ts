@@ -1,67 +1,52 @@
 /**
- * Shared outbound-URL policy for every connector-controlled endpoint.
+ * Shared outbound-URL handling for every connector-controlled endpoint (the MCP
+ * `url`, RFC 9728/8414 discovery documents, OAuth authorization/token/
+ * registration endpoints).
  *
- * FIX-20 (P1): the connector's OAuth discovery chain follows URLs handed out
- * by whatever answered the previous hop (`WWW-Authenticate: resource_metadata`,
- * `authorization_servers[0]`, the RFC 8414 document's `token_endpoint`, and the
- * MCP `url` itself). Before this module existed, a hostile MCP endpoint could
- * point the flow at any host — including link-local metadata services and
- * private networks — and the authorization code plus the PKCE verifier were
- * POSTed there.
+ * ## Policy (owner decision, 2026-12-08)
  *
- * The rule mirrors the enterprise server-URL guard
- * (`packages/host/enterprise/src/server-connector/auth.ts:71-82`,
- * `assertServerURLAllowed`): **https, or http restricted to loopback**. On top
- * of that it refuses non-public IP literals (private / link-local / metadata /
- * multicast / reserved) for BOTH protocols, because a discovery document may
- * name an address the protocol check alone would let through.
+ * "The agent is the employee's avatar: whatever network the employee can reach,
+ * the agent's connectors may reach too." Connectors are routinely deployed
+ * against intranet MCP servers and identity providers addressed by private IP,
+ * loopback or a single-label intranet name, often over plain http. The earlier
+ * client-side address-class policy (https-only except loopback, refusal of
+ * private / loopback / link-local / CGNAT / unique-local / reserved literals,
+ * metadata hostnames and the machine's own hostname) blocked exactly those
+ * deployments while the employee's own browser reached them fine, so it was
+ * removed. Access control for connector endpoints is the catalog owner's job
+ * (the server decides which definitions exist), not this process's.
  *
- * Residual C adds the second half of the rule: checking the URL is not enough
- * while `fetch` follows redirects. Every request goes through
- * {@link outboundFetch}, which pins `redirect: 'manual'` and refuses a 3xx
- * answer instead of delivering the body (code + PKCE verifier) to a host the
- * policy would have refused as an initial URL.
+ * What remains is FORMAT sanity, not access control
+ * ({@link assertOutboundUrlAllowed}):
+ *  - the value must parse as an absolute URL;
+ *  - the scheme must be `http:` or `https:` (the only ones the transport speaks);
+ *  - no `user:password@` userinfo: the URL is echoed into connector error rows,
+ *    the app log and `Response.url`, and Node's `urlToHttpOptions` would turn it
+ *    into an `Authorization: Basic` header on the wire — a credential smuggled
+ *    in a discovered URL would leak in both directions. Connector credentials
+ *    travel through the credential store and headers, never through the URL.
  *
- * CN-9 adds the third: a NAME has to be resolved before it can be judged
- * ({@link resolveOutboundTarget}), and since C3-06 (2026-10-04) a name whose
- * resolution cannot be VERIFIED (resolver error, resolution deadline, empty
- * answer) is refused exactly like a name that resolves into a non-public range
- * — the two are reported apart, but neither is a pass.
- *
- * The fourth is the one that closes the TOCTOU the third left open: the verdict
- * is not an opinion about an answer somebody else will fetch again — it IS the
- * connection's input. {@link resolveOutboundTarget} returns the verified
- * addresses with the URL, and {@link sendPinned} dials exactly those, with the
- * NAME kept for the request line, the `Host` header and TLS (`servername`), so
- * certificate verification stays an ordinary hostname check. There is no second
- * resolution on any connector outbound path, and no path that falls back to the
- * system resolver: an empty or unusable pin is a refusal.
- *
- * The fifth (P8, 2026-10-04) is the deployment's proxy escape hatch. The client
- * bans proxies by default but lets a deployment enable them
- * (`docs/decisions/2026-09-22-client-system-proxy-ban.md`); pinning replaced the
- * global `fetch`, which had silently turned that hatch off for connectors. The
- * route is therefore decided in the SAME judgement ({@link resolveOutboundTarget}
- * calls `resolveConnectorProxyRoute` and carries the verdict on the target):
- *  - **direct** (the default) — unchanged: resolve, verify, pin, fail-closed;
- *  - **proxy** — the local resolution is SKIPPED (the proxy resolves the name,
- *    so a local lookup would decide nothing) and the syntax verdict is all this
- *    layer guarantees; the transport tunnels via HTTP CONNECT and says so once
- *    in the log. An unreadable proxy configuration is a refusal, never a silent
- *    choice of route.
- *
- * Cross-package note: the enterprise guard is owned by another workstream and
- * lives in a package this one must not depend on (the dependency direction
- * would be new and the file is out of scope). The semantics above are therefore
- * implemented here once for every connectors call site; if enterprise later
- * learns the same private-range rule, both should collapse into one shared
- * module.
+ * Transport rules that are NOT address policy and stay in force:
+ *  - **no redirect following** ({@link outboundFetch} pins `redirect: 'manual'`
+ *    and refuses a 3xx), so the OAuth code + PKCE verifier only ever reach the
+ *    URL the flow named;
+ *  - **one resolution per request**: {@link resolveOutboundTarget} resolves a
+ *    NAME once, under its own bounded deadline and with stable error codes
+ *    ({@link OutboundResolutionUnverifiedError}), and {@link sendPinned} dials
+ *    exactly that answer while TLS still verifies the NAME. The bounded deadline
+ *    is what keeps a dead resolver from parking the plugin's serial lifecycle
+ *    chain; the resolved address is no longer judged;
+ *  - **proxy route** (P8, `docs/decisions/2026-09-22-client-system-proxy-ban.md`):
+ *    decided in the same call and carried on the target; in proxy mode the name
+ *    is not resolved locally (the proxy does), and loopback targets never go
+ *    through a proxy;
+ *  - **origin scope + header hygiene** for the MCP transport live in
+ *    `mcp-transport-fence.ts` (credential scoping, not address policy).
  *
  * @module
  */
 import { lookup as lookupHostname } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
-import { hostname as osHostname } from 'node:os'
 import { DEFAULT_HOST_LOCALE, hostT, stepLabel, type HostLocale } from './host-copy.ts'
 import { sendPinned, type OutboundTarget } from './pinned-http.ts'
 import { resolveConnectorProxyRoute } from './proxy-route.ts'
@@ -102,20 +87,16 @@ export class OutboundTimeoutError extends Error {
  * `resolution-empty` = it answered without a single address;
  * `resolution-malformed` = it answered with something that is not a readable list
  * of address literals (not a list at all, a non-string entry, or a string that
- * is not an IP). All four mean the same thing to the policy (the address class
- * is UNKNOWN) but a different thing to whoever has to fix the deployment, so the
- * code travels with the error.
+ * is not an IP). All four mean the same thing to the transport (there is no
+ * address to dial) but a different thing to whoever has to fix the deployment,
+ * so the code travels with the error.
  *
  * `resolution-malformed` deliberately gets its own code instead of reusing
  * `resolution-failed`: nothing FAILED — an answer arrived and the gate could not
  * read it — and instead of the closest existing code (`resolution-empty`, "the
  * answer carried no usable entry") it stays separate because the two have
  * different owners (an empty answer is a DNS/deployment answer, a malformed one
- * is the seam contract being broken). It must never be reported as a BLOCKED
- * ADDRESS either: the pre-fix gate fed unreadable entries to
- * {@link isBlockedResolvedAddress}, whose fail-closed `isIP === 0 ⇒ true` turned
- * `['not-an-ip']` into "你的域名解析到内网地址" — a verdict about the target that
- * the policy never actually reached (audit C3-06 gap ②, 2026-10-04).
+ * is the seam contract being broken).
  */
 export const OUTBOUND_RESOLUTION_CODES = [
   'resolution-failed',
@@ -128,20 +109,15 @@ export const OUTBOUND_RESOLUTION_CODES = [
 export type OutboundResolutionCode = (typeof OUTBOUND_RESOLUTION_CODES)[number]
 
 /**
- * Thrown when the resolution gate could **not verify** what a NAME resolves to
- * (audit C3-06, 2026-10-04).
+ * Thrown when a NAME could not be resolved to a usable address list (audit
+ * C3-06, 2026-10-04): the request has nothing to dial, so it fails here with a
+ * stable `code` instead of falling back to a second, unbounded resolution.
  *
  * Deliberately NOT an {@link OutboundUrlBlockedError}: that one is a verdict
- * about the target ("this address is non-public"), while this one is a failure
- * to OBTAIN the facts. Both refuse the request — since C3-06 "could not verify"
- * is never a pass — but they must stay tellable apart:
- *  - the messages name different causes (`outbound.blockedResolved` vs
- *    `outbound.resolutionFailed|Timeout|Empty`), so a user reading the connector
- *    row knows whether to fix their DNS or their URL;
- *  - `auth.ts`'s `isClassifiedStepFailure` deliberately classifies only the
- *    former as "authorize again". Clearing a DNS hiccup by telling the user to
- *    re-authorize is the exact misdiagnosis that rule was narrowed for
- *    (2026-09-16 R2 audit), so an unverified NAME must not ride in on it.
+ * about the URL itself (format / scheme / userinfo / redirect), this one is a
+ * DNS/deployment failure. `auth.ts`'s `isClassifiedStepFailure` classifies only
+ * the former as "authorize again"; telling the user to re-authorize because of
+ * a DNS hiccup is the misdiagnosis that rule was narrowed for (2026-09-16 R2).
  */
 export class OutboundResolutionUnverifiedError extends Error {
   /** Stable, locale-independent reason this verification failed. */
@@ -184,83 +160,13 @@ export interface OutboundFetchOptions {
    */
   locale?: HostLocale
   /**
-   * Test seam for the resolution gate (CN-9): how a hostname is resolved. The
-   * plugin never sets it — a definition must not be able to replace the
-   * resolver the policy judges with.
+   * Test seam for the resolution step: how a hostname is resolved. The plugin
+   * never sets it — a definition must not be able to replace the resolver.
    */
   resolve?: OutboundHostResolver
 }
 
-/**
- * Non-public IPv4/IPv6 ranges. Loopback is handled separately: it is the one
- * non-public range the policy deliberately allows over http (local development
- * servers), matching the enterprise rule.
- */
-function buildBlockedList(): BlockList {
-  const list = new BlockList()
-  // IPv4: unspecified, private, CGNAT, link-local/metadata, documentation,
-  // benchmarking, multicast, reserved/broadcast.
-  for (const [network, prefix] of [
-    ['0.0.0.0', 8],
-    ['10.0.0.0', 8],
-    ['100.64.0.0', 10],
-    ['169.254.0.0', 16],
-    ['172.16.0.0', 12],
-    ['192.0.0.0', 24],
-    ['192.0.2.0', 24],
-    ['192.168.0.0', 16],
-    ['198.18.0.0', 15],
-    ['198.51.100.0', 24],
-    ['203.0.113.0', 24],
-    ['224.0.0.0', 4],
-    ['240.0.0.0', 4],
-  ] as const) {
-    list.addSubnet(network, prefix, 'ipv4')
-  }
-  // IPv6: unspecified, IPv4-mapped (re-checked as IPv4 below), NAT64,
-  // discard-only, documentation, unique-local, link-local, multicast.
-  //
-  // C3-07 (2026-10-04 audit) added the four siblings of `64:ff9b::/96` that the
-  // v2.8.1 list missed — every one of them carries or reaches a non-public
-  // address while looking like an ordinary global unicast literal:
-  //   - `2002::/16` (6to4, RFC 3056) wraps the IPv4 GATEWAY in bits 16–47, so
-  //     `2002:7f00:1::` reaches 127.0.0.1 and `2002:a9fe:a9fe::` reaches
-  //     169.254.169.254; deprecated by RFC 7526.
-  //   - `2001::/32` (Teredo, RFC 4380) wraps the Teredo server IPv4 at bits
-  //     32–63 and the client IPv4 (bitwise-complemented) in the last 32 bits.
-  //   - `64:ff9b:1::/48` (local-use NAT64, RFC 8215) is the private sibling of
-  //     the well-known `64:ff9b::/96` already refused above.
-  //   - `fec0::/10` (site-local, deprecated by RFC 3879) is the fixed-address
-  //     ancestor of `fc00::/7`.
-  // Verdict口径 for all four is "refuse the whole prefix", i.e. exactly what
-  // `64:ff9b::/96` has done since v2.8.1, and for the same reason: the prefix
-  // exists to WRAP an IPv4 address, so "which address does this reach" is
-  // decided by an embedded field, not by the prefix. Decoding that field would
-  // let `2002:0808:0808::` through (a public IPv4) while the gate's real answer
-  // — "this name reaches a host only through a transition mechanism the policy
-  // cannot observe" — stays unknown; it would also add an IPv6 bit-parser to a
-  // security verdict. The availability cost is nil in this product's surface:
-  // 6to4/Teredo are deprecated transition mechanisms (Windows 10 removed 6to4),
-  // `fec0::/10` is deprecated, and DNS64/NAT64 networks already have every
-  // translated name refused by `64:ff9b::/96`.
-  for (const [network, prefix] of [
-    ['::', 128],
-    ['2001::', 32],
-    ['2002::', 16],
-    ['64:ff9b::', 96],
-    ['64:ff9b:1::', 48],
-    ['100::', 64],
-    ['2001:db8::', 32],
-    ['fc00::', 7],
-    ['fe80::', 10],
-    ['fec0::', 10],
-    ['ff00::', 8],
-  ] as const) {
-    list.addSubnet(network, prefix, 'ipv6')
-  }
-  return list
-}
-
+/** Loopback ranges, used only for routing (loopback is never proxied) and the reserved-name pin. */
 function buildLoopbackList(): BlockList {
   const list = new BlockList()
   list.addSubnet('127.0.0.0', 8, 'ipv4')
@@ -268,102 +174,7 @@ function buildLoopbackList(): BlockList {
   return list
 }
 
-const BLOCKED_ADDRESSES = buildBlockedList()
 const LOOPBACK_ADDRESSES = buildLoopbackList()
-
-/**
- * Address ranges a **resolved DNS name** may not map onto (CN-9, audit
- * 2026-09-23).
- *
- * Deliberately narrower than {@link BLOCKED_ADDRESSES}: the syntax list also
- * refuses the documentation / benchmarking ranges because they can never carry
- * a real service, while a NAME that resolves into them is a legitimate
- * deployment shape. `198.18.0.0/15` is the standard fake-IP range of
- * transparent proxies (Clash/TUN, and this project's own development box) —
- * refusing it by name would break every connector for a customer running one,
- * while the syntax rule for a literal in that range stays in force. Everything
- * that can reach a real non-public service (loopback, unspecified, private,
- * link-local/metadata, CGNAT, multicast, reserved) is refused.
- *
- * C3-07: the IPv6 transition/translation siblings added to
- * {@link buildBlockedList} are refused here too — a NAME resolving into
- * `2002::/16`, `2001::/32`, `64:ff9b:1::/48` or `fec0::/10` reaches the same
- * wrapped non-public address as its literal spelling, and whichever of the two
- * spellings a hostile definition uses is not a distinction the policy may make.
- * The口径 (why the whole prefix instead of decoding the embedded IPv4) is
- * written once, on `buildBlockedList`.
- */
-function buildResolvedNameBlockedList(): BlockList {
-  const list = new BlockList()
-  for (const [network, prefix] of [
-    ['0.0.0.0', 8],
-    ['10.0.0.0', 8],
-    ['100.64.0.0', 10],
-    ['127.0.0.0', 8],
-    ['169.254.0.0', 16],
-    ['172.16.0.0', 12],
-    ['192.0.0.0', 24],
-    ['192.168.0.0', 16],
-    ['224.0.0.0', 4],
-    ['240.0.0.0', 4],
-  ] as const) {
-    list.addSubnet(network, prefix, 'ipv4')
-  }
-  for (const [network, prefix] of [
-    ['::', 128],
-    ['::1', 128],
-    ['2001::', 32],
-    ['2002::', 16],
-    ['64:ff9b::', 96],
-    ['64:ff9b:1::', 48],
-    ['100::', 64],
-    ['fc00::', 7],
-    ['fe80::', 10],
-    ['fec0::', 10],
-    ['ff00::', 8],
-  ] as const) {
-    list.addSubnet(network, prefix, 'ipv6')
-  }
-  return list
-}
-
-const RESOLVED_NAME_BLOCKED = buildResolvedNameBlockedList()
-
-/**
- * Whether one resolved address may NOT be connected to for a DNS-named host.
- *
- * IPv4-mapped IPv6 (`::ffff:a.b.c.d`) reaches the IPv4 stack, so the embedded
- * address is re-checked exactly like {@link classifyHost} does for literals.
- *
- * A value that is not an IP literal at all is `true` (fail-CLOSED) for direct
- * callers. The gate does not lean on that default for its verdict: it classifies
- * an unreadable answer shape as `resolution-malformed` BEFORE calling this, so
- * the refusal names the real cause instead of pretending the target resolved
- * into a non-public range.
- * @param address - one address as the resolver returned it.
- * @returns true when the address is non-public enough to refuse.
- */
-export function isBlockedResolvedAddress(address: string): boolean {
-  const bare = bareHostname(address.trim()).toLowerCase()
-  const family = isIP(bare)
-  if (family === 0) return true
-  const type = family === 4 ? 'ipv4' : 'ipv6'
-  if (RESOLVED_NAME_BLOCKED.check(bare, type)) return true
-  if (type === 'ipv6' && bare.startsWith('::ffff:')) {
-    const mapped = bare.slice('::ffff:'.length)
-    if (isIP(mapped) === 4) return RESOLVED_NAME_BLOCKED.check(mapped, 'ipv4')
-  }
-  return false
-}
-
-/** Hostnames that name a cloud metadata service by name rather than by IP. */
-const METADATA_HOSTNAMES = new Set([
-  'metadata',
-  'metadata.google.internal',
-  'metadata.goog',
-  'instance-data',
-  'instance-data.ec2.internal',
-])
 
 /** Strip the brackets the WHATWG URL parser keeps around IPv6 hosts. */
 function bareHostname(hostname: string): string {
@@ -371,62 +182,33 @@ function bareHostname(hostname: string): string {
 }
 
 /**
- * Loopback check for one BARE hostname (brackets already stripped): any 127/8
- * address, `::1`, or its IPv4-mapped form. Named `…Literal` to stay distinct
- * from `loopback.ts`'s `isLoopbackHostname`, which serves the HTTP trust fence
- * and expects the URL's bracketed shape.
+ * Loopback check for one hostname: `localhost` / `*.localhost` (RFC 6761), any
+ * 127/8 address, `::1`, or an IPv4-mapped loopback (`BlockList` matches the
+ * mapped form against the IPv4 rule). Named `…Literal` to stay distinct from
+ * `loopback.ts`'s `isLoopbackHostname`, which serves the package's own HTTP
+ * trust fence. This is a ROUTING fact (loopback bypasses any proxy, reserved
+ * names are pinned to loopback), not an access verdict.
  */
 function isLoopbackLiteral(hostname: string): boolean {
-  const bare = bareHostname(hostname).toLowerCase()
+  const bare = bareHostname(hostname).toLowerCase().replace(/\.$/u, '')
   if (bare === 'localhost' || bare.endsWith('.localhost')) return true
   const family = isIP(bare)
   if (family === 0) return false
   return LOOPBACK_ADDRESSES.check(bare, family === 4 ? 'ipv4' : 'ipv6')
 }
 
-type AddressClass = 'name' | 'loopback' | 'blocked' | 'public'
-
-/** Classify a URL hostname (IP literal or DNS name). */
-function classifyHost(hostname: string): AddressClass {
-  // 去掉 FQDN 的根点(`metadata.google.internal.` 与 `localhost.` 都是绝对名):
-  // 不归一的话,末尾一个点就能同时绕过元数据主机名单与回环名单
-  // (2026-09-13 审计 R3;Go 侧 connectorURLAllowed 同款 TrimSuffix)。
-  const bare = bareHostname(hostname).toLowerCase().replace(/\.$/u, '')
-  const family = isIP(bare)
-  if (family === 0) {
-    if (METADATA_HOSTNAMES.has(bare)) return 'blocked'
-    // `localhost` / `*.localhost` 是 RFC 6761 保留名,按回环处理:与 Go 侧
-    // `connectorURLAllowed` 的 `EqualFold(host,"localhost") || HasSuffix(".localhost")`
-    // 同口径(2026-09-13 审计 R3)。此前这里直接返回 'name',于是
-    // `http://localhost:PORT/mcp` 被下面"http 但主机不是回环"判掉 —— 管理员能在
-    // webadmin 保存,客户端却静默丢弃,一条合法的本地 MCP 连接器永远连不上。
-    if (isLoopbackLiteral(bare)) return 'loopback'
-    return 'name'
-  }
-  if (isLoopbackLiteral(bare)) return 'loopback'
-  const type = family === 4 ? 'ipv4' : 'ipv6'
-  if (BLOCKED_ADDRESSES.check(bare, type)) return 'blocked'
-  // IPv4-mapped IPv6 (::ffff:a.b.c.d) reaches the IPv4 stack: re-check the
-  // embedded address so the private-range rule cannot be bypassed by wrapping.
-  if (type === 'ipv6' && bare.startsWith('::ffff:')) {
-    const mapped = bare.slice('::ffff:'.length)
-    if (isIP(mapped) === 4) {
-      if (LOOPBACK_ADDRESSES.check(mapped, 'ipv4')) return 'loopback'
-      return BLOCKED_ADDRESSES.check(mapped, 'ipv4') ? 'blocked' : 'public'
-    }
-  }
-  // A public IP literal: DNS names were handled above, so nothing more to
-  // resolve here.
-  return 'public'
-}
-
 /**
- * Parse and check one connector-controlled URL.
+ * Parse and format-check one connector-controlled URL.
+ *
+ * Accepts http and https to ANY host — public, private, loopback, link-local,
+ * IP literal or single-label intranet name (owner decision 2026-12-08, see the
+ * module header). Refuses only what the transport cannot or must not speak:
+ * an unparseable value, a non-http(s) scheme, and userinfo in the authority.
  * @param rawUrl - the URL as the remote side supplied it.
  * @param what - the flow step naming the URL in the error (e.g. `MCP 端点`).
  * @param locale - locale for the error text (defaults to the product default).
  * @returns the parsed URL when it is allowed.
- * @throws {OutboundUrlBlockedError} when the URL is malformed or outside the policy.
+ * @throws {OutboundUrlBlockedError} when the URL is malformed, not http(s), or carries userinfo.
  */
 export function assertOutboundUrlAllowed(rawUrl: string, what: string, locale: HostLocale = DEFAULT_HOST_LOCALE): URL {
   // The step label and every sentence below are rendered HERE, from the locale
@@ -438,27 +220,13 @@ export function assertOutboundUrlAllowed(rawUrl: string, what: string, locale: H
   } catch {
     throw new OutboundUrlBlockedError(hostT(locale, 'outbound.notUrl', { what: label, url: rawUrl }))
   }
-  const isHttps = parsed.protocol === 'https:'
-  const isHttp = parsed.protocol === 'http:'
-  if (!isHttps && !isHttp) {
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new OutboundUrlBlockedError(hostT(locale, 'outbound.notHttps', { what: label, target: `${parsed.protocol}//${parsed.host}` }))
   }
-  // Credentials in the authority are never legitimate for a discovered
-  // endpoint and are a classic way to make a hostile host look trustworthy.
+  // Userinfo would be echoed into error rows / logs / `Response.url` and turned
+  // into a Basic header by `urlToHttpOptions`; see the module header.
   if (parsed.username !== '' || parsed.password !== '') {
     throw new OutboundUrlBlockedError(hostT(locale, 'outbound.credentials', { what: label, target: parsed.host }))
-  }
-  const kind = classifyHost(parsed.hostname)
-  if (kind === 'blocked') {
-    throw new OutboundUrlBlockedError(hostT(locale, 'outbound.blocked', { what: label, target: parsed.host }))
-  }
-  if (isHttp && kind !== 'loopback') {
-    throw new OutboundUrlBlockedError(hostT(locale, 'outbound.notLoopback', { what: label, target: parsed.host }))
-  }
-  if (kind === 'name' && parsed.hostname.toLowerCase().replace(/\.$/u, '') === osHostname().toLowerCase()) {
-    // The local machine's own name resolves to a local interface in most
-    // deployments; treat it as non-public rather than trusting DNS here.
-    throw new OutboundUrlBlockedError(hostT(locale, 'outbound.localHostname', { what: label, target: parsed.host }))
   }
   return parsed
 }
@@ -479,12 +247,11 @@ export function isOutboundUrlAllowed(rawUrl: string): boolean {
 }
 
 /**
- * Deadline of the policy's OWN name resolution.
+ * Deadline of the transport's OWN name resolution.
  *
- * A resolver that never answers must not park the request: the request keeps
- * its own deadline ({@link OUTBOUND_REQUEST_TIMEOUT_MS}) and reports a timeout
- * from there. A breach of THIS budget means "could not verify" — which since
- * C3-06 is a REFUSAL ({@link OutboundResolutionUnverifiedError}), not a pass.
+ * A resolver that never answers must not park the request: a breach of this
+ * budget fails the request with {@link OutboundResolutionUnverifiedError}
+ * (`resolution-timeout`) instead of waiting on the system resolver.
  *
  * Magnitude is part of the contract (audit C3-06 gap ①, 2026-10-04): the gate
  * runs BEFORE the request's own deadline starts (`outboundFetch` resolves the
@@ -500,7 +267,7 @@ export function isOutboundUrlAllowed(rawUrl: string): boolean {
  */
 export const OUTBOUND_RESOLUTION_TIMEOUT_MS = 5_000
 
-/** Test seam: how the policy resolves a hostname (defaults to `dns.lookup`). */
+/** Test seam: how a hostname is resolved (defaults to `dns.lookup`). */
 export type OutboundHostResolver = (hostname: string) => Promise<readonly string[]>
 
 const defaultHostResolver: OutboundHostResolver = async (hostname) => {
@@ -509,13 +276,8 @@ const defaultHostResolver: OutboundHostResolver = async (hostname) => {
 }
 
 /**
- * Whether one entry of a resolver answer is an address literal the policy can
- * judge: a string that `isIP` accepts once trimmed (the same normalization
- * {@link isBlockedResolvedAddress} applies).
- *
- * Deliberately NOT "anything {@link isBlockedResolvedAddress} can survive":
- * that predicate answers fail-closed `true` for unreadable input, so a shape
- * gate built on it could only report "blocked", never "unreadable".
+ * Whether one entry of a resolver answer is an address literal the pinned
+ * transport can dial: a string that `isIP` accepts once trimmed.
  */
 function isAddressLiteralEntry(entry: unknown): entry is string {
   return typeof entry === 'string' && isIP(entry.trim()) !== 0
@@ -556,60 +318,42 @@ async function withResolutionDeadline<T>(task: Promise<T>, timeoutMs: number): P
 /**
  * Addresses a loopback NAME (`localhost`, `*.localhost`) is pinned to.
  *
- * The policy classifies these names as loopback by the RFC 6761 reservation
- * without resolving them (the enterprise guard does the same), which used to
- * mean the CONNECTION could still resolve them — and `*.localhost` is only
- * loopback if the resolver says so: with `hosts: files dns` and nothing in
- * `/etc/hosts`, a hostile or intercepted resolver answers `evil.localhost` with
- * anything, including `169.254.169.254`. Pinning the reserved names to loopback
- * makes the syntax verdict true by construction. Both families are offered so a
- * local server listening on either one is still reached.
+ * RFC 6761 reserves these names for loopback, and the route decision already
+ * treats them as loopback (never proxied); pinning them keeps the connection
+ * consistent with that decision instead of depending on whether the system
+ * resolver knows `*.localhost`. Both families are offered so a local server
+ * listening on either one is still reached.
  */
 const LOOPBACK_PIN_ADDRESSES: readonly string[] = ['127.0.0.1', '::1']
 
 /**
- * Resolve one connector-controlled URL and return the addresses it may connect
- * to — the single judgement point of the outbound policy.
+ * Format-check one connector-controlled URL, decide its route, and resolve the
+ * addresses the request will dial.
  *
- * {@link assertOutboundUrlAllowed} is a pure-syntax verdict: a DNS name is
- * `name` and an `https` name is allowed, so `https://attacker.example/` that
- * resolves to `169.254.169.254`, to a `10/8` service or to loopback passed every
- * rule above. This is the resolution half of the policy, called by
- * {@link outboundFetch} and by the MCP transport fence before a request leaves
- * the process.
+ * No address is judged here (owner decision 2026-12-08: any network the
+ * employee can reach is in scope, private and loopback included). What this
+ * call still owns:
+ *  - the format verdict of {@link assertOutboundUrlAllowed};
+ *  - the proxy route ({@link resolveConnectorProxyRoute}), carried on the
+ *    target so the transport cannot pick a different one;
+ *  - ONE bounded resolution ({@link OUTBOUND_RESOLUTION_TIMEOUT_MS}) whose
+ *    answer `sendPinned` dials, so the request has a single, deadline-bounded
+ *    DNS step with stable failure codes rather than an unbounded second lookup
+ *    inside the socket stack.
  *
- * The returned addresses are the pin: the callers hand the whole
- * {@link OutboundTarget} to `sendPinned`, so the connection cannot resolve the
- * name a second time (DNS rebinding TOCTOU, closed 2026-10-04; the previous
- * revision resolved for the verdict and then let `fetch`/undici resolve again).
- *
- * Fail-CLOSED (C3-06, 2026-10-04 audit): "could not verify" is a refusal.
- * Nothing downstream re-checks the address class, so the pre-fix `catch { return }`
- * let a hostile name through exactly when its DNS made THIS query fail or run
- * late (the attacker's own resolver decides). The four unverifiable shapes
- * (resolver error, resolution deadline, empty answer, unreadable answer shape)
- * now throw {@link OutboundResolutionUnverifiedError} with a stable `code`.
- *
- * Address-class rejection was removed from this gate on 2026-11-27: a name that
- * resolves into a private/link-local/loopback range is now delivered to the
- * pinned transport. The syntax/literal checks in {@link assertOutboundUrlAllowed}
- * and the fail-closed resolution errors above remain in force.
- *
- * Fast paths kept (they are verdicts, not "could not verify"): an IP literal is
- * pinned to itself, and `localhost`/`*.localhost` is pinned to loopback — see
- * {@link LOOPBACK_PIN_ADDRESSES}. Every other name is resolved on every call —
- * there is no positive cache, and this change does not add one.
+ * Fast paths: an IP literal is pinned to itself, `localhost`/`*.localhost` to
+ * {@link LOOPBACK_PIN_ADDRESSES}. Every other name is resolved on every call
+ * (no positive cache).
  * @param rawUrl - the URL as the remote side supplied it.
  * @param what - the flow step naming the URL in the error (e.g. `MCP 端点`).
  * @param locale - locale for the error text (defaults to the product default).
  * @param options - resolution seam and deadline (tests inject a resolver so the
- *   verdict never depends on the runner's DNS).
- * @returns the parsed, policy-approved URL, the addresses it may connect to
- *   (never empty in direct mode, always IP literals; deliberately empty in proxy
- *   mode, where the proxy resolves the name) and the route the transport must
- *   take.
- * @throws {OutboundUrlBlockedError} when the URL is malformed or outside the
- *   syntax policy (literal private IP, metadata hostname, credentials, etc.).
+ *   result never depends on the runner's DNS).
+ * @returns the parsed URL, the addresses it will connect to (never empty in
+ *   direct mode, always IP literals; deliberately empty in proxy mode, where the
+ *   proxy resolves the name) and the route the transport must take.
+ * @throws {OutboundUrlBlockedError} when the URL is malformed, not http(s), or
+ *   carries userinfo.
  * @throws {OutboundResolutionUnverifiedError} when the name's addresses could
  *   not be established (resolver error, deadline, empty answer) or the answer
  *   could not be read as a list of address literals (`resolution-malformed`).
@@ -622,18 +366,13 @@ export async function resolveOutboundTarget(
 ): Promise<OutboundTarget> {
   const url = assertOutboundUrlAllowed(rawUrl, what, locale)
   const bare = bareHostname(url.hostname).toLowerCase().replace(/\.$/u, '')
-  // The route is part of the judgement, not a transport detail: it is decided
-  // here, carried on the target, and used by `sendPinned` — so a request cannot
-  // be judged direct and then leave through a proxy (or the other way round).
-  // `classifyHost` already knows the loopback verdict; pass it in rather than
-  // re-deriving it.
-  const route = resolveConnectorProxyRoute(process.env, url, { loopback: classifyHost(url.hostname) === 'loopback' })
+  // The route is decided here, carried on the target, and used by `sendPinned`
+  // — so a request cannot be resolved for a direct connection and then leave
+  // through a proxy (or the other way round). Loopback never goes via a proxy.
+  const route = resolveConnectorProxyRoute(process.env, url, { loopback: isLoopbackLiteral(bare) })
   if (route.kind === 'proxy') {
     // Proxy mode: the proxy resolves the name, so a local answer would not be
-    // the address the connection uses and pinning it would be a fiction. The
-    // syntax verdict above (protocol, credentials, blocked literals, metadata
-    // hostnames, reserved names) is what remains — stated once in the log by the
-    // transport, and in the residual section of temp/audit-v282/fixes/P8.md.
+    // the address the connection uses and pinning it would be a fiction.
     return { url, addresses: [], route }
   }
   if (isIP(bare) !== 0) return { url, addresses: [bare], route }
@@ -659,14 +398,10 @@ export async function resolveOutboundTarget(
     }), { cause })
   }
   // Shape gate (C3-06 gap ②, 2026-10-04). The seam is TYPED `readonly string[]`
-  // but a runtime answer can be anything, and before this gate the two illegal
-  // shapes had no semantics of their own: a non-string entry (`[undefined]`,
-  // `[123]`, `[{address,family}]`) crashed out of `isBlockedResolvedAddress` as a
-  // bare `TypeError` (`address.trim is not a function`), and a string that is not
-  // an IP (`['not-an-ip']`) rode the predicate's fail-closed default into the
-  // "resolves to a non-public address" verdict — a target verdict for facts the
-  // policy never obtained. Both are "could not verify", so both are refused here
-  // with their own code, in the same family as empty/failed. Nothing is fetched.
+  // but a runtime answer can be anything; a non-list, a non-string entry or a
+  // string that is not an IP literal is nothing the pinned transport can dial,
+  // so it fails here with its own code instead of as a bare `TypeError` deeper
+  // down. Nothing is fetched.
   //
   // The "is it even a list" half comes FIRST: `addresses.length` below is the
   // first thing that would throw on `undefined`/`null`.
@@ -679,8 +414,7 @@ export async function resolveOutboundTarget(
     }))
   }
   if (addresses.length === 0) {
-    // An answer with no address verifies nothing; treat it like a failure to
-    // answer rather than like "no non-public address was found".
+    // An answer with no address leaves nothing to dial.
     throw new OutboundResolutionUnverifiedError('resolution-empty', hostT(locale, 'outbound.resolutionEmpty', {
       what: label,
       target: url.host,
@@ -698,35 +432,77 @@ export async function resolveOutboundTarget(
 }
 
 /**
- * Verdict-only form of {@link resolveOutboundTarget}: same gate, same refusals,
- * pin discarded.
+ * Upper bound, in DECODED bytes, of a connector JSON document read through
+ * {@link readOutboundJson} (AUDIT-2026-12-08 B-7).
  *
- * Kept for call sites and criteria that only need "is this URL allowed" (the
- * address pin matters to whoever performs the request, and every such caller
- * uses {@link resolveOutboundTarget} so it can hand the pin to `sendPinned`).
- * @param url - the parsed, syntax-approved URL.
- * @param what - the flow step naming the URL in the error.
- * @param locale - locale for the error text.
- * @param options - resolution seam and deadline.
+ * Discovery documents and token answers come from whatever server a connector
+ * definition (or a previous discovery hop) names. `Response.json()` buffers the
+ * whole body, and the pinned transport decompresses gzip/deflate/br before the
+ * caller sees it, so a small compressed answer could expand into an unbounded
+ * allocation. Real RFC 9728/8414 documents and token responses are a few KiB;
+ * 1 MiB leaves two orders of magnitude of headroom.
  */
-export async function assertResolvedOutboundAddressAllowed(
-  url: URL,
+export const OUTBOUND_JSON_MAX_BYTES = 1024 * 1024
+
+/** Thrown when a connector JSON document exceeds {@link OUTBOUND_JSON_MAX_BYTES}. */
+export class OutboundResponseTooLargeError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'OutboundResponseTooLargeError'
+  }
+}
+
+/**
+ * Read a connector response body as JSON with a byte cap on the DECODED stream.
+ *
+ * Counting happens on the bytes the caller would have buffered (after the
+ * transport's decompression), and the stream is cancelled as soon as the cap
+ * is crossed, so neither a large body nor a decompression bomb is buffered.
+ * @param response - the response from {@link outboundFetch}.
+ * @param what - the flow step naming the document in the error.
+ * @param locale - locale for the error text.
+ * @param maxBytes - cap override (tests).
+ * @returns the parsed JSON value.
+ * @throws {OutboundResponseTooLargeError} when the decoded body exceeds the cap.
+ * @throws {SyntaxError} when the body is not JSON (same as `Response.json()`).
+ */
+export async function readOutboundJson(
+  response: Response,
   what: string,
   locale: HostLocale = DEFAULT_HOST_LOCALE,
-  options: { resolve?: OutboundHostResolver | undefined; timeoutMs?: number | undefined } = {},
-): Promise<void> {
-  await resolveOutboundTarget(url.href, what, locale, options)
+  maxBytes: number = OUTBOUND_JSON_MAX_BYTES,
+): Promise<unknown> {
+  const body = response.body
+  if (body === null) return JSON.parse('')
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      throw new OutboundResponseTooLargeError(hostT(locale, 'outbound.bodyTooLarge', {
+        what: stepLabel(locale, what),
+        maxBytes: String(maxBytes),
+        host: (() => { try { return new URL(response.url).host } catch { return '' } })(),
+      }))
+    }
+    chunks.push(value)
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
 /**
  * Redirect policy every connector-controlled request must use (residual C).
  *
- * Checking the URL the plugin *asks* for is not enough: `fetch` follows
- * redirects by default, so an endpoint that passes the policy could answer
- * `307` with a `Location` the policy refuses and still receive the POST body —
- * the OAuth authorization code and the PKCE `code_verifier` included. Requests
- * therefore never follow a redirect: the URL that was checked is the only URL
- * that may receive the payload.
+ * `fetch` follows redirects by default, so an endpoint could answer `307` with
+ * any `Location` and have the POST body — the OAuth authorization code and the
+ * PKCE `code_verifier` included — re-sent there. Requests therefore never
+ * follow a redirect: the URL the flow named is the only URL that may receive
+ * the payload. This is about WHERE a payload goes, not which networks are
+ * reachable, so it survives the 2026-12-08 removal of the address policy.
  */
 const OUTBOUND_REDIRECT_POLICY = 'manual' as const
 
@@ -818,13 +594,13 @@ export function allowedOutboundOriginsOf(value: unknown): ReadonlySet<string> | 
 }
 
 /**
- * Fetch a connector-controlled URL with the outbound policy AND the redirect
+ * Fetch a connector-controlled URL with the URL format check AND the redirect
  * fence applied in one place, so no call site can perform one without the
  * other.
  *
  * The request is performed by {@link sendPinned} against the addresses
- * {@link resolveOutboundTarget} verified — the same judgement, used, instead of
- * a verdict something else re-resolves. `redirect: 'manual'` stays part of the
+ * {@link resolveOutboundTarget} resolved (one bounded resolution, no second
+ * lookup in the socket stack). `redirect: 'manual'` stays part of the
  * contract even though the pinned transport has no redirect logic: the policy
  * is stated in one place, and a future transport change cannot silently
  * reintroduce following.
@@ -840,7 +616,7 @@ export function allowedOutboundOriginsOf(value: unknown): ReadonlySet<string> | 
  * @param options - deadline override (defaults to {@link OUTBOUND_REQUEST_TIMEOUT_MS})
  *   and the locale for this request's error text.
  * @returns the response, which is guaranteed not to be a redirect.
- * @throws {OutboundUrlBlockedError} when the URL is outside the policy or the
+ * @throws {OutboundUrlBlockedError} when the URL fails the format check or the
  *   remote side answered with a redirect.
  * @throws {OutboundTimeoutError} when the request outlived its deadline.
  */
@@ -852,9 +628,8 @@ export async function outboundFetch(
 ): Promise<Response> {
   const locale = options.locale ?? DEFAULT_HOST_LOCALE
   const label = stepLabel(locale, what)
-  // CN-9 + pinning: the syntax verdict cannot see what a NAME resolves to, so
-  // the resolution gate runs before any byte of the request leaves the process —
-  // and its answer is what the connection uses.
+  // Format check + route + bounded resolution in one call; its answer is what
+  // the connection dials.
   const target = await resolveOutboundTarget(
     rawUrl,
     what,

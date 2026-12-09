@@ -21,6 +21,7 @@ import type { ApiProxy } from '@deepseek-ai/dsh-host-apiproxy'
 import { HostCronLedger } from '../src/host-ledger.ts'
 import { HostCronService } from '../src/host-service.ts'
 import { registerCronTools } from '../src/tools.ts'
+import { CALLER_EXEC, fakePresets } from './helpers/presets.ts'
 
 interface Harness {
   tools: Map<string, ToolDefinition>
@@ -51,7 +52,7 @@ function harness(): Harness {
     ledger: new HostCronLedger({ dshHomeDir: home, owner: () => service.currentUsername() }),
     now: () => 1_800_000_000_000,
   })
-  registerCronTools(ctx, service, { permissions: () => ['read', 'write'] })
+  registerCronTools(ctx, service, { permissionPresets: () => fakePresets(['read', 'write']) })
   return {
     tools,
     service,
@@ -64,7 +65,7 @@ function harness(): Harness {
   }
 }
 
-const EXEC = {} as never
+const EXEC = CALLER_EXEC
 const setEnabled = (h: Harness, args: { jobId: string, enabled: boolean }): Promise<unknown> =>
   h.tools.get('cron_set_enabled')!.execute(args, EXEC)
 

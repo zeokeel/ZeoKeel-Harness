@@ -1,0 +1,52 @@
+{
+  "id": "2026-12-08-st-o1-connection-search-path",
+  "status": "verified",
+  "intent": {
+    "zh": "每次读库都开事务并 SET LOCAL search_path（R13-GH3），缓存命中也要 3 次往返、网关首字节前约 30 次往返；所有者按 AUDIT-2026-12-08 §6.2 O-1 判定为过度防护，改为连接建立时钉一次，纯读不开事务，并保留\"角色/库级 search_path 被前置 shadow 时仍读写 public\"的等价保障。",
+    "en": "Every store read opened a transaction just to SET LOCAL search_path (R13-GH3), costing 3 round trips even on cache hits and ~30 before the gateway's first byte; per the owner's AUDIT-2026-12-08 §6.2 O-1 decision the pin moves to connection setup, pure reads stop opening transactions, and the shadow-schema guarantee is kept."
+  },
+  "modules": [
+    "server/internal/serverstore/pg.go",
+    "server/internal/serverstore/db.go",
+    "server/internal/serverstore/usage_ledger.go",
+    "server/internal/serverstore/usage.go",
+    "server/internal/serverstore/dbtest.go",
+    "server/internal/serverstore/audit_r11_i4_searchpath_test.go",
+    "server/internal/serverstore/audit_r13ge_shadow_read_test.go",
+    "server/internal/serverstore/audit_r14k_balance_shadow_test.go",
+    "server/internal/serverstore/search_path_conn_pin_test.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "库级 search_path 前置 shadow 时：生产池 SHOW search_path = public，池上裸语句、GetSetting、SetSetting 都落 public；回退 pg.go/db.go/usage_ledger.go/usage.go 后该用例变红（生产池 search_path = \"o1_shadow, public\"）。命令里的 `postgres://…` 是占位符，执行前由调用者换成可连接的测试库 DSN。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ -run TestO1DatabaseLevelShadowSearchPathStillHitsPublic -count=1"
+    },
+    {
+      "criterion": "既有敌对 search_path 判据（R11-I4 / R12-N2 / R13-GE / R13-GH3 / R14-K / R14-O，含 llmgateway 与 serverauth 的跨包探针与登记清单守卫）全绿；夹具改为在裸 pgx 连接上自检敌对前提。",
+      "evidence": "guard",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ ./internal/llmgateway/ ./internal/serverauth/ -count=1 -run 'SearchPath|Shadow|R11I4|R13GE|R13GH3|R14K|R14O'"
+    },
+    {
+      "criterion": "serverstore 全量用例在真 PG 上通过。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ -count=1 -timeout 40m"
+    }
+  ],
+  "risk": "依赖\"会话级 search_path 一旦设定不被改回\"：全仓无会话级 SET/RESET search_path、DISCARD，pgx stdlib 归还连接不重置会话。若将来引入 pgbouncer 事务池化，会话级设置不随事务保留，需改回逐事务钉或改用带 schema 前缀的表名。不经 openPG 的池仍回落逐事务钉。",
+  "rollback": "回退本次 O-1 改动（`server/internal/serverstore/pg.go` / `db.go` / `usage_ledger.go` / `usage.go`；真实实现提交 `733aef7223`，整体回退锚点为基线 `7a1029e317`）即恢复逐事务 SET LOCAL；夹具提交在两种实现下都成立，可保留。无迁移。",
+  "verification": [
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ -run TestO1DatabaseLevelShadowSearchPathStillHitsPublic -count=1",
+      "result": "ok（PG 16）；回退 O-1 实现后同一命令 FAIL：生产池 search_path=\"o1_shadow, public\", want public"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ ./internal/llmgateway/ ./internal/serverauth/ -count=1 -run 'SearchPath|Shadow|R11I4|R13GE|R13GH3|R14K|R14O'",
+      "result": "serverstore ok / llmgateway ok / serverauth ok"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ -count=1 -timeout 40m",
+      "result": "ok github.com/zeokeel/zeokeel-harness/server/internal/serverstore 400.772s（621 PASS，7 SKIP 均为非 DB 原因）"
+    }
+  ]
+}

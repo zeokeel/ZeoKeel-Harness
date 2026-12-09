@@ -176,10 +176,17 @@ type ExternalIdentity struct {
 // ErrExternalIdentityUnavailable 表示解析服务当前不可用/未配置。
 var ErrExternalIdentityUnavailable = errors.New("identity resolve unavailable")
 
+// ErrExternalIdentityNotBound 表示解析服务**明确答复**该渠道用户没有可用的 RBAC
+// 绑定（HTTP 404/409）。与 ErrExternalIdentityUnavailable 分开（AUDIT-2026-12-08
+// A-6）：前者是"身份不符"（调用方回 409），后者是"服务故障"（调用方回 503）——
+// 修前两者合成一个错误，端点宕机被报告成"身份不符"，误导排障。
+var ErrExternalIdentityNotBound = errors.New("identity resolve: no bound employee")
+
 // LookupExternalIdentity 在**不启用** identity.external 登录闸门的前提下，按需调用
 // RBAC 只读解析接口。连接器自动授权用它把“企微已登录用户”映射到 RBAC uid：
 //   - 未启用/未配置 endpoint·token ⇒ ErrExternalIdentityUnavailable（调用方回退扫码）；
-//   - 404/409/停用/超时/坏 JSON ⇒ 同样按不可用处理（绝不阻断登录，只在本次断言请求上回退）；
+//   - 404/409 ⇒ ErrExternalIdentityNotBound（明确的"没有绑定"）；
+//   - 超时/5xx/坏 JSON ⇒ ErrExternalIdentityUnavailable（绝不阻断登录，只在本次断言请求上回退）；
 //   - 成功返回 uid/姓名/状态/部门；调用方必须再检查 Status==1。
 //
 // 该函数只读、不写库、不改变登录链路；token 只走 Header，不落日志。
@@ -214,6 +221,10 @@ func LookupExternalIdentity(ctx context.Context, db *sql.DB, provider, providerU
 	}
 	resp, err := callIdentityResolve(ctx, cfg, provider, providerUserID, "", "")
 	if err != nil {
+		var httpErr *identityResolveHTTPError
+		if errors.As(err, &httpErr) && (httpErr.status == http.StatusNotFound || httpErr.status == http.StatusConflict) {
+			return ExternalIdentity{}, ErrExternalIdentityNotBound
+		}
 		return ExternalIdentity{}, ErrExternalIdentityUnavailable
 	}
 	return ExternalIdentity{

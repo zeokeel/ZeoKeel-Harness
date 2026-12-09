@@ -55,6 +55,8 @@ const zh = {
   'tool.promptRequired': '必须提供 prompt（执行时发送给智能体会话的提示词）',
   'tool.permissionUnavailable': '权限预设服务不可用，无法指定 permission',
   'tool.unknownPermission': '未知的权限预设: {permission}（可用：{available}）',
+  'tool.callerPermissionUnknown': '无法确定当前会话的权限预设（当前：{current}），不能创建定时任务；请先用 /permission 切换到一个预设',
+  'tool.permissionExceedsCaller': '权限预设 {permission} 高于当前会话的预设 {current}，定时任务的权限不能高于创建它的会话',
   'tool.jobMissing': '定时任务不存在: {jobId}',
   'tool.jobRunning': '定时任务 {jobId} 已在运行',
   // ---- plugin announcement (system prompt) -------------------------------
@@ -76,6 +78,8 @@ const en: Record<keyof typeof zh, string> = {
   'tool.promptRequired': 'prompt is required (the text sent to the agent session when the job runs)',
   'tool.permissionUnavailable': 'The permission preset service is unavailable, so permission cannot be pinned',
   'tool.unknownPermission': 'Unknown permission preset: {permission} (available: {available})',
+  'tool.callerPermissionUnknown': 'The permission preset of the current session cannot be determined (current: {current}), so the job cannot be created; switch to a preset with /permission first',
+  'tool.permissionExceedsCaller': 'Permission preset {permission} is higher than the current session preset {current}; a scheduled job cannot run with more permission than the session that creates it',
   'tool.jobMissing': 'Scheduled job not found: {jobId}',
   'tool.jobRunning': 'Scheduled job {jobId} is already running',
   'guidance.plugin': 'This machine has the dsh-cron plugin installed (the scheduled-job scheduler of ZeoKeel Harness): it can create scheduled jobs (cron expressions, minute-level precision) that the Host process runs when they are due — they still run after the window or the browser page is closed. Triggers missed while the application is completely shut down, or while the account that owns the job is signed out, are skipped by default (catching up the most recent one can be enabled in settings); an occurrence whose local time does not exist at all (the daylight-saving spring-forward gap, such as 02:30 after the clock jumps to 03:00) is skipped the same way, and the skip is shown in the job panel. Each job execution starts a new agent session (a workspace, an agent preset and a permission preset can be pinned) and sends the job prompt to that session; execution details (session, start/end time, result, error) are recorded under the job and can be inspected at any time. The model can call the cron_create / cron_list / cron_set_enabled / cron_run / cron_remove tools directly to create, list, enable/disable, trigger and delete scheduled jobs. When the user mentions "定时任务 / cron / scheduled execution", they mean this plugin — collaborate accordingly.',

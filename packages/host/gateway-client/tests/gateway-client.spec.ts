@@ -22,7 +22,7 @@
  *   - `assertServerURLAllowed` 放过 http 非回环 ⇒ 第 4 组红。
  */
 import { describe, expect, it, vi } from 'vitest'
-import { ApiError, AuthError, assertServerURLAllowed, fetchJSON, isPasswordChangeRequired, loginWithToken, normalizeServerURL, PASSWORD_CHANGE_REQUIRED_CODE, sessionFromLoginPayload } from '../src/auth.ts'
+import { ApiError, AuthError, assertServerURLAllowed, fetchJSON, isPasswordChangeRequired, loginWithToken, MAX_GATEWAY_JSON_BYTES, normalizeServerURL, PASSWORD_CHANGE_REQUIRED_CODE, sessionFromLoginPayload } from '../src/auth.ts'
 
 /** 换掉全局 fetch 并记下出站 URL（判据里没有任何真实出网）。 */
 function stubFetch(response: { status: number, body?: unknown, contentType?: string }): { urls: string[], headers: Array<Record<string, string>> } {
@@ -87,6 +87,42 @@ describe('fetchJSON 的 401 分流（R21-A2-01）', () => {
     const error = await fetchJSON('https://harness.example.com', '/x').catch((cause: unknown) => cause)
     expect(error).toBeInstanceOf(ApiError)
     expect((error as ApiError).code).toBe('NOT_JSON')
+  })
+})
+
+// AUDIT-2026-12-08 D-9：fetchJSON 曾在拿到响应头后就 clearTimeout，再无界地读 body ——
+// 头回来、body 卡住的服务端能让调用方永远挂着；body 也没有大小上限。
+describe('fetchJSON 读 body 的超时与上限（D-9）', () => {
+  it('响应头已到、body 一直不来 ⇒ 仍按 timeoutMs 判超时', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"partial":')) },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })))
+    const error = await fetchJSON('https://harness.example.com', '/x', { timeoutMs: 50 }).catch((cause: unknown) => cause)
+    expect(error).toBeInstanceOf(AuthError)
+    expect(error).toMatchObject({ kind: 'network', message: 'timeout' })
+  })
+
+  it('body 超过上限 ⇒ 明确失败，而不是把整份读进内存', async () => {
+    let pulled = 0
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1
+        controller.enqueue(new Uint8Array(1024 * 1024).fill(0x20))
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })))
+    const error = await fetchJSON('https://harness.example.com', '/x').catch((cause: unknown) => cause)
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).code).toBe('RESPONSE_TOO_LARGE')
+    expect(pulled).toBeLessThanOrEqual(MAX_GATEWAY_JSON_BYTES / (1024 * 1024) + 2)
+  })
+
+  it('声明的 Content-Length 已超上限 ⇒ 不读 body 直接失败', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('{}', {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'content-length': String(MAX_GATEWAY_JSON_BYTES + 1) },
+    })))
+    const error = await fetchJSON('https://harness.example.com', '/x').catch((cause: unknown) => cause)
+    expect((error as ApiError).code).toBe('RESPONSE_TOO_LARGE')
   })
 })
 

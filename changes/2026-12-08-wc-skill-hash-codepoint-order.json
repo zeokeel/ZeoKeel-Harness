@@ -1,0 +1,47 @@
+{
+  "id": "2026-12-08-wc-skill-hash-codepoint-order",
+  "status": "verified",
+  "intent": {
+    "zh": "技能内容哈希按依赖区域设置的 localeCompare 排序遍历目录，区域设置一变同一棵树就换哈希，已装技能会被批量误判为「已本地修改」（AUDIT-2026-12-08 C-8，跨包同源契约）。",
+    "en": "The skill content hash walked directories in locale-dependent localeCompare order, so a locale change re-hashed identical trees and flagged installed skills as locally modified (AUDIT-2026-12-08 C-8, cross-package contract)."
+  },
+  "modules": [
+    "packages/host/capability-center/src/host/skill-install.ts",
+    "packages/vendor/memory-evolve/lib/coi/skills-sync.js",
+    "packages/host/capability-center/tests/skill-content-hash-order.spec.ts",
+    "packages/vendor/memory-evolve/tests/skill-checksum-order.test.js"
+  ],
+  "acceptance": [
+    {
+      "criterion": "安装器侧哈希与 localeCompare 行为无关，且修复前写下的旧基准不判脏；把遍历改回 localeCompare 或去掉旧基准兼容，该用例变红",
+      "evidence": "test",
+      "command": "cd packages/host/capability-center && node_modules/.bin/vitest run tests/skill-content-hash-order.spec.ts"
+    },
+    {
+      "criterion": "vendored 同步器侧同样与 localeCompare 无关，旧基准下未改过的随包技能升版仍为 synced",
+      "evidence": "test",
+      "command": "cd packages/vendor/memory-evolve && node scripts/run-tests.mjs tests/skill-checksum-order.test.js"
+    },
+    {
+      "criterion": "两侧哈希仍逐字节相同（既有 parity 对拍全绿）",
+      "evidence": "test",
+      "command": "cd packages/host/enterprise && node_modules/.bin/vitest run tests/skill-channel-parity.spec.ts"
+    }
+  ],
+  "risk": "两侧算法若不同步会让随包技能恒判脏或恒不判脏；新基准一律码点序，旧基准靠按旧顺序再算一次兼容，读路径最多多一次整树哈希。",
+  "rollback": "回退本记录涉及的两个源文件即可；码点序写下的新基准在回退后会被判脏一次（需用户确认覆盖），不丢数据。",
+  "verification": [
+    {
+      "command": "cd packages/host/capability-center && node_modules/.bin/vitest run tests/skill-content-hash-order.spec.ts",
+      "result": "修复前 2 failed（哈希随 localeCompare 变化 / 两种顺序未分叉）；修复后 Tests 2 passed (2)"
+    },
+    {
+      "command": "cd packages/vendor/memory-evolve && node scripts/run-tests.mjs tests/skill-checksum-order.test.js",
+      "result": "修复前 2 个用例 ✖；修复后 2 个用例 ✔"
+    },
+    {
+      "command": "cd packages/host/enterprise && node_modules/.bin/vitest run tests/skill-channel-parity.spec.ts",
+      "result": "Tests 14 passed (14)"
+    }
+  ]
+}

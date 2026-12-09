@@ -14,6 +14,7 @@ import {
   reportErrorReportingStatus,
   resetErrorReportingStatusForTest,
   SDK_REJECTED_DSN_REASON,
+  setSentryNodeLoaderForTest,
   unsupportedDsnReason,
 } from '../src/error-reporting.ts'
 
@@ -43,7 +44,9 @@ const sentryMock = vi.hoisted(() => {
   }
 })
 
-vi.mock('@sentry/node', () => ({
+// D-5：`@sentry/node` 改为按需 `createRequire` 加载，`require` 不经过 vitest 的模块 mock，
+// 替身经测试口注入（模块形状与原先的 vi.mock 工厂逐字一致）。
+setSentryNodeLoaderForTest(() => ({
   init: (opts: InitOpts) => {
     if (sentryMock.failNextInit) {
       sentryMock.failNextInit = false

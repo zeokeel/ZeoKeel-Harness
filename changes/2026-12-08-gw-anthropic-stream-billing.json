@@ -1,0 +1,37 @@
+{
+  "id": "2026-12-08-gw-anthropic-stream-billing",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 P1-1/S-1：官方 Anthropic 流的 message_start 自带 output_tokens:1 占位值，被当成已上报的输出用量，使兜底估算失效；客户端断开时泵直接退出不 drain，上游在 message_delta 之前截断或客户端收到正文后断开时只按输入 + 1 个输出 token 计费，客户端可稳定复现免单。",
+    "en": "AUDIT-2026-12-08 P1-1/S-1: the official Anthropic message_start carries a placeholder output_tokens:1 that was treated as reported output usage, defeating the estimation fallback; the pump also stopped immediately on client disconnect without draining, so truncation before message_delta or a client disconnect after receiving content billed only input + 1 output token."
+  },
+  "modules": [
+    "server/internal/llmgateway/messages.go",
+    "server/internal/llmgateway/stream_pump.go",
+    "server/internal/llmgateway/handler.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "message_start(output_tokens:1) + 8000 字节正文 + EOF：completion 按正文估算为 2000；收到正文后客户端断开、上游随后发 message_delta(output_tokens:900)：结算为 10/900；账本不变量成立。修复前两条均红（completion=1）。需要 PG_DSN_TEST；命令里的 `postgres://…` 是占位符，执行前由调用者换成可连接的测试库 DSN（命令模板可原样粘贴）。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestP11'"
+    },
+    {
+      "criterion": "既有计费审计用例（r3/r4/r5/r7/r7b/r7c/rc4）、R15C 收尾标记、单行上限与 SSE 写截止用例在新泵上全绿。需要 PG_DSN_TEST。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/... -count=1"
+    }
+  ],
+  "risk": "客户端断开后 Anthropic 泵会继续读上游至多 streamDrainTimeout（2 分钟，与 chat 同口径），占用一条上游连接；空闲超时改由泵内节拍判定（误差 ≤ min(1s, idle/2)）。",
+  "rollback": "git revert 本提交；无数据库迁移。",
+  "verification": [
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestP11'",
+      "result": "2 个用例 PASS；修复前 FAIL：completion = 1, want 2000 / prompt=10 completion=1, want 10/900。"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/... -count=1",
+      "result": "ok github.com/zeokeel/zeokeel-harness/server/internal/llmgateway 326.878s；channels ok（本机 PG，0 跳过于 DB 用例）。"
+    }
+  ]
+}

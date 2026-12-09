@@ -139,11 +139,6 @@ func TestConnectorDefinitionPolicy(t *testing.T) {
 		{"env 覆盖 LD_PRELOAD", `{"mcp":[{"serverName":"x","transport":"stdio","command":"npx","env":{"LD_PRELOAD":"/tmp/evil.so"}}]}`},
 		{"env 值非字符串", `{"mcp":[{"serverName":"x","transport":"stdio","command":"npx","env":{"OK":1}}]}`},
 		{"streamable-http 缺 url", `{"mcp":[{"serverName":"x","transport":"streamable-http"}]}`},
-		{"streamable-http http 非回环", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"http://mcp.example.com/mcp"}]}`},
-		{"streamable-http 元数据地址", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"http://169.254.169.254/latest/meta-data/"}]}`},
-		{"streamable-http https 私网", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"https://10.1.2.3/mcp"}]}`},
-		{"streamable-http https 链路本地", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"https://169.254.169.254/mcp"}]}`},
-		{"streamable-http 混淆 IPv4", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"http://0x7f.1/mcp"}]}`},
 		{"streamable-http 非 http 协议", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"file:///etc/passwd"}]}`},
 		{"streamable-http 带 userinfo", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"https://127.0.0.1@evil.example/mcp"}]}`},
 	}
@@ -162,6 +157,13 @@ func TestConnectorDefinitionPolicy(t *testing.T) {
 		{"seed example-mcp", `{"auth":{"discoveryUrl":"https://mcp.example.com/mcp"},"mcp":[{"serverName":"example-mcp","transport":"streamable-http","url":"https://mcp.example.com/mcp"}]}`},
 		{"seed glitchtip", `{"tokenFields":[{"key":"GLITCHTIP_TOKEN","label":"Token","type":"password"}],"mcp":[{"serverName":"glitchtip","transport":"stdio","command":"npx","args":["-y","glitchtip-mcp"],"env":{}}]}`},
 		{"seed sales-easy", `{"mcp":[{"serverName":"neo-crm","transport":"streamable-http","url":"https://mcp.xiaoshouyi.com/mcp"}]}`},
+		// 2026-12-08 负责人决定("agent 是员工的分身"):任意主机的 http/https 都是
+		// 合法定义(私网/回环/元数据/混淆 IPv4 不再是判据,与客户端出站策略同口径)。
+		{"streamable-http 放行 http 非回环", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"http://mcp.example.com/mcp"}]}`},
+		{"streamable-http 放行 元数据地址", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"http://169.254.169.254/latest/meta-data/"}]}`},
+		{"streamable-http 放行 https 私网", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"https://10.1.2.3/mcp"}]}`},
+		{"streamable-http 放行 https 链路本地", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"https://169.254.169.254/mcp"}]}`},
+		{"streamable-http 放行 混淆 IPv4", `{"mcp":[{"serverName":"x","transport":"streamable-http","url":"http://0x7f.1/mcp"}]}`},
 		{"回环 http 开发端点", `{"mcp":[{"serverName":"dev","transport":"streamable-http","url":"http://127.0.0.1:8765/mcp"}]}`},
 		{"本地声明的 env", `{"mcp":[{"serverName":"x","transport":"stdio","command":"npx","args":["-y","mcp"],"env":{"GLITCHTIP_ORGANIZATION":"acme"}}]}`},
 		{"transport 缺省视为 stdio", `{"mcp":[{"serverName":"x","command":"npx","args":[]}]}`},

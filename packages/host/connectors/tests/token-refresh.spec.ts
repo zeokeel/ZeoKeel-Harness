@@ -46,15 +46,25 @@ interface FakeAuthServer {
   close: () => Promise<void>
 }
 
-/** A real OAuth server: protected-resource metadata, AS metadata, token endpoint. */
-async function fakeAuthServer(options: { expiresIn?: number, rotateRefresh?: boolean } = {}): Promise<FakeAuthServer> {
+/**
+ * A real OAuth server: protected-resource metadata, AS metadata, token endpoint.
+ *
+ * `host` exists for the plain-http/no-loopback-exemption regressions below:
+ * `127.0.0.2` is still loopback-range (bindable here) but the pinned SDK
+ * exempts only `localhost` / `127.0.0.1` / `::1`, so that endpoint must take the
+ * package's own refresh path instead of the SDK's.
+ */
+async function fakeAuthServer(
+  options: { expiresIn?: number, rotateRefresh?: boolean } = {},
+  host = '127.0.0.1',
+): Promise<FakeAuthServer> {
   const state: { failGrant: FakeAuthServer['failGrant'] } = { failGrant: null }
   const grants: string[] = []
   const tokenBodies: URLSearchParams[] = []
   let issued = 0
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const url = new URL(req.url ?? '/', `http://${host}`)
+    const origin = `http://${host}:${(server.address() as AddressInfo).port}`
     if (url.pathname === '/mcp') {
       // An MCP endpoint that requires authorization: 401 + the RFC 9728
       // resource-metadata pointer the discovery path follows.
@@ -125,9 +135,9 @@ async function fakeAuthServer(options: { expiresIn?: number, rotateRefresh?: boo
     res.writeHead(404, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: 'not_found' }))
   })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  await new Promise<void>(resolve => server.listen(0, host, resolve))
   return {
-    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    origin: `http://${host}:${(server.address() as AddressInfo).port}`,
     grants,
     tokenBodies,
     get failGrant() { return state.failGrant },
@@ -141,8 +151,11 @@ afterEach(async () => {
   while (servers.length > 0) await servers.pop()?.close()
 })
 
-async function startServer(options?: { expiresIn?: number, rotateRefresh?: boolean }): Promise<FakeAuthServer> {
-  const server = await fakeAuthServer(options)
+async function startServer(
+  options?: { expiresIn?: number, rotateRefresh?: boolean },
+  host?: string,
+): Promise<FakeAuthServer> {
+  const server = await fakeAuthServer(options, host)
   servers.push(server)
   return server
 }
@@ -203,6 +216,54 @@ describe('refreshCredentialTokens (official SDK refresh flow)', () => {
     expect(server.tokenBodies[0]?.get('scope')).toBeNull()
     // RFC 8707 binding is preserved even without published metadata: the MCP
     // resource URL the definition declares is what the grant is bound to.
+    expect(server.tokenBodies[0]?.get('resource')).toBe(`${server.origin}/mcp`)
+  })
+
+  it('renews through a plain-http token endpoint outside the SDK loopback exemption', async () => {
+    // P2-8: the PR allows an intranet IdP over plain http, but the pinned SDK's
+    // `assertSecureTokenEndpoint` exempts only localhost / 127.0.0.1 / ::1. On
+    // such an endpoint `auth()` throws before the POST and the failure is
+    // classified `transient`, so the sweep re-presents the refresh token
+    // forever. 127.0.0.2 is loopback-range (bindable in tests) yet NOT exempt:
+    // the refresh must go through the package's own grant instead.
+    const server = await startServer({ expiresIn: 120, rotateRefresh: true }, '127.0.0.2')
+    const outcome = await refreshCredentialTokens(
+      credential({ refreshToken: 'rt-0' }),
+      {
+        tokenUrl: `${server.origin}/oauth/token`,
+        authorizeUrl: `${server.origin}/oauth/authorize`,
+        resourceUrl: `${server.origin}/mcp`,
+        scope: 'offline_access',
+      },
+    )
+    expect(outcome.ok, outcome.ok ? '' : `refresh failed: ${outcome.reason} / ${outcome.message}`).toBe(true)
+    if (!outcome.ok) return
+    expect(outcome.tokens.accessToken).toBe('at-1')
+    // Rotation is persisted: the consumed token must not be reported back.
+    expect(outcome.tokens.refreshToken).toBe('rt-1')
+    expect(outcome.tokens.refreshToken).not.toBe('rt-0')
+    const lifetime = outcome.tokens.expiresAt - Date.now()
+    expect(lifetime).toBeGreaterThan(100_000)
+    expect(lifetime).toBeLessThanOrEqual(120_000)
+    // The grant is still the RFC 6749 §6 / RFC 8707 shape the SDK sent.
+    expect(server.grants).toEqual(['refresh_token'])
+    expect(server.tokenBodies[0]?.get('grant_type')).toBe('refresh_token')
+    expect(server.tokenBodies[0]?.get('refresh_token')).toBe('rt-0')
+    expect(server.tokenBodies[0]?.get('client_id')).toBe('dyn-1')
+    expect(server.tokenBodies[0]?.get('resource')).toBe(`${server.origin}/mcp`)
+    expect(server.tokenBodies[0]?.get('scope')).toBeNull()
+  })
+
+  it('discovers the plain-http authorization server itself and refreshes', async () => {
+    // Discovery shape (not the static-endpoint shortcut): the metadata document
+    // names a plain-http token endpoint outside the SDK exemption. Discovery
+    // must still run before the refresh branch decides which POST path to use.
+    const server = await startServer({ expiresIn: 120 }, '127.0.0.2')
+    const outcome = await refreshCredentialTokens(credential(), discoveryTarget(server.origin))
+    expect(outcome.ok, outcome.ok ? '' : `refresh failed: ${outcome.reason} / ${outcome.message}`).toBe(true)
+    if (!outcome.ok) return
+    expect(outcome.tokens.accessToken).toBe('at-1')
+    expect(server.tokenBodies[0]?.get('grant_type')).toBe('refresh_token')
     expect(server.tokenBodies[0]?.get('resource')).toBe(`${server.origin}/mcp`)
   })
 
@@ -279,6 +340,22 @@ describe('TokenRefresher', () => {
     // One token request for three callers: the second refresh would have
     // consumed the rotated refresh token the first one just stored.
     expect(server.grants).toEqual(['refresh_token'])
+    const stored = await store.readCredential('example-mcp')
+    expect(stored?.accessToken).toBe('at-1')
+    expect(stored?.refreshToken).toBe('rt-1')
+    expect(stored?.expiresAt).toBeGreaterThan(Date.now())
+  })
+
+  it('persists a renewal obtained from a plain-http non-exempt token endpoint', async () => {
+    // The end-to-end trail of the P2-8 fix: discovery points at a plain-http
+    // endpoint the SDK refuses, the package performs the grant, and the
+    // rotated token + expiry really reach the credential store.
+    const server = await startServer({ expiresIn: 120, rotateRefresh: true }, '127.0.0.2')
+    const { store } = tempStore()
+    await store.writeCredential('example-mcp', credential({ refreshToken: 'rt-0', expiresAt: Date.now() - 1000 }))
+    const refresher = harnessFor(server, store)
+    const outcome = await refresher.refresh('example-mcp', { force: true })
+    expect(outcome.ok, outcome.ok ? '' : `refresh failed: ${outcome.reason} / ${outcome.message}`).toBe(true)
     const stored = await store.readCredential('example-mcp')
     expect(stored?.accessToken).toBe('at-1')
     expect(stored?.refreshToken).toBe('rt-1')

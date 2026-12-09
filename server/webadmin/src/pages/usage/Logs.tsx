@@ -11,6 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '.
 import { PageHeader } from '../../components/page-header'
 import { rangePreset, fmtTokens } from '../../lib/format'
 import { fetchUsageList, sumRows, downloadCsv, fmtY, type UsageRequestRow } from './common'
+import { isAbortError, useAbortScope } from '../../lib/use-abort-scope'
 
 const SIZE = 20
 const KINDS = [
@@ -20,6 +21,21 @@ const KINDS = [
   { value: 'search', label: 'search' },
 ]
 
+/** 已应用的查询条件快照（F-7）：分页、统计、导出都只认它，不读输入框的草稿值。 */
+interface LogQuery { from: string; to: string; username: string; model: string; kind: string }
+
+const EXPORT_PAGE_SIZE = 100
+const EXPORT_MAX_PAGES = 50
+const EXPORT_MAX_ROWS = EXPORT_PAGE_SIZE * EXPORT_MAX_PAGES
+
+function queryParams(q: LogQuery, page: number, size: number): URLSearchParams {
+  const qs = new URLSearchParams({ from: q.from, to: q.to, page: String(page), size: String(size) })
+  if (q.username) qs.set('username', q.username)
+  if (q.model) qs.set('model', q.model)
+  if (q.kind) qs.set('kind', q.kind)
+  return qs
+}
+
 // 请求日志:统计徽标 + 多条件过滤 + 明细分页 + 导出(对齐 new-api 日志页)
 export default function UsageLogs() {
   const init = rangePreset(7)
@@ -28,35 +44,36 @@ export default function UsageLogs() {
   const [username, setUsername] = useState('')
   const [model, setModel] = useState('')
   const [kind, setKind] = useState('')
+  // F-7（AUDIT-2026-12-08）：此前翻页与导出直接读输入框里**未点「查询」**的值 ——
+  // 屏幕上的明细是 A 条件，导出的文件却是 B 条件。
+  const [applied, setApplied] = useState<LogQuery>({ from: init.from, to: init.to, username: '', model: '', kind: '' })
   const [page, setPage] = useState(1)
   const [rows, setRows] = useState<UsageRequestRow[]>([])
   const [total, setTotal] = useState(0)
   const [stats, setStats] = useState<{ cost: number; tokens: number; requests: number } | null>(null)
+  const [statsError, setStatsError] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const [exportMsg, setExportMsg] = useState('')
   // P2-46: 请求序号防乱序——快速翻页/改筛选时只有最新请求的响应能写 state。
   const loadSeq = useRef(0)
+  const statsSeq = useRef(0)
+  const exportingRef = useRef(false)
+  const aborts = useAbortScope()
 
-  const load = useCallback(async (p: number) => {
+  const loadPage = useCallback(async (q: LogQuery, p: number) => {
     const current = ++loadSeq.current
     setLoading(true)
     setError('')
     try {
-      const qs = new URLSearchParams({ from, to, page: String(p), size: String(SIZE) })
-      if (username) qs.set('username', username)
-      if (model) qs.set('model', model)
-      if (kind) qs.set('kind', kind)
-      const d = await request<{ rows: UsageRequestRow[]; total: number }>(`${ADMIN_API}/usage/requests?${qs}`)
-      // 统计徽标:区间聚合(与过滤条件一致)
-      // G9: 统计徽标携带与明细一致的 model/kind 过滤
-      const agg: any = await fetchUsageList({ group: 'day', from, to, ...(username ? { username } : {}), ...(model ? { model } : {}), ...(kind ? { kind } : {}) })
+      const d = await request<{ rows: UsageRequestRow[]; total: number }>(
+        `${ADMIN_API}/usage/requests?${queryParams(q, p, SIZE)}`, { signal: aborts.signal('list') })
       if (current !== loadSeq.current) return // P2-46: 过期响应丢弃
       setRows(d.rows ?? [])
       setTotal(d.total ?? 0)
-      const s = sumRows(agg)
-      setStats({ cost: s.cost, tokens: s.tokens, requests: s.requests })
     } catch (e: any) {
-      if (current !== loadSeq.current) return // P2-46: 过期响应不写错误
+      if (current !== loadSeq.current || isAbortError(e)) return // P2-46: 过期响应不写错误
       // R15C-W-07（审计 2026-09-25，P2）：失败清空明细与总数(与 Audit 页同族)；
       // 否则旧明细会继续冒充本次筛选结果，而「导出 CSV」按条件重取数也会读到
       // 已经不可信的总数。
@@ -66,27 +83,76 @@ export default function UsageLogs() {
     } finally {
       if (current === loadSeq.current) setLoading(false)
     }
-  }, [from, to, username, model, kind])
+  }, [aborts])
 
-  useEffect(() => { void load(1) }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  // 统计徽标:区间聚合(G9: 与明细同一组 model/kind 过滤)。与页码无关 ——
+  // F-7：只在「查询」时拉，并与明细并行；翻页不再串行重拉一遍日聚合。
+  const loadStats = useCallback(async (q: LogQuery) => {
+    const current = ++statsSeq.current
+    setStatsError('')
+    try {
+      const agg = await fetchUsageList({
+        group: 'day', from: q.from, to: q.to,
+        ...(q.username ? { username: q.username } : {}), ...(q.model ? { model: q.model } : {}), ...(q.kind ? { kind: q.kind } : {}),
+      })
+      if (current !== statsSeq.current) return
+      const s = sumRows(agg)
+      setStats({ cost: s.cost, tokens: s.tokens, requests: s.requests })
+    } catch (e: any) {
+      if (current !== statsSeq.current) return
+      setStats(null)
+      setStatsError(e.message || '统计读取失败')
+    }
+  }, [])
+
+  const runQuery = (q: LogQuery) => {
+    setApplied(q)
+    setPage(1)
+    setExportMsg('')
+    void Promise.all([loadPage(q, 1), loadStats(q)])
+  }
+
+  useEffect(() => { runQuery(applied) }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const goPage = (p: number) => {
+    setPage(p)
+    void loadPage(applied, p)
+  }
 
   const pages = Math.max(1, Math.ceil(total / SIZE))
 
   const exportCsv = async () => {
-    // 导出当前过滤全量(上限 50 页 = 5000 行,防爆炸)
-    const all: UsageRequestRow[] = []
-    for (let p = 1; p <= Math.min(50, pages); p++) {
-      const qs = new URLSearchParams({ from, to, page: String(p), size: '100' })
-      if (username) qs.set('username', username)
-      if (model) qs.set('model', model)
-      if (kind) qs.set('kind', kind)
-      const d = await request<{ rows: UsageRequestRow[] }>(`${ADMIN_API}/usage/requests?${qs}`)
-      all.push(...(d.rows ?? []))
-      if ((d.rows ?? []).length < 100) break
+    // busy 锁用 ref：同一帧内的连点在 state 提交前也拦得住。
+    if (exportingRef.current) return
+    exportingRef.current = true
+    setExporting(true)
+    setExportMsg('')
+    // 导出的是**已应用查询**的快照（与屏幕上的明细同一条件），上限 50 页 = 5000 行防爆炸。
+    const q = applied
+    try {
+      const all: UsageRequestRow[] = []
+      let serverTotal = 0
+      for (let p = 1; p <= EXPORT_MAX_PAGES; p++) {
+        const d = await request<{ rows: UsageRequestRow[]; total?: number }>(
+          `${ADMIN_API}/usage/requests?${queryParams(q, p, EXPORT_PAGE_SIZE)}`, { signal: aborts.signal('export') })
+        const batch = d.rows ?? []
+        if (p === 1) serverTotal = d.total ?? 0
+        all.push(...batch)
+        if (batch.length < EXPORT_PAGE_SIZE) break
+      }
+      downloadCsv(`usage_logs_${q.from}_${q.to}.csv`,
+        ['时间', '用户', '模型', '类型', '输入tokens', '输出tokens', '缓存tokens', '费用(¥)'],
+        all.map((r) => [r.time, r.username, r.model, r.kind, r.prompt_tokens, r.completion_tokens, r.cache_tokens, (r.cost ?? 0).toFixed(4)]))
+      // 此前超过 5000 行静默截断：管理员拿到的文件看起来完整、实际缺尾部。
+      if (serverTotal > all.length && all.length >= EXPORT_MAX_ROWS) {
+        setExportMsg(`仅导出前 ${EXPORT_MAX_ROWS} 行（共 ${serverTotal} 条）：请缩小日期区间或增加过滤条件后分批导出`)
+      }
+    } catch (e: any) {
+      if (!isAbortError(e)) setExportMsg(`导出失败：${e.message || '请求失败'}`)
+    } finally {
+      exportingRef.current = false
+      setExporting(false)
     }
-    downloadCsv(`usage_logs_${from}_${to}.csv`,
-      ['时间', '用户', '模型', '类型', '输入tokens', '输出tokens', '缓存tokens', '费用(¥)'],
-      all.map((r) => [r.time, r.username, r.model, r.kind, r.prompt_tokens, r.completion_tokens, r.cache_tokens, (r.cost ?? 0).toFixed(4)]))
   }
 
   return (
@@ -99,12 +165,13 @@ export default function UsageLogs() {
         <Badge variant="secondary">区间消耗 {stats ? fmtY(stats.cost) : '…'}</Badge>
         <Badge variant="outline">平均每请求 {stats && stats.requests > 0 ? fmtY(stats.cost / stats.requests) : '—'}</Badge>
         <Badge variant="outline">区间 tokens {stats ? fmtTokens(stats.tokens) : '…'}</Badge>
+        {statsError && <span className="text-sm text-destructive">统计读取失败：{statsError}</span>}
       </div>
 
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle className="text-base">过滤条件</CardTitle>
-          <Button size="sm" variant="outline" onClick={() => void load(1)} disabled={loading}>查询</Button>
+          <Button size="sm" variant="outline" onClick={() => runQuery({ from, to, username, model, kind })} disabled={loading}>查询</Button>
         </CardHeader>
         <CardContent className="flex flex-wrap items-end gap-3">
           <div>
@@ -138,9 +205,12 @@ export default function UsageLogs() {
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle className="text-base">明细</CardTitle>
-          <Button size="sm" variant="outline" onClick={() => void exportCsv()} disabled={total === 0}>导出 CSV</Button>
+          <Button size="sm" variant="outline" onClick={() => void exportCsv()} disabled={total === 0 || exporting}>
+            {exporting ? '导出中…' : '导出 CSV'}
+          </Button>
         </CardHeader>
         <CardContent>
+          {exportMsg && <div className="mb-2 text-sm text-destructive">{exportMsg}</div>}
           {error && <div className="mb-2 text-sm text-destructive">{error}</div>}
           {loading ? <Skeleton className="h-80 w-full" /> : (
             <>
@@ -178,8 +248,8 @@ export default function UsageLogs() {
               <div className="mt-3 flex items-center justify-between text-sm text-muted-foreground">
                 <span>共 {total} 条 · 第 {page} / {pages} 页</span>
                 <div className="flex gap-2">
-                  <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => { setPage(page - 1); void load(page - 1) }}>上一页</Button>
-                  <Button size="sm" variant="outline" disabled={page >= pages} onClick={() => { setPage(page + 1); void load(page + 1) }}>下一页</Button>
+                  <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => goPage(page - 1)}>上一页</Button>
+                  <Button size="sm" variant="outline" disabled={page >= pages} onClick={() => goPage(page + 1)}>下一页</Button>
                 </div>
               </div>
             </>

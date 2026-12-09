@@ -88,13 +88,13 @@ const macosUpdate = vi.hoisted(() => ({
   writeMacosUpdateBootMarker: vi.fn((): string | undefined => undefined),
   readMacosUpdateOutcome: vi.fn((): unknown => undefined),
   clearMacosUpdateRecord: vi.fn(),
-  removeMacosUpdateBackup: vi.fn(),
-  clearMacosUpdateLeftovers: vi.fn(),
+  removeMacosUpdateBackup: vi.fn(async () => {}),
+  clearMacosUpdateLeftovers: vi.fn(async () => {}),
   // 审计 A15：失败账本（真逻辑在 macos-update-install.spec.ts 里判）。
   readMacosUpdateFailureCount: vi.fn(() => 0),
   recordMacosUpdateFailure: vi.fn(() => 1),
   clearMacosUpdateFailures: vi.fn(),
-  runMacosCommand: vi.fn(() => ''),
+  runMacosCommand: vi.fn(async () => ''),
   normalizeVersion: vi.fn((value: string) => value.replace(/^v/u, '')),
   macAppBundlePath: vi.fn(() => '/Applications/ZeoKeel Harness.app'),
   macosUpdatePaths: vi.fn(() => ({
@@ -280,6 +280,8 @@ const electron = vi.hoisted(() => {
     Tray,
     trays,
     webContents,
+    // D-10：子 frame 加载完成时按 frame 的 URL 过滤；缺省"找不到这个 frame"。
+    webFrameMain: { fromId: vi.fn((_processId: number, _routingId: number): { url: string } | undefined => undefined) },
   }
 })
 
@@ -296,6 +298,7 @@ vi.mock('electron', () => ({
   shell: electron.shell,
   systemPreferences: electron.systemPreferences,
   Tray: electron.Tray,
+  webFrameMain: electron.webFrameMain,
 }))
 
 const spec: DesktopShellSpec = {
@@ -2078,6 +2081,44 @@ describe('钉钉扫码登录页默认 Tab（2026-11-04 UI 修复）', () => {
     expect(String(execute.mock.calls[0]?.[0])).toContain('QR Code')
     expect(String(execute.mock.calls[0]?.[0])).toContain('aria-selected')
     expect(execute.mock.calls[0]?.[1]).toBe(true)
+  })
+})
+
+describe('子 frame 加载完成只对登录页 origin 启动扫码 Tab 轮询（D-10）', () => {
+  it('isDingTalkQrFrame 只认 login.dingtalk.com/oauth2', async () => {
+    const { isDingTalkQrFrame } = await import('../src/electron-runtime.ts')
+    expect(isDingTalkQrFrame('https://login.dingtalk.com/oauth2/challenge.htm?x=1')).toBe(true)
+    expect(isDingTalkQrFrame('https://ads.example.com/frame')).toBe(false)
+    expect(isDingTalkQrFrame('https://login.dingtalk.com.example.com/oauth2/')).toBe(false)
+    expect(isDingTalkQrFrame(undefined)).toBe(false)
+  })
+
+  it('无关 iframe 反复加载不会启动轮询；登录 frame 加载才会', async () => {
+    electron.browserWindows.length = 0
+    const { ElectronDesktopRuntime } = await import('../src/electron-runtime.ts')
+    const runtime = new ElectronDesktopRuntime(async () => {})
+    const release = runtime.schedule(spec)
+    await runtime.mountScheduled()
+    const handler = (electron.webContents.on.mock.calls as unknown as Array<[string, (...args: unknown[]) => void]>)
+      .find(([name]) => name === 'did-frame-finish-load')?.[1]
+    expect(handler).toBeDefined()
+    const subtree = vi.fn(() => [{ url: 'https://login.dingtalk.com/oauth2/challenge.htm', executeJavaScript: async () => true }] as unknown[])
+    Object.defineProperty(electron.webContents, 'mainFrame', {
+      configurable: true,
+      get: () => ({ get framesInSubtree() { return subtree() } }),
+    })
+    try {
+      electron.webFrameMain.fromId.mockReturnValue({ url: 'https://ads.example.com/frame' })
+      for (let index = 0; index < 5; index += 1) handler!({}, false, 1, index)
+      expect(subtree).not.toHaveBeenCalled()
+      electron.webFrameMain.fromId.mockReturnValue({ url: 'https://login.dingtalk.com/oauth2/challenge.htm' })
+      handler!({}, false, 1, 99)
+      expect(subtree).toHaveBeenCalled()
+    } finally {
+      electron.webFrameMain.fromId.mockReset()
+      delete (electron.webContents as { mainFrame?: unknown }).mainFrame
+      await release()
+    }
   })
 })
 

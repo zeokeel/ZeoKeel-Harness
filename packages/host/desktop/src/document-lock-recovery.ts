@@ -172,7 +172,7 @@ export function classifyOwnerProbeError(code: string | undefined): OwnerLiveness
  * @param pid - 锁文件里记录的属主 PID（调用方已保证 > 0）。
  * @returns `alive`（成功或 `EPERM`）、`gone`（`ESRCH`）、`unknown`（其它错误码）。
  */
-function probeOwnerLiveness(pid: number): OwnerLiveness {
+export function probeOwnerLiveness(pid: number): OwnerLiveness {
   try {
     process.kill(pid, 0)
     return 'alive'

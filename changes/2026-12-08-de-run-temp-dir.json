@@ -1,0 +1,39 @@
+{
+  "id": "2026-12-08-de-run-temp-dir",
+  "status": "implemented",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 D-1：上游插件为每个会话在系统临时目录 mkdtemp 一个 git 对象库、只在 dispose 时删除；e2e 不重定向 TMPDIR 且清理直接 SIGKILL，每跑一次漏约 540 MB，生产中强退/崩溃/关停宽限不够时同样遗留。",
+    "en": "AUDIT-2026-12-08 D-1: an upstream plugin mkdtemps a git object store per session in the system temp dir and only removes it on dispose; e2e never redirected TMPDIR and SIGKILLed on cleanup (~540 MB leaked per run), and production leaks the same way on crash, force-quit or a short shutdown grace."
+  },
+  "modules": [
+    "packages/host/desktop/src/run-temp-dir.ts",
+    "packages/host/desktop/src/document-lock-recovery.ts",
+    "packages/host/desktop/src/main.ts",
+    "packages/host/desktop/scripts/e2e-client.mjs",
+    "packages/host/desktop/tests/run-temp-dir.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "启动时 TMPDIR（Windows 为 TEMP/TMP）指向 <homeDir>/tmp/run-<pid>（0700）；只回收属主探测为 gone（ESRCH）的 run-*，alive/unknown 与非 run-* 条目保留；同号残留被清空。",
+      "evidence": "test",
+      "command": "cd packages/host/desktop && node_modules/.bin/vitest run tests/run-temp-dir.spec.ts tests/fatal-boot.spec.ts tests/package.spec.ts"
+    },
+    {
+      "criterion": "desktop 单包门禁通过。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only dsh-plugin-desktop"
+    }
+  ],
+  "risk": "子进程经 process.env 继承新的 TMPDIR；数据根在网络盘/容器共享时，存活探测只在同一 PID 命名空间内成立（与文档锁回收同一保证范围），拿不准一律保留。建目录失败只记日志，继续用系统临时目录。",
+  "rollback": "删去 main.ts 中 installRunTempDir 调用即回到系统临时目录；遗留的 <homeDir>/tmp 可手工删除。",
+  "verification": [
+    {
+      "command": "cd packages/host/desktop && node_modules/.bin/vitest run tests/run-temp-dir.spec.ts tests/fatal-boot.spec.ts tests/package.spec.ts",
+      "result": "Tests 45 passed (45)"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only dsh-plugin-desktop",
+      "result": "VERDICT FAIL，失败只有 (a) 依赖真 Electron 二进制的 6 条（本机没装二进制）和 (b) wait-budget-contract 指向 wasm-apps-host 包（其它泳道）的 2 条；run-temp-dir / fatal-boot / package spec 全绿"
+    }
+  ]
+}

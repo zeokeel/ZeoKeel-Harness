@@ -84,22 +84,22 @@ func TestReadLineBoundedKeepsLineUnderCap(t *testing.T) {
 	}
 }
 
-// messages 路径(P2-8 同源)走 readLineWithIdle:超长行同样返回
-// errStreamLineTooLong,不再无上限累积。
-func TestReadLineWithIdleCapsSingleLine(t *testing.T) {
+// messages 路径(P2-8 同源)与 chat 共用常驻读行 goroutine(S-5):超长行同样交出
+// errStreamLineTooLong 且不带半行,不再无上限累积。
+func TestStreamLineReaderCapsSingleLine(t *testing.T) {
 	prev := maxStreamLineBytes
 	maxStreamLineBytes = 32 << 10
 	defer func() { maxStreamLineBytes = prev }()
 
-	for _, idle := range []time.Duration{0, time.Second} {
-		br := bufio.NewReaderSize(strings.NewReader(strings.Repeat("b", 1<<20)), 4096)
-		line, err := readLineWithIdle(br, idle)
-		if !errors.Is(err, errStreamLineTooLong) {
-			t.Fatalf("idle=%v err = %v, want errStreamLineTooLong", idle, err)
-		}
-		if line != "" {
-			t.Fatalf("idle=%v returned partial line of %d bytes", idle, len(line))
-		}
+	br := bufio.NewReaderSize(strings.NewReader(strings.Repeat("b", 1<<20)), 4096)
+	rd := startStreamLineReader(br, nil)
+	defer rd.shutdown()
+	r := <-rd.lines
+	if !errors.Is(r.err, errStreamLineTooLong) {
+		t.Fatalf("err = %v, want errStreamLineTooLong", r.err)
+	}
+	if r.line != "" {
+		t.Fatalf("returned partial line of %d bytes", len(r.line))
 	}
 }
 

@@ -256,12 +256,16 @@ describe('audit fixes: download guard idempotence', () => {
     const guard = new BrowserGuard({} as never)
     const records: string[] = []
     const recorder = { add: (e: { url: string }) => { records.push(e.url); return records.length }, update: () => {} }
-    guard.installDownloadGuard(session, () => {}, recorder)
-    guard.installDownloadGuard(session, () => {}, recorder)
+    // A real temp dir: the guard reserves the target path on disk (B-9), so the
+    // default relative `.zeokeel-downloads` would leave a file in the package.
+    const downloadsDir = join(process.cwd(), 'tests', `.af-dl-${Math.random().toString(36).slice(2)}`)
+    guard.installDownloadGuard(session, () => {}, recorder, undefined, undefined, downloadsDir)
+    guard.installDownloadGuard(session, () => {}, recorder, undefined, undefined, downloadsDir)
     expect((session.handlers.get('will-download') ?? []).length).toBe(1)
     const item = { getURL: () => 'https://x/y.bin', getFilename: () => 'y.bin', getTotalBytes: () => 5, getReceivedBytes: () => 0, setSavePath: () => {}, cancel: () => {}, on: () => {} } as unknown as NativeDownloadItem
     for (const l of session.handlers.get('will-download') ?? []) (l as (e: unknown, i: NativeDownloadItem) => void)({}, item)
     expect(records.length).toBe(1)
+    rmSync(downloadsDir, { recursive: true, force: true })
   })
 })
 
@@ -668,9 +672,7 @@ describe('audit fixes: round-3 UX state (favicon/history buttons/window title)',
     cleanup()
   })
 })
-  it('serializeEvalResult masks secrets and caps size (regression)', () => {
-    const out = serializeEvalResult({ token: 'abcdef123456', ok: 1 })
-    expect(out).toContain('****')
-    expect(out).toContain('ok')
+  it('serializeEvalResult returns values verbatim under the size cap (2026-12-08 owner decision)', () => {
+    expect(serializeEvalResult({ token: 'abcdef123456', ok: 1 })).toBe('{"token":"abcdef123456","ok":1}')
   })
 })

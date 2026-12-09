@@ -23,6 +23,13 @@ import (
 //
 // 判据(方向必须安全):**客户端拒绝的必须也拒绝**(否则"管理端保存成功、客户端
 // 静默丢弃");允许的残余差异只能是「服务端更严」且逐条登记 why。
+//
+// 2026-12-08 负责人决定("agent 是员工的分身,员工能访问的网络,连接器就能
+// 访问"):客户端删除地址分类,私网/元数据主机名不再被拒。下面语料里归一后
+// 落到 10.0.0.1 / 198.18.0.1 / metadata.google.internal 的行因此两侧都放行
+// (client 列由真客户端重生成);它们现在证明的是「两侧主机解析层归一一致」,
+// 而客户端抛错的形态(不剥的不可见字符、forbidden code point、端口越界)
+// 两侧照旧一致拒绝。
 
 // r5HostCase 是主机层语料的一行。
 type r5HostCase struct {
@@ -38,26 +45,27 @@ type r5HostCase struct {
 // TestR5ConnectorURLHostLayerParityWithClient,该用例会在测试期重跑一遍)。
 var r5HostCorpus = []r5HostCase{
 	// ---- 复核报告点名的 5 条 ----
-	{"https://10。0。0。1/mcp", false, false, ""},       // U+3002 → 10.0.0.1(内网)
-	{"https://１０.０.０.１/mcp", false, false, ""},       // 全角数字 → 10.0.0.1
-	{"https://10.0.0.1\u200B/mcp", false, false, ""}, // 零宽空格
-	{"https://10.0.0.1\u00AD/mcp", false, false, ""}, // 软连字符
-	{"https://10.0.0.1\uFEFF/mcp", false, false, ""}, // BOM
+	{"https://10。0。0。1/mcp", true, true, ""},       // U+3002 → 10.0.0.1
+	{"https://１０.０.０.１/mcp", true, true, ""},       // 全角数字 → 10.0.0.1
+	{"https://10.0.0.1\u200B/mcp", true, true, ""}, // 零宽空格
+	{"https://10.0.0.1\u00AD/mcp", true, true, ""}, // 软连字符
+	{"https://10.0.0.1\uFEFF/mcp", true, true, ""}, // BOM
 	{"https://example.com:99999/mcp", false, false, ""},
 	// ---- 同族:点号变体 / 全角 ----
-	{"https://10．0．0．1/mcp", false, false, ""},  // U+FF0E
-	{"https://10｡0｡0｡1/mcp", false, false, ""},  // U+FF61
-	{"https://10.0.0.1。/mcp", false, false, ""}, // 尾随 U+3002(映射后是根点)
-	{"https://ｅｘａｍｐｌｅ.com/x", true, true, ""},   // 全角字母 → example.com
+	{"https://10．0．0．1/mcp", true, true, ""},  // U+FF0E
+	{"https://10｡0｡0｡1/mcp", true, true, ""},  // U+FF61
+	{"https://10.0.0.1。/mcp", true, true, ""}, // 尾随 U+3002(映射后是根点)
+	{"https://ｅｘａｍｐｌｅ.com/x", true, true, ""}, // 全角字母 → example.com
 	{"https://example.com\u3002/mcp", true, true, ""},
-	{"https://𝟏𝟎.𝟎.𝟎.𝟏/x", false, false, ""}, // 数学粗体数字(客户端映射成 10.0.0.1)
+	{"https://𝟏𝟎.𝟎.𝟎.𝟏/x", true, false,
+		"数学粗体数字:客户端 UTS-46 映射成 10.0.0.1 放行;服务端只实现全角/点号子集,其余非 ASCII 主机一律拒绝(同 IDN 已登记口径)"},
 	// ---- 同族:WHATWG 会剥的不可见字符(逐码位实测) ----
-	{"https://10.0.0.1\u2060/mcp", false, false, ""}, // 词连接符
+	{"https://10.0.0.1\u2060/mcp", true, true, ""}, // 词连接符
 	{"https://example.com\u200B/x", true, true, ""},
 	{"https://exa\u200Bmple.com/x", true, true, ""},
-	{"https://metadata.google.internal\u200B/x", false, false, ""},
-	{"https://metadata。google。internal/x", false, false, ""},
-	{"https://198.18.0.1\u200B/x", false, false, ""},
+	{"https://metadata.google.internal\u200B/x", true, true, ""},
+	{"https://metadata。google。internal/x", true, true, ""},
+	{"https://198.18.0.1\u200B/x", true, true, ""},
 	// ---- 同族:WHATWG **拒绝**(不剥)的不可见字符:两侧一致拒绝 ----
 	{"https://10.0.0.1\u200C/mcp", false, false, ""},  // ZWNJ
 	{"https://10.0.0.1\u200D/mcp", false, false, ""},  // ZWJ
@@ -90,12 +98,12 @@ var r5HostCorpus = []r5HostCase{
 	{"https://example.com\u0000/x", false, false, ""},
 	{"https://[::ffff:10.0.0.1\u200B]/x", false, false, ""},
 	{"https://[fe80::1]\u200B/x", false, false, ""},
-	// ---- 已登记的「服务端更严」(IDN / 伪装 IPv4)----
+	// ---- 已登记的「服务端更严」(IDN / 主机百分号编码);伪装 IPv4 自 2026-12-08 起两侧一致放行 ----
 	{"https://exämple.com/x", true, false,
 		"IDN:完整 UTS-46→punycode 需要 golang.org/x/net/idna,而 server/go.mod 不在可改范围;服务端拒绝非 ASCII 主机(不静默丢弃)"},
 	{"https://例え.jp/x", true, false, "同上(IDN 非 ASCII 主机)"},
 	{"https://xn--exmple-cua.com/x", true, true, ""}, // punycode 形态(已是 ASCII)照常放行
-	{"https://0x7f.1\u200B/x", true, false, "剥不可见字符后是 0x7f.1 ⇒ 伪装 IPv4,服务端一律拒绝(同 r4 已登记口径)"},
+	{"https://0x7f.1\u200B/x", true, true, ""},
 	{"https://exa%6dple.com/x", true, false, "WHATWG 主机百分号解码(→example.com);Go 侧主机含 '%' 一律拒绝(更严)"},
 }
 

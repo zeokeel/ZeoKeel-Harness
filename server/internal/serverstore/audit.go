@@ -887,23 +887,54 @@ func listAuditLogsOn(tx *sql.Tx, offset, limit int, action, username, appID stri
 // R13-GH3：清理写面同样只在**已钉 search_path 的事务**里跑（唯一实现
 // withUsageSearchPath）—— 否则 shadow 在场时删的是 shadow 的审计行，public
 // 一条不动，而返回值报"清了 N 条"。
+//
+// A-8（AUDIT-2026-12-08）：**分批删除**。修前是一条不分批的 `DELETE … WHERE EXISTS(…)`：
+// 首次启用保留期或把保留期调小时，一条语句要删掉数百万行 —— 长事务持锁、膨胀 WAL、
+// 阻塞 autovacuum，且失败就全部回滚重来。现在先定锚（过期行里最大的 id），再按 id
+// 升序每批至多 auditPurgeBatchSize 行、**每批一个事务**删掉"过期且 id < 锚"的行。
+// 与旧语句等价：`EXISTS (b.created_at < cutoff AND b.id > a.id)` ⇔ `a.id < MAX(过期 id)`；
+// 新写入的行 created_at 恒晚于 cutoff，不会改变锚。中途失败时已提交的批次保留
+// （下一轮从剩余部分继续），链的起点始终是某个仍在表里的过期行（与锚语义一致）。
 func PurgeOldAuditLogs(db *sql.DB, cutoff time.Time) (int64, error) {
-	var n int64
-	err := withUsageSearchPath(db, func(tx *sql.Tx) error {
-		// cutoff 是绝对瞬时:用会话时区无关的瞬时字面量(裸墙钟字符串会被按 PG
-		// 会话时区解释,进程 TZ 与会话时区不同时保留边界会偏 8 小时)。
-		res, err := tx.Exec(`DELETE FROM audit_logs a
-		WHERE a.created_at < ?::timestamptz AND EXISTS (
-			SELECT 1 FROM audit_logs b WHERE b.created_at < ?::timestamptz AND b.id > a.id)`,
-			pgInstantArg(cutoff), pgInstantArg(cutoff))
-		if err != nil {
-			return err
-		}
-		n, _ = res.RowsAffected()
-		return nil
+	var anchor sql.NullInt64
+	err := withUsageSearchPathRead(db, func(tx *sql.Tx) error {
+		return tx.QueryRow(`SELECT MAX(id) FROM audit_logs WHERE created_at < ?::timestamptz`,
+			pgInstantArg(cutoff)).Scan(&anchor)
 	})
-	if err != nil {
+	if err != nil || !anchor.Valid {
 		return 0, err
 	}
-	return n, nil
+	var total int64
+	for {
+		var n int64
+		err := withUsageSearchPath(db, func(tx *sql.Tx) error {
+			// cutoff 是绝对瞬时:用会话时区无关的瞬时字面量(裸墙钟字符串会被按 PG
+			// 会话时区解释,进程 TZ 与会话时区不同时保留边界会偏 8 小时)。
+			res, err := tx.Exec(`DELETE FROM audit_logs WHERE id IN (
+				SELECT id FROM audit_logs WHERE id < ? AND created_at < ?::timestamptz
+				ORDER BY id LIMIT ?)`, anchor.Int64, pgInstantArg(cutoff), auditPurgeBatchSize)
+			if err != nil {
+				return err
+			}
+			n, _ = res.RowsAffected()
+			return nil
+		})
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if hook := auditPurgeBatchHook; hook != nil {
+			hook(n)
+		}
+		if n < int64(auditPurgeBatchSize) {
+			return total, nil
+		}
+	}
 }
+
+// auditPurgeBatchSize 是审计保留清理每批（每个事务）删除的行数上限（A-8）。
+// 5000 行 × 每行约 0.5 KB：单批毫秒级、锁与 WAL 都有界。测试可调小以覆盖多批路径。
+var auditPurgeBatchSize = 5000
+
+// auditPurgeBatchHook 是测试观测点：每批提交后以本批删除行数调用（生产恒为 nil）。
+var auditPurgeBatchHook func(deleted int64)

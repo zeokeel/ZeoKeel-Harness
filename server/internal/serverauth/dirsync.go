@@ -1,11 +1,15 @@
 package serverauth
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zeokeel/zeokeel-harness/server/internal/serverstore"
@@ -88,7 +92,14 @@ type LDAPDirectorySync struct {
 func NewDirectorySync() DirectorySyncRunner { return LDAPDirectorySync{} }
 
 // Run 执行一轮 LDAP 目录全量同步。LDAP 未启用/未配置时 no-op。
+//
+// 所有生产入口（定时调度器与配置保存后的立即同步）都经这里，互斥也就落在这里：
+// 见 dirSyncExclusive（AUDIT-2026-12-08 A-2）。
 func (s LDAPDirectorySync) Run(db *sql.DB) (*DirSyncResult, error) {
+	return dirSyncGate.run(db, func() (*DirSyncResult, error) { return s.runOnce(db) })
+}
+
+func (s LDAPDirectorySync) runOnce(db *sql.DB) (*DirSyncResult, error) {
 	settings, err := serverstore.GetAllSettings(db)
 	if err != nil {
 		return nil, err
@@ -103,7 +114,122 @@ func (s LDAPDirectorySync) Run(db *sql.DB) (*DirSyncResult, error) {
 	if s.Dial != nil {
 		ld.dial = s.Dial
 	}
-	return SyncDirectoryRun(db, ld)
+	snapshot := ldapConfigFingerprint(settings)
+	return syncDirectoryRun(db, ld, func() error {
+		now, err := serverstore.GetAllSettings(db)
+		if err != nil {
+			return err
+		}
+		if ldapConfigFingerprint(now) != snapshot {
+			return errDirSyncConfigChanged
+		}
+		return nil
+	})
+}
+
+// errDirSyncConfigChanged：本轮开始后 LDAP 配置被改过 —— 本轮的"目录中已不存在"
+// 是按旧筛选范围算的，不得据此停用任何人（停用是单向的，不会被下一轮自动撤销）。
+var errDirSyncConfigChanged = errors.New("ldap: configuration changed during directory sync; deactivation skipped")
+
+// ldapConfigFingerprint 把影响"目录里有谁"的设置（ldap.* 与启用开关）拼成可比较的串。
+func ldapConfigFingerprint(settings map[string]string) string {
+	keys := make([]string, 0, len(settings))
+	for k := range settings {
+		if strings.HasPrefix(k, "ldap.") || k == "auth.enabled" || k == "auth.mode" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte(0)
+		b.WriteString(settings[k])
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+// dirSyncExclusive 让目录同步在进程内与集群内都只有一轮在跑（AUDIT-2026-12-08 A-2）。
+//
+// 修前没有任何互斥：配置保存触发的同步与定时同步并发时，按**旧配置**跑的那一轮
+// 会把新筛选范围内的合法员工判成"目录中已不存在"⇒ 停用并吊销令牌，而目录同步
+// 永不自动启用（R5-B-8），这些人要等管理员逐个恢复。
+//
+//   - 进程内：TryLock；拿不到就**跳过并记日志**，同时登记一次"重跑"，由持锁的
+//     那一轮结束后用最新配置再跑一次（否则保存后的那次同步会被静默吞掉，新配置
+//     要等到下一个整点才生效）；
+//   - 多实例：再取 PG 会话级 advisory lock（同 reports.claimReportDelivery 的形态：
+//     专用连接加锁/解锁），拿不到说明别的实例正在跑，直接跳过；
+//   - 每轮停用前再核对一次配置指纹（syncDirectoryRun 的 beforeDeactivate），
+//     配置在本轮期间被改 ⇒ 不停用任何人，并用新配置重跑。
+type dirSyncExclusive struct {
+	mu           sync.Mutex
+	rerun        atomic.Bool
+	claimCluster func(db *sql.DB) (release func(), ok bool, err error)
+}
+
+// dirSyncMaxRounds 限制一次持锁内的重跑次数（连续保存配置时不至于无限循环）。
+const dirSyncMaxRounds = 3
+
+// dirSyncLockClass 是目录同步 advisory lock 的 int4 类号（"LDS1"），与
+// reports 的 "RPT1" 同理：classid 非 0 ⇒ 不会撞上其它调用点的 int8 小整数键。
+const dirSyncLockClass = int32(0x4C445331)
+
+var dirSyncGate = &dirSyncExclusive{claimCluster: claimDirSyncClusterLock}
+
+func (g *dirSyncExclusive) run(db *sql.DB, round func() (*DirSyncResult, error)) (*DirSyncResult, error) {
+	if !g.mu.TryLock() {
+		g.rerun.Store(true)
+		log.Printf("ldap directory sync: another round is already running in this process; skipped (it reruns once with the latest config when it finishes)")
+		return &DirSyncResult{}, nil
+	}
+	defer g.mu.Unlock()
+	release, ok, err := g.claimCluster(db)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		log.Printf("ldap directory sync: another instance holds the directory sync lock; skipped")
+		return &DirSyncResult{}, nil
+	}
+	defer release()
+	var res *DirSyncResult
+	for i := 0; i < dirSyncMaxRounds; i++ {
+		g.rerun.Store(false)
+		res, err = round()
+		if errors.Is(err, errDirSyncConfigChanged) {
+			log.Printf("ldap directory sync: %v; rerunning with the new configuration", err)
+			continue
+		}
+		if !g.rerun.Load() {
+			return res, err
+		}
+		log.Printf("ldap directory sync: a sync was requested while this round was running; rerunning")
+	}
+	return res, err
+}
+
+// claimDirSyncClusterLock 取集群级互斥（会话级锁 ⇒ 加锁/解锁必须同一连接）。
+func claimDirSyncClusterLock(db *sql.DB) (func(), bool, error) {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var ok bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1, $2)`, dirSyncLockClass, int32(0)).Scan(&ok); err != nil {
+		_ = conn.Close()
+		return nil, false, err
+	}
+	if !ok {
+		_ = conn.Close()
+		return nil, false, nil
+	}
+	return func() {
+		_, _ = conn.ExecContext(ctx, `SELECT pg_advisory_unlock($1, $2)`, dirSyncLockClass, int32(0))
+		_ = conn.Close()
+	}, true, nil
 }
 
 // ldapEnabled 判断 auth.enabled(或兼容 auth.mode)是否启用 ldap。
@@ -121,6 +247,12 @@ func ldapEnabled(settings map[string]string) bool {
 // 单个连接完成:bind 一次 → 全量用户扫描 → 逐用户组查询(按条目 DN,
 // 与 Authenticate 的 group_filter 语义一致),避免 N 用户 N 连接。
 func SyncDirectoryRun(db *sql.DB, prov *LDAPProvider) (*DirSyncResult, error) {
+	return syncDirectoryRun(db, prov, nil)
+}
+
+// syncDirectoryRun 是 SyncDirectoryRun 的实现；beforeDeactivate 非 nil 时在停用对账
+// 之前调用，返回错误则本轮不停用任何人（A-2 的配置漂移闸）。
+func syncDirectoryRun(db *sql.DB, prov *LDAPProvider, beforeDeactivate func() error) (*DirSyncResult, error) {
 	conn, err := prov.dialConn()
 	if err != nil {
 		return nil, err
@@ -164,12 +296,17 @@ func SyncDirectoryRun(db *sql.DB, prov *LDAPProvider) (*DirSyncResult, error) {
 
 		u, err := serverstore.GetUserByUsername(db, username)
 		if errors.Is(err, serverstore.ErrNotFound) {
+			// A-10（AUDIT-2026-12-08）：建行即绑定 LDAP 主体（与 LDAP 登录同一个
+			// ExternalID = entry DN）。修前建出的是未绑定行，在允许自选用户名的
+			// OIDC 下，同名首登会把这一行（授权/部门/余额）认领走。
 			id, err := serverstore.CreateUser(db, &serverstore.User{
-				Username:    username,
-				DisplayName: displayName,
-				Email:       email,
-				Source:      "external",
-				Status:      1,
+				Username:       username,
+				DisplayName:    displayName,
+				Email:          email,
+				Source:         "external",
+				Status:         1,
+				ExternalID:     e.DN,
+				ExternalSource: "ldap",
 			})
 			if err != nil {
 				// R17A-09（审计 2026-09-25，P3）：目录里存在超过上限的用户名时
@@ -204,6 +341,39 @@ func SyncDirectoryRun(db *sql.DB, prov *LDAPProvider) (*DirSyncResult, error) {
 		if u.Source != "external" {
 			continue
 		}
+		// A-10 存量兼容：此前同步建的行没有绑定。目录是 LDAP 身份的权威源，按与
+		// LDAP 登录相同的规则补绑（仅 external_id 为空时；已绑定的不在这里改写 ——
+		// 但 LDAP 绑定随 DN 变化的重绑见下一段）。
+		if u.ExternalID == "" && e.DN != "" {
+			if err := serverstore.BindExternalIdentity(db, u.ID, e.DN, "ldap"); err != nil {
+				if !errors.Is(err, serverstore.ErrIdentityConflict) {
+					return res, err
+				}
+				log.Printf("ldap directory sync: user id=%d is already bound to another identity; binding skipped", u.ID)
+			}
+		}
+		// A-10 回归修复（AUDIT-2026-12-08 审计 P1-3）：目录同步建行时把 DN 钉成
+		// external_id；DN 不是稳定标识（AD 转部门移 OU、改名改 RDN），若"已绑定绝不
+		// 改写"，下一次登录的 BindExternalIdentity(新 DN) 会判冲突 ⇒ 合法员工永久
+		// 401 且同步不自愈。目录是 LDAP 身份的权威源，所以只对
+		// external_source='ldap' 的行做 CAS 重绑；OIDC/其它 IdP 的绑定一律不动
+		// （store 层 WHERE 同时限定来源与旧 DN，被并发改写时返回 ErrIdentityConflict，
+		// 这里只记日志、不中止整轮）。
+		if e.DN != "" && u.ExternalSource == "ldap" && u.ExternalID != "" && u.ExternalID != e.DN {
+			oldDN := u.ExternalID
+			if err := serverstore.RebindLDAPExternalIdentity(db, u.ID, oldDN, e.DN); err != nil {
+				if !errors.Is(err, serverstore.ErrIdentityConflict) {
+					return res, err
+				}
+				log.Printf("ldap directory sync: user id=%d LDAP DN changed but binding was rewritten concurrently; rebind skipped", u.ID)
+			} else {
+				log.Printf("ldap directory sync: user id=%d LDAP DN changed; rebinding directory identity", u.ID)
+				if err := serverstore.AuditLog(db, dirSyncAuditActor, "dirsync_identity_rebind",
+					username+" "+oldDN+" → "+e.DN); err != nil {
+					log.Printf("ldap directory sync: audit dirsync_identity_rebind failed: %v", err)
+				}
+			}
+		}
 		// 组同步(与登录路径一致:group_filter 按该用户 DN 查询)。
 		// "是否参与组同步"由**唯一谓词** prov.syncsGroups() 决定 —— 登录路径
 		// (LDAPProvider.Authenticate 的 GroupsPresent)调用的是同一个谓词,
@@ -229,10 +399,7 @@ func SyncDirectoryRun(db *sql.DB, prov *LDAPProvider) (*DirSyncResult, error) {
 			skipped = append(skipped, username)
 		}
 		if u.DisplayName != displayName || u.Email != email {
-			upd := *u
-			upd.DisplayName = displayName
-			upd.Email = email
-			if err := serverstore.UpdateUser(db, &upd); err != nil {
+			if err := updateDirectoryProfile(db, u.ID, displayName, email); err != nil {
 				return res, err
 			}
 			res.Updated++
@@ -267,6 +434,11 @@ func SyncDirectoryRun(db *sql.DB, prov *LDAPProvider) (*DirSyncResult, error) {
 	if err := serverstore.MarkLDAPSynced(db, syncedNames); err != nil {
 		return res, err
 	}
+	if beforeDeactivate != nil {
+		if err := beforeDeactivate(); err != nil {
+			return res, err
+		}
+	}
 	// 目录中已不存在的外部用户:停用 + 吊销令牌(离职即失效)。
 	// 逐人写审计 `directory_user_disabled`(此前这一步没有任何审计行:
 	// "账号在企业里已经不存在了"这种自动化收紧动作必须可追溯)。
@@ -282,6 +454,18 @@ func SyncDirectoryRun(db *sql.DB, prov *LDAPProvider) (*DirSyncResult, error) {
 		}
 	}
 	return res, nil
+}
+
+// updateDirectoryProfile 只写目录同步面内的两列（AUDIT-2026-12-08 A-5）。
+//
+// 修前用本轮开头读到的快照整行回写（UpdateUser 写 status/role/配额/密码哈希…），
+// 同步窗口内管理员停用/降权的账号会被这次回写**恢复原状**，且零审计。这里的
+// UPDATE 只碰 display_name/email（空串按 UpdateUser 的口径存 NULL），并限定
+// source='external'，与"外部身份绝不接管本地账号"同一边界。
+func updateDirectoryProfile(db *sql.DB, userID int64, displayName, email string) error {
+	_, err := db.Exec(`UPDATE users SET display_name = NULLIF(?, ''), email = NULLIF(?, ''), updated_at = now()
+		WHERE id = ? AND source = 'external'`, displayName, email, userID)
+	return err
 }
 
 // dirSyncSkipAuditDetail 组装「跳过自动启用」的审计详情:人 + 规则。

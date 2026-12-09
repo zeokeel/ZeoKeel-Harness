@@ -1,6 +1,7 @@
 package serverstore
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -39,7 +40,26 @@ func newPGConnector(dsn string) (driver.Connector, error) {
 		}
 		pgNoticeSink(fmt.Sprintf("postgres %s: %s%s", notice.Severity, notice.Message, noticeDetailSuffix(notice)))
 	}
-	return stdlib.GetConnector(*cfg), nil
+	return stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(pinConnSearchPath)), nil
+}
+
+// connSearchPathPin 是**连接级** search_path 钉（AUDIT-2026-12-08 §6.2 O-1）。
+//
+// 为什么在连接建立时钉：判据（catalog 硬钉 `public.`）与动作（未限定名）必须看同一个
+// 对象（R11A-02 / R12-N2 / R13-GE）。修前的实现是"每个触碰族内关系的事务首句
+// `SET LOCAL search_path = public`" —— 读也要为此开事务，缓存命中也要 3 次往返，网关
+// 首字节前约 30 次往返。会话级 `SET` 的来源优先级高于 DSN `options=-c…`（client）与
+// `ALTER ROLE/DATABASE … SET`（user/database），一次覆盖这条连接上之后的所有语句；
+// 服务端没有任何语句在会话级改回 search_path（全仓无 `SET search_path` / `RESET` /
+// `DISCARD`，pgx stdlib 归还连接也不重置会话）。为什么只写 `public` 而不写
+// `pg_catalog, public` 见 usageSearchPathPin 的注释（同一结论）。
+const connSearchPathPin = "SET search_path = public"
+
+// pinConnSearchPath 在每条新物理连接交给连接池之前执行连接级钉；失败即丢弃这条连接
+// （pgx 的 AfterConnect 语义），不会出现"没钉上的连接进了池"。
+func pinConnSearchPath(ctx context.Context, conn *pgx.Conn) error {
+	_, err := conn.Exec(ctx, connSearchPathPin)
+	return err
 }
 
 // pgNoticeSink 是 NOTICE/WARNING 的落点（测试可替换以捕获）。
@@ -76,6 +96,8 @@ const (
 	pgSQLStateUniqueViolation = "23505"
 	// 23503 外键冲突。
 	pgSQLStateForeignKeyViolation = "23503"
+	// 42P01 关系不存在（计量写入撞上被摘掉的 usage 树时，S-4 的就绪记忆据此失效）。
+	pgSQLStateUndefinedTable = "42P01"
 )
 
 // pgSQLStateCodes 是 pgErrorCode 回落路径会去错误串里找的码集合。
@@ -92,6 +114,7 @@ var pgSQLStateCodes = []string{
 	pgSQLStateUniqueViolation,
 	pgSQLStateForeignKeyViolation,
 	pgSQLStateLockNotAvailable,
+	pgSQLStateUndefinedTable,
 }
 
 // pgErrorCode 抽出 err 携带的 PG SQLSTATE 码，两级判定：

@@ -19,7 +19,7 @@ import (
 
 const (
 	// usageDefaultWindowDays 定义于 admin.go(用量聚合缺省窗口)。
-	// usageRequestsMaxWindowDays 请求明细最长查询窗口(天)。
+	// usageRequestsMaxWindowDays 请求明细与总览的最长查询窗口(天)。
 	usageRequestsMaxWindowDays = 90
 )
 
@@ -59,12 +59,25 @@ func usageDateRange(c *gin.Context) (from, to time.Time, ok bool) {
 	return from, to, true
 }
 
+// usageWindowWithinMax 校验 [from, to]（闭区间日界）不超过 usageRequestsMaxWindowDays；
+// 超出时已写 400 响应并返回 false。
+//
+// AUDIT-2026-12-08 A-7：明细早就限 90 天，总览却不限 —— 总览一次请求做 4 次聚合，
+// 连只读的审计员角色都能用一个超宽区间触发全保留期聚合。两个端点共用这一道闸。
+func usageWindowWithinMax(c *gin.Context, from, to time.Time) bool {
+	if from.AddDate(0, 0, usageRequestsMaxWindowDays).Before(to.AddDate(0, 0, 1)) {
+		writeError(c, http.StatusBadRequest, "VALIDATION", "查询窗口最长 90 天")
+		return false
+	}
+	return true
+}
+
 // usageOverview 总览页一次聚合(2026-09 用量中心):
 // 区间趋势(day)+ 区间 TOP 模型(≤10)+ 本月/今日汇总 + 区间汇总。
 // 请求数/平均成本由区间汇总推导。
 func (a *AdminAPI) usageOverview(c *gin.Context) {
 	from, to, ok := usageDateRange(c)
-	if !ok {
+	if !ok || !usageWindowWithinMax(c, from, to) {
 		return
 	}
 	rangeRows, err := serverstore.UsageAggregateWithLedger(a.DB, from, to, "day")
@@ -135,12 +148,11 @@ func (a *AdminAPI) usageRequests(c *gin.Context) {
 	if !ok {
 		return
 	}
-	// to 为日期(00:00)→ 扩展为次日 00:00,使截止日当天包含(与聚合口径一致)
-	toEx := to.AddDate(0, 0, 1)
-	if from.AddDate(0, 0, usageRequestsMaxWindowDays).Before(toEx) {
-		writeError(c, http.StatusBadRequest, "VALIDATION", "查询窗口最长 90 天")
+	if !usageWindowWithinMax(c, from, to) {
 		return
 	}
+	// to 为日期(00:00)→ 扩展为次日 00:00,使截止日当天包含(与聚合口径一致)
+	toEx := to.AddDate(0, 0, 1)
 	kind := c.Query("kind")
 	if kind != "" && !serverstore.UsageRequestKind[kind] {
 		writeError(c, http.StatusBadRequest, "VALIDATION", "kind 必须是 chat|embedding|search")

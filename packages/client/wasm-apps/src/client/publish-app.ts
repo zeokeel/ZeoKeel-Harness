@@ -679,6 +679,35 @@ export function encodeBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+/** 分批回退每处理这么多字节让出一次主线程（≈ 一帧内能编完的量级）。 */
+const BASE64_YIELD_BYTES = 1024 * 1024
+
+/**
+ * Uint8Array → base64，**不长时间占住渲染主线程**（AUDIT-2026-12-08 H-8）。
+ *
+ * 修前发布时同步调用 {@link encodeBase64}：32 MiB 产物在主线程上逐块拼字符串，界面卡顿
+ * 数百 ms。依次尝试：
+ *  1. 原生 `Uint8Array.prototype.toBase64`（Electron 44 的 Chromium 已有；原生实现，
+ *     比 JS 拼串快一个数量级）；
+ *  2. 分批 {@link encodeBase64}，每 {@link BASE64_YIELD_BYTES} 字节让出一次主线程（3 的
+ *     倍数切分，拼接结果与整体编码逐字相同）。第一段不让出：小文件仍在同一轮微任务里
+ *     编完（不选 `FileReader`：它的回调是宏任务，小文件也要多等一拍）。
+ * @param bytes - 原始字节。
+ * @returns 标准 base64（无换行、带 `=` 填充）。
+ */
+export async function encodeBase64Async(bytes: Uint8Array): Promise<string> {
+  const native = (bytes as Uint8Array & { toBase64?: () => string }).toBase64
+  if (typeof native === 'function') return native.call(bytes)
+  // BASE64_YIELD_BYTES 是 3 的倍数 ⇒ 每段都没有填充，段间拼接 = 整体编码。
+  const step = BASE64_YIELD_BYTES - (BASE64_YIELD_BYTES % 3)
+  let out = ''
+  for (let offset = 0; offset < bytes.length; offset += step) {
+    if (offset > 0) await new Promise(resolve => setTimeout(resolve, 0))
+    out += encodeBase64(bytes.subarray(offset, offset + step))
+  }
+  return out
+}
+
 /**
  * 拼发布请求体（宿主 `/api/zeokeel/apps/wasm/publish` 的入参）。
  *
@@ -1114,7 +1143,7 @@ export async function submitPublish(
   deps.onPhase?.('reading')
   let wasmBase64: string
   try {
-    wasmBase64 = encodeBase64(file.bytes)
+    wasmBase64 = await encodeBase64Async(file.bytes)
   } catch (cause) {
     return {
       ok: false,

@@ -53,10 +53,6 @@ const STREAM_IDLE_TIMEOUT = 90 * time.Second
 // streamIdleTimeout is test-injectable, defaulting to STREAM_IDLE_TIMEOUT.
 var streamIdleTimeout = STREAM_IDLE_TIMEOUT
 
-// errStreamIdleTimeout is returned by readLineWithIdle when no upstream data
-// arrived within the idle window.
-var errStreamIdleTimeout = errors.New("upstream stream idle timeout")
-
 // maxStreamLineBytes caps a single upstream SSE line (P2-8): a stream line has
 // no newline until the upstream decides to send one, so an unterminated line
 // must not be buffered unboundedly (实测 24MiB 无换行行 → +18MiB 堆). On
@@ -153,33 +149,9 @@ func (a *API) handleChatCompletions(c *gin.Context) {
 	var respSecrets []string   // 成功 provider 的官方 key(响应脱敏用)
 	var chosenProviderID int64 // 实际命中的 provider(计费取价用,P1-6)
 	for i := range ups {
-		body := outbound
-		if ups[i].Channel != "" {
-			if ch, ok := channels.Get(ups[i].Channel); ok {
-				ov, rm := ch.RequestOverrides(req.Model)
-				if raw2, err := a.applyChannelOverrides(body, ov, rm); err == nil {
-					body = raw2
-				} else if a.rejectBusyBodyEdit(c, usageID, err) {
-					return
-				}
-			}
-		}
-		if defaultParams != "" {
-			if raw2, err := a.applyMaxTokensDefault(body, defaultParams); err == nil {
-				body = raw2
-			} else if a.rejectBusyBodyEdit(c, usageID, err) {
-				return
-			}
-		}
-		// P1-1 (metering): every streaming request must ask the upstream for
-		// usage in the final SSE chunk, otherwise the pending usage row can
-		// never be backfilled and metering is silently bypassed.
-		if req.Stream {
-			if raw2, err := a.applyStreamUsageRequest(body); err == nil {
-				body = raw2
-			} else if a.rejectBusyBodyEdit(c, usageID, err) {
-				return
-			}
+		body, ok := a.prepareCandidateBody(c, usageID, &ups[i], req.Model, outbound, defaultParams, req.Stream)
+		if !ok {
+			return
 		}
 		resp, err = a.forward(c, &ups[i], body, req.Stream)
 		if a.rejectForwardError(c, usageID, err) {
@@ -294,27 +266,83 @@ func maxOutputFromDefaultParams(params string) (int64, bool, error) {
 	return p.MaxOutput, true, nil
 }
 
-// applyMaxTokensDefault:客户端未传 max_tokens 时,从模型 default_params.max_output 注入。
-// 无 default_params/解析失败时原样返回。支持 max_completion_tokens 模型的同语义双键
-// (审计2026-L17:注入 max_tokens 与既有 max_completion_tokens 冲突)。
-func (a *API) applyMaxTokensDefault(raw []byte, defaultParams string) ([]byte, error) {
-	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
-		if _, ok := body["max_tokens"]; ok {
+// prepareCandidateBody 为一个候选 provider 产出出站体:渠道 override、max_tokens 缺省、
+// 流式 include_usage、顶层 `dsh_` 私有字段剔除,**合在一次 map 往返里**完成。
+//
+// AUDIT-2026-12-08 S-10:修复前三个编辑各自整体解码/重编码一次,forward 里的净化再来
+// 一次(550KB 体约 8.5ms,failover 时每个候选重复)。现在一次往返;没有任何改动时
+// 返回原字节(零重编码),forward 的净化走快路径(sanitizeOutboundBody)。
+// 各步骤的语义与顺序与修复前逐字一致(override → max_tokens → include_usage),
+// 每个候选仍从 outbound 出发(failover 不得带上前一个渠道的参数)。
+//
+// 返回 ok=false 表示已写出响应(内存闸门打满 ⇒ 503),调用方必须立即 return。
+// 体不是 JSON 对象时原样返回(与修复前"编辑失败即保持原体"一致,forward 的净化
+// 是最后一道 fail-closed 闸门)。
+func (a *API) prepareCandidateBody(c *gin.Context, usageID int64, up *Upstream, model string, outbound outboundBody, defaultParams string, stream bool) (outboundBody, bool) {
+	var ov map[string]any
+	var rm []string
+	hasChannel := false
+	if up.Channel != "" {
+		if ch, ok := channels.Get(up.Channel); ok {
+			ov, rm = ch.RequestOverrides(model)
+			hasChannel = true
+		}
+	}
+	if !hasChannel && defaultParams == "" && !stream {
+		return outbound, true
+	}
+	var stripped []string
+	out, err := rewriteJSONObjectBody(a.db(), outbound, func(body map[string]any) error {
+		changed := false
+		if hasChannel && mutateChannelOverrides(body, ov, rm) {
+			changed = true
+		}
+		if defaultParams != "" && mutateMaxTokensDefault(body, defaultParams) {
+			changed = true
+		}
+		// P1-1 (metering): every streaming request must ask the upstream for
+		// usage in the final SSE chunk, otherwise the pending usage row can
+		// never be backfilled and metering is silently bypassed.
+		if stream && mutateStreamUsageRequest(body) {
+			changed = true
+		}
+		if !changed {
 			return errBodyNoChange
 		}
-		if _, ok := body["max_completion_tokens"]; ok {
-			return errBodyNoChange
-		}
-		v, ok, err := maxOutputFromDefaultParams(defaultParams)
-		if err != nil || !ok {
-			return errBodyNoChange
-		}
-		body["max_tokens"] = v
+		// 既然要重编码,顺手剔除私有扩展字段(P0-4),forward 的净化就不必再往返一次。
+		stripped = removeUpstreamExtensions(body)
 		return nil
 	})
+	switch {
+	case err == nil:
+		logStrippedExtensions(stripped)
+		return outboundBody(out), true
+	case a.rejectBusyBodyEdit(c, usageID, err):
+		return nil, false
+	default:
+		return outbound, true
+	}
 }
 
-// applyStreamUsageRequest injects stream_options.include_usage=true into a
+// mutateMaxTokensDefault:客户端未传 max_tokens 时,从模型 default_params.max_output 注入。
+// 无 default_params/解析失败时不改。支持 max_completion_tokens 模型的同语义双键
+// (审计2026-L17:注入 max_tokens 与既有 max_completion_tokens 冲突)。返回是否改动。
+func mutateMaxTokensDefault(body map[string]any, defaultParams string) bool {
+	if _, ok := body["max_tokens"]; ok {
+		return false
+	}
+	if _, ok := body["max_completion_tokens"]; ok {
+		return false
+	}
+	v, ok, err := maxOutputFromDefaultParams(defaultParams)
+	if err != nil || !ok {
+		return false
+	}
+	body["max_tokens"] = v
+	return true
+}
+
+// mutateStreamUsageRequest injects stream_options.include_usage=true into a
 // streaming chat request (P1-1, metering gap). Without it, upstreams omit the
 // final usage chunk in SSE responses by default, so the streaming path could
 // never backfill tokens — quota/budget enforcement was silently bypassed for
@@ -324,31 +352,32 @@ func (a *API) applyMaxTokensDefault(raw []byte, defaultParams string) ([]byte, e
 // include_usage=false 并原样转发,而上游按 OpenAI 规范就不发 usage chunk ⇒
 // 收尾只能走字节估算(prompt 侧恒记 0,completion 侧被 maxEstimatedCompletionTokens
 // 截顶),被计费方可以一行 JSON 精确关掉自己的计量表。现在无条件写 true
-// (客户端已给的其它 stream_options 键保留),与 P1-1 的本意一致。
-func (a *API) applyStreamUsageRequest(raw []byte) ([]byte, error) {
-	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
-		stream, _ := body["stream"].(bool)
-		if !stream {
-			return errBodyNoChange // 非流式请求不改体
-		}
-		if m, isMap := body["stream_options"].(map[string]any); isMap {
-			m["include_usage"] = true
-			return nil
-		}
-		body["stream_options"] = map[string]any{"include_usage": true}
-		return nil
-	})
+// (客户端已给的其它 stream_options 键保留),与 P1-1 的本意一致。返回是否改动。
+func mutateStreamUsageRequest(body map[string]any) bool {
+	stream, _ := body["stream"].(bool)
+	if !stream {
+		return false // 非流式请求不改体
+	}
+	if m, isMap := body["stream_options"].(map[string]any); isMap {
+		m["include_usage"] = true
+		return true
+	}
+	body["stream_options"] = map[string]any{"include_usage": true}
+	return true
 }
 
-// applyChannelOverrides 深合并 overrides 进请求体,并删除 removeKeys 中的键。
-func (a *API) applyChannelOverrides(raw []byte, overrides map[string]any, removeKeys []string) ([]byte, error) {
-	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
-		for _, k := range removeKeys {
+// mutateChannelOverrides 删除 removeKeys 中的键,并把 overrides 深合并进请求体。
+// 返回是否改动(删掉了已有键,或有 override 要合并)。
+func mutateChannelOverrides(body map[string]any, overrides map[string]any, removeKeys []string) bool {
+	changed := len(overrides) > 0
+	for _, k := range removeKeys {
+		if _, ok := body[k]; ok {
 			delete(body, k)
+			changed = true
 		}
-		deepMerge(body, overrides)
-		return nil
-	})
+	}
+	deepMerge(body, overrides)
+	return changed
 }
 
 // deepMerge 将 src 合并进 dst(嵌套 map 递归合并,标量覆盖)。
@@ -368,20 +397,10 @@ func deepMerge(dst, src map[string]any) {
 	}
 }
 
-// upstreamURL joins an upstream base URL with the OpenAI chat endpoint.
-// Base URLs may or may not carry the /v1 prefix (admin enters either form).
+// upstreamURL joins an upstream base URL with the OpenAI chat endpoint
+// (拼法唯一实现见 upstream_url.go 的 openAIEndpointURL)。
 func upstreamURL(base string) string {
-	return upstreamURLFor(base, "/chat/completions")
-}
-
-// upstreamURLFor joins a base URL with an OpenAI endpoint (/chat/completions,
-// /embeddings), tolerating bases with or without the /v1 prefix.
-func upstreamURLFor(base, endpoint string) string {
-	base = strings.TrimSuffix(base, "/")
-	if strings.HasSuffix(base, "/v1") {
-		return base + endpoint
-	}
-	return base + "/v1" + endpoint
+	return openAIEndpointURL(base, "/chat/completions")
 }
 
 // forward sends the raw body to the upstream, replacing Authorization with
@@ -624,10 +643,10 @@ func sanitizeUpstreamError(body []byte, secrets []string) []byte {
 // final chunk's "usage" field. Rows that can never be backfilled are deleted
 // (C-9): upstream 4xx, client disconnect, write failure. secrets: 上游官方
 // key,用于响应行/头脱敏。
-// streamDrainTimeout 是客户端断开后继续 drain 上游的最长时间(F4):
-// 在拿到真实 usage chunk 与不过度占用上游资源之间折中。
-const streamDrainTimeout = 2 * time.Minute
-
+//
+// F4:客户端断开后继续 drain 上游以便拿到真实 usage；drain 的 done/截止 channel
+// 由 clientDrain 统一提供（P1-2：断开后不监听已关闭的 ctx.Done()、截止用 timer
+// 精确唤醒），见 stream_drain.go。
 func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, secrets []string, requestBody clientBody, promptTokenCap int64) {
 	defer resp.Body.Close()
 	// upstream 4xx: no SSE to stream, the pending row is dropped
@@ -656,7 +675,10 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	c.Writer.WriteHeader(resp.StatusCode)
 	fl, _ := c.Writer.(http.Flusher)
 	br := bufio.NewReader(resp.Body)
-	clientGone := false
+	// 客户端断开状态（P1-2）：drain 期间不再把已关闭的 ctx.Done() 留在 select 里，
+	// 截止由一次性 timer 精确唤醒。两条泵共用同一实现，见 stream_drain.go。
+	drain := newClientDrain(c.Request.Context())
+	defer drain.stop()
 	idleTimedOut := false
 	lineTooLong := false
 	lineEOF := false
@@ -675,68 +697,62 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	// streamContentTracker)。旧实现只按单行解析,正文形态一变(数组 content、
 	// 转义/多行 data、整包 JSON)就被判成"0 正文字节" ⇒ 整条流免单。
 	var contentTracker streamContentTracker
-	// reportedPT/CT/cache 是上游**回报过的**用量:按侧取最大值合并(上游可能
-	// 分段/累积上报,后续更小的值或显式 0 不得把已上报的用量抹掉 —— 与
-	// anthropic 流式的"非零覆盖"同一语义;每收到一条 usage 行就幂等回填,
-	// 流中断也不会丢已上报的部分)。
-	var reportedPT, reportedCT, reportedCache int64
+	// usage 是上游**回报过的**用量:按侧取最大值合并(上游可能分段/累积上报,
+	// 后续更小的值或显式 0 不得把已上报的用量抹掉),节流回填(S-8:首条立即、
+	// 之后至多每秒一次、值不变不结算、流结束 flush),见 streamUsageSettler。
+	usage := newStreamUsageSettler(a.DB, usageID)
 	// ptSeen/ctSeen = 整条流是否收到过**可用**的输入/输出侧计量(>0 才算;
 	// r7 r7f1-4):一条 `data: {"usage":{}}`(parseUsage 返回 ok=true、全 0)
 	// 不足以关掉输入侧补估(旧判据 usageSeen 会被它击穿 ⇒ prompt 记 0 少收)。
 	var ptSeen, ctSeen bool
 
-	// 读行 goroutine(单 goroutine 常驻,零 per-line 分配)。stopRead 用于
-	// 主循环提前退出时解除阻塞;客户端断开**不**停止读取(F4:继续 drain
-	// 上游直到拿到 usage chunk,否则按已转发内容估算,不允许白嫖)。
-	type lineRes struct {
-		line string
-		err  error
-	}
-	lines := make(chan lineRes, 64)
-	readGone := make(chan struct{})
-	stopRead := make(chan struct{})
-	go func() {
-		defer close(readGone)
-		for {
-			l, e := readLineBounded(br, maxStreamLineBytes)
-			select {
-			case lines <- lineRes{l, e}:
-			case <-stopRead:
-				return
-			}
-			if e != nil {
-				return
-			}
+	// 读行 goroutine(单 goroutine 常驻,与 Anthropic 泵共用 startStreamLineReader)。
+	// 客户端断开**不**停止读取(F4:继续 drain 上游直到拿到 usage chunk,否则按已转发
+	// 内容估算,不允许白嫖)。
+	rd := startStreamLineReader(br, resp.Body)
+	readerStopped := false
+	stopReader := func() {
+		if !readerStopped {
+			readerStopped = true
+			rd.shutdown()
 		}
-	}()
-	defer close(stopRead)
+	}
+	defer stopReader()
 
-	// idle 检查:每 1s 看一次"距上次收到行的间隔",超过 streamIdleTimeout
+	// idle 检查:按 streamIdleTick 节拍看"距上次收到行的间隔",超过 streamIdleTimeout
 	// 即超时(上游挂死保护,客户端断开后的 drain 也受此约束)。
-	idleTick := time.NewTicker(time.Second)
+	idleTick := time.NewTicker(streamIdleTick())
 	defer idleTick.Stop()
 	lastLineAt := time.Now()
-	// F4:客户端断开后的 drain 上限,防止上游长时间占资源。
-	drainDeadline := time.Time{}
+	// F4:客户端断开后的 drain 上限（P1-2 起由 clientDrain 的 timer 精确唤醒，
+	// 不再只靠循环顶部 time.Now() 轮询）。
 
+pump:
 	for {
-		if !clientGone && c.Request.Context().Err() != nil {
-			clientGone = true
-			drainDeadline = time.Now().Add(streamDrainTimeout)
+		if streamPumpIterationProbe != nil {
+			streamPumpIterationProbe()
 		}
-		if clientGone && !drainDeadline.IsZero() && time.Now().After(drainDeadline) {
-			break
+		if !drain.gone && c.Request.Context().Err() != nil {
+			drain.mark()
 		}
 		select {
-		case r := <-lines:
+		case r := <-rd.lines:
 			lastLineAt = time.Now()
 			if len(r.line) > 0 {
 				line := string(redactSecrets([]byte(r.line), secrets))
+				forwardedBytes += int64(len(line))
+				if n, isContent := contentTracker.observe(line); isContent {
+					deliveredContentChunks++
+					deliveredContentBytes += n
+				}
+				// S-5:本行是快路径形态时(fast != nil),usage 必为空、收尾判定已得出,
+				// 不再对同一行做第二、第三次解析。
+				fast := contentTracker.lineFast
 				// usage 行有两个来源:SSE 的 `data:` 行,以及**忽略 stream 的上游**
 				// 直接回的整包 JSON(rc3-3 的 D 形态)。后者同样可能带着上游如实
 				// 上报的 usage —— 不解析它就只能按字节估算,把"真值"换成"估算"
 				// (prompt 侧方向是多收)。parseUsage 自己会去掉 data: 前缀。
-				if s := strings.TrimSpace(line); strings.HasPrefix(s, "data:") || strings.HasPrefix(s, "{") {
+				if s := strings.TrimSpace(line); fast == nil && (strings.HasPrefix(s, "data:") || strings.HasPrefix(s, "{")) {
 					if strings.Contains(s, `"usage"`) {
 						if pt, ct, cch, ok, perr := parseUsage([]byte(s)); perr != nil {
 							log.Printf("gateway: parse usage line: %v", perr)
@@ -753,20 +769,12 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 							// 400KB 请求只落 pt=0(少收)。Anthropic 路径相反(那里
 							// input_tokens 不含 cache,见 messages.go),语义确实完整。
 							if usageID > 0 {
-								if pt > reportedPT {
-									reportedPT = pt
-								}
-								if ct > reportedCT {
-									reportedCT = ct
-								}
-								if cch > reportedCache {
-									reportedCache = cch
-								}
-								if uerr := updateUsageTokensSettled(a.DB, usageID, reportedPT, reportedCT, reportedCache, false); uerr != nil {
+								usage.observe(pt, ct, cch)
+								if uerr := usage.maybeSettle(time.Now()); uerr != nil {
 									// FIX-05 + G5b:流式回填结算失败 —— SSE 头已发,
 									// 状态码改不了;写一条 error 事件后**终止泵送**,
 									// 不能继续 200 把余下内容白送出去。
-									if !clientGone {
+									if !drain.gone {
 										abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
 									} else {
 										log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
@@ -777,20 +785,14 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 						}
 					}
 				}
-				forwardedBytes += int64(len(line))
-				if n, isContent := contentTracker.observe(line); isContent {
-					deliveredContentChunks++
-					deliveredContentBytes += n
-				}
 				// R15C-R-02：逐行看有没有收尾标记。sawTerminal 一旦为真就不再判
 				// （短路在前，热路径上通常只剩几次 strings.Contains 的开销）。
-				if !sawTerminal && streamTerminalMarkerSeen(line) {
+				if !sawTerminal && (fast != nil && fast.terminal || fast == nil && streamTerminalMarkerSeen(line)) {
 					sawTerminal = true
 				}
-				if !clientGone {
+				if !drain.gone {
 					if _, werr := c.Writer.WriteString(line); werr != nil {
-						clientGone = true
-						drainDeadline = time.Now().Add(streamDrainTimeout)
+						drain.mark()
 					} else if fl != nil {
 						touchSSEWriteDeadline(c)
 						fl.Flush()
@@ -802,7 +804,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 					// P2-8: 单行超过上限——不回传半行,直接中断该流。
 					lineTooLong = true
 					log.Printf("gateway: upstream stream line exceeds %d bytes, terminating", maxStreamLineBytes)
-					if !clientGone {
+					if !drain.gone {
 						fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应单行过大"}}`)
 						if fl != nil {
 							touchSSEWriteDeadline(c)
@@ -825,10 +827,10 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 					// error 事件 + 一行可检索日志，并保留"按已交付内容估算"的既有
 					// 结算语义。
 					//
-					// 客户端已断开（clientGone）时两者都不做：那种"截断"是客户端
+					// 客户端已断开（drain.gone）时两者都不做：那种"截断"是客户端
 					// 自己造成的，写不回响应，记日志只会把每个正常的中断都变成噪音
 					// （drain 阶段上游跟着关闭是常态）。
-					if !sawTerminal && !clientGone {
+					if !sawTerminal && !drain.gone {
 						log.Printf("gateway: upstream stream closed before the completion marker "+
 							"(forwarded=%d bytes, delivered_content=%d bytes, chunks=%d): "+
 							"treating as truncated and closing with an error event",
@@ -842,10 +844,19 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 				}
 			}
 		case <-idleTick.C:
+			// S-8:节流期间攒下的上报值在节拍上落地(不必等下一条 usage 行或流结束)。
+			if uerr := usage.maybeSettle(time.Now()); uerr != nil {
+				if !drain.gone {
+					abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
+				} else {
+					log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
+				}
+				return
+			}
 			if time.Since(lastLineAt) > streamIdleTimeout {
 				idleTimedOut = true
 				log.Printf("gateway: stream idle timeout after %v, terminating", streamIdleTimeout)
-				if !clientGone {
+				if !drain.gone {
 					fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应空闲超时"}}`)
 					if fl != nil {
 						touchSSEWriteDeadline(c)
@@ -853,21 +864,18 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 					}
 				}
 			}
-		case <-c.Request.Context().Done():
-			if !clientGone {
-				clientGone = true
-				drainDeadline = time.Now().Add(streamDrainTimeout)
-			}
+		case <-drain.Deadline():
+			// drain 截止（P1-2）：timer 到点即醒，不依赖下一次上游数据行或 idleTick。
+			break pump
+		case <-drain.Done():
+			drain.mark()
 		}
 		if lineEOF || idleTimedOut || lineTooLong {
 			break
 		}
 	}
-	// 等待读 goroutine 退出(defer resp.Body.Close 释放阻塞读)
-	select {
-	case <-readGone:
-	case <-time.After(time.Second):
-	}
+	// 停读并等读 goroutine 退出:先关 Body 解除阻塞读(S-16:drain 截止时不再白等 1s)。
+	stopReader()
 	// 未以空行收尾的尾部事件也要落地(rc3-3):少一次 flush 就可能把"已交付的
 	// 正文"判成没交付 ⇒ 整条流零落账。
 	if n, isContent := contentTracker.flush(); isContent {
@@ -875,7 +883,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 		deliveredContentBytes += n
 	}
 	// 结算:
-	//   - 上游回报的用量已在收到 usage 行时幂等回填(计费已完成);
+	//   - 上游回报的用量在流内节流回填;最后一次未落地的值在这里 flush(S-8);
 	//   - **只要有一侧缺失/为 0**(含"只回报了输入侧":pt>0 且 ct==0 —— N1,
 	//     审计 r3 第四轮)就走 fallback:由 settleStreamFallback 内部只补
 	//     completion 那一半(已上报的 pt/cache 原样带出,**绝不**被估算覆盖);
@@ -883,6 +891,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	//   - 完全没有任何**正文内容**(连接失败/空流/只回一条 error 事件) → 删除
 	//     pending(r7 r7f1-2:闸门是正文内容,不是"转发过任意一行")。
 	// 估算与回填走 settleStreamFallback(与 anthropic 流式**同一个实现**)。
+	reportedPT, reportedCT, reportedCache := usage.pt, usage.ct, usage.cache
 	if usageID > 0 && (reportedPT <= 0 || reportedCT <= 0) {
 		settleIn := streamSettlement{
 			usageID:          usageID,
@@ -900,15 +909,22 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 		if _, serr := settleStreamFallback(a.DB, settleIn); serr != nil {
 			// FIX-05 + G5b:收尾结算失败同样不能静默 —— 内容虽然已全部转发,
 			// 但客户端若还在读必须看到失败信号(不能当成"反正流结束了")。
-			if !clientGone {
+			if !drain.gone {
 				abortSettlementFailureStream(c, fl, serr, "chat stream estimated")
 			} else {
 				log.Printf("gateway: estimated settlement failed after client gone: usage=%d forwarded=%d content=%d err=%v",
 					usageID, forwardedBytes, deliveredContentBytes, serr)
 			}
 		}
+	} else if uerr := usage.flush(time.Now()); uerr != nil {
+		if !drain.gone {
+			abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
+		} else {
+			log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
+		}
 	}
 }
+
 func readLineBounded(br *bufio.Reader, max int) (string, error) {
 	var buf []byte
 	for {
@@ -925,38 +941,6 @@ func readLineBounded(br *bufio.Reader, max int) (string, error) {
 		default:
 			return string(buf), nil
 		}
-	}
-}
-
-// readLineWithIdle reads a line, failing with errStreamIdleTimeout if no
-// bytes arrive within idle. A blocked read goroutine is released by the
-// caller's deferred resp.Body.Close() once this returns.
-// 2026-08-31 性能优化:每行创建 goroutine+channel+timer 在 2000 并发长流下
-// 开销极大(400 万次分配)。缓冲 channel 复用——但 bufio 阻塞读仍需 goroutine;
-// 见 serveStream 的 readLineCh 单 goroutine 模式批量读行(原实现保留此函数
-// 供 messages 路径等使用,其行频率低)。
-// P2-8:内部走 readLineBounded,单行超过 maxStreamLineBytes 时返回
-// errStreamLineTooLong(调用方中断该流),不再无上限累积。
-func readLineWithIdle(br *bufio.Reader, idle time.Duration) (string, error) {
-	if idle <= 0 {
-		return readLineBounded(br, maxStreamLineBytes)
-	}
-	type lineRes struct {
-		line string
-		err  error
-	}
-	ch := make(chan lineRes, 1)
-	go func() {
-		l, e := readLineBounded(br, maxStreamLineBytes)
-		ch <- lineRes{l, e}
-	}()
-	timer := time.NewTimer(idle)
-	defer timer.Stop()
-	select {
-	case r := <-ch:
-		return r.line, r.err
-	case <-timer.C:
-		return "", errStreamIdleTimeout
 	}
 }
 
@@ -1257,6 +1241,12 @@ type streamContentTracker struct {
 	event          string
 	data           []byte
 	sawIncremental bool
+	// fast 是本事件首条 data: 行的定向解析结果(S-5,见 stream_fast_event.go);
+	// 事件只有这一行且是快路径形态时,flush 直接用它,不再整行解析到 any。
+	fast *fastStreamEvent
+	// lineFast = 最近一次 observe 的那一行解析出的快路径事件(否则 nil)。泵据此
+	// 跳过同一行上的 usage / 收尾 / 搜索计数解析(快路径形态上它们的结果已确定)。
+	lineFast *fastStreamEvent
 }
 
 // maxStreamEventBytes 是单个 SSE 事件的累积上限(防御上游用无限 data: 行撑内存;
@@ -1265,6 +1255,7 @@ const maxStreamEventBytes = 8 << 20
 
 // observe 喂入一行 SSE 行(或非 SSE 的整包 JSON 行)。
 func (t *streamContentTracker) observe(line string) (contentBytes int64, delivered bool) {
+	t.lineFast = nil
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return t.flush() // 空行 = 事件边界
@@ -1280,8 +1271,13 @@ func (t *streamContentTracker) observe(line string) (contentBytes int64, deliver
 		payload = strings.TrimPrefix(payload, " ")
 		if len(t.data) > 0 {
 			t.data = append(t.data, '\n') // SSE:同一事件的多条 data: 行以换行拼接
+			t.fast = nil                  // 多行事件:回落通用解析
 		}
 		t.data = append(t.data, payload...)
+		if len(t.data) == len(payload) && fastStreamEventTypeOK(t.event) {
+			t.fast = decodeFastStreamEvent(t.data)
+			t.lineFast = t.fast
+		}
 		if len(t.data) > maxStreamEventBytes {
 			// 病态事件:按"已交付"保守处理并重置(不让上游用事件累积撑内存)。
 			n := int64(len(t.data))
@@ -1312,11 +1308,17 @@ func (t *streamContentTracker) flush() (contentBytes int64, delivered bool) {
 	}
 	data := t.data
 	event := t.event
+	fast := t.fast
 	t.reset()
 	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		return 0, false
 	}
-	parse := parseStreamContentEvent(event, data, t.sawIncremental)
+	var parse streamContentParse
+	if fast != nil && fastStreamEventTypeOK(event) {
+		parse = fast.contentParse()
+	} else {
+		parse = parseStreamContentEvent(event, data, t.sawIncremental)
+	}
 	if !parse.delivered && !parse.parseable {
 		// 保守兜底(rc3-3):**解析不了**但看起来是 JSON 报文(上游截断/未知新
 		// 形态)⇒ 按"已交付"计。判据拿不准时宁可计费,也不留一条可被反复利用
@@ -1349,6 +1351,7 @@ func looksLikeJSONPayload(data []byte) (int64, bool) {
 func (t *streamContentTracker) reset() {
 	t.event = ""
 	t.data = t.data[:0]
+	t.fast = nil
 }
 
 // parseStreamContentEvent 解析一个完整 SSE 事件(或整包 JSON)的正文交付。

@@ -1,0 +1,37 @@
+{
+  "id": "2026-12-09-browser-b2-reconnect-resync",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P2-4：B-2 把心跳改成具名事件后，EventSource 重连窗口内丢失的事件不再被兜底轮询纠正——服务端 SSE 没有 id:/Last-Event-ID 回放，壳页面在“最近有事件”的旧时间戳下不再拉 /state，UI 永久停在旧状态。",
+    "en": "AUDIT-2026-12-09 P2-4: after B-2 turned the heartbeat into a named event, events lost during an EventSource reconnect were no longer corrected by the fallback poll — the server SSE has no id:/Last-Event-ID replay, so the shell page kept the old last-event timestamp and the UI stayed stale indefinitely."
+  },
+  "modules": [
+    "packages/host/browser/src/shell-pages.ts",
+    "packages/host/browser/src/index.ts",
+    "packages/host/browser/tests/shell-pages.behavior.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "模拟 SSE 断线重连且丢失一条 tab 事件：es.onopen 触发一次 refresh()，壳页面 DOM 在一个轮询周期内追平为 AFTER（修前停在 BEFORE）；只有心跳 ping 时不额外拉 /state；30 s 有事件期间零兜底轮询。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shell-pages.behavior.spec.ts tests/shell-pages.spec.ts"
+    },
+    {
+      "criterion": "B-2 的“心跳不触发状态拉取”与 `tests/shell-pages.behavior.spec.ts`、`tests/shell-ui-defects.spec.ts` 的既有用例不回退。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shell-pages.behavior.spec.ts tests/shell-ui-defects.spec.ts"
+    }
+  ],
+  "risk": "每次重连多一次 /state 拉取（事件驱动，不改变稳态零轮询的取舍）；若服务端未来支持 Last-Event-ID 回放，可把 onopen 刷新收窄为“有 gap 才拉”。",
+  "rollback": "git revert 本次改动；无数据迁移。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shell-pages.behavior.spec.ts tests/shell-pages.spec.ts",
+      "result": "2 个测试文件 53 tests passed（shell-pages.behavior 46 + shell-pages 7）。EXIT=0。"
+    },
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shell-pages.behavior.spec.ts tests/shell-ui-defects.spec.ts",
+      "result": "2 个测试文件 58 tests passed（shell-pages.behavior 46 + shell-ui-defects 12）；B-2「心跳不触发状态拉取」的既有断言不回退。EXIT=0。"
+    }
+  ]
+}

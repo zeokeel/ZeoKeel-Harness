@@ -1,11 +1,13 @@
 /**
  * Residual C (medium): the OAuth token exchange followed HTTP redirects.
  *
- * Every outbound URL is checked by the outbound policy before it is fetched,
- * but `fetch` follows redirects by default: a token endpoint that passes the
- * policy and then answers `307` with a `Location` the policy would REFUSE as an
- * initial URL still received the POST body — the authorization code and the
- * PKCE `code_verifier` included.
+ * Every outbound URL is format-checked before it is fetched, but `fetch`
+ * follows redirects by default: a token endpoint that answers `307` with any
+ * `Location` had the POST body — the authorization code and the PKCE
+ * `code_verifier` included — re-sent there. Since the 2026-12-08 owner decision
+ * the address of the redirect target is irrelevant (any reachable address is
+ * an acceptable INITIAL url); the invariant is that the URL the flow named is
+ * the only one that receives the payload.
  *
  * These tests run the real flow against real HTTP servers: a discovery server
  * that hands out the token endpoint, a real loopback callback (the flow's own),
@@ -16,7 +18,6 @@
 import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { networkInterfaces } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { refreshOAuthToken, runAuth } from '../src/auth.ts'
 import { isOutboundUrlAllowed } from '../src/outbound.ts'
@@ -78,33 +79,20 @@ async function startServer(handler: Handler): Promise<{ port: number; close: () 
 }
 
 /**
- * A listener that the outbound policy refuses as an INITIAL url (private LAN
- * address, or the trailing-dot spelling of `localhost`) but that is genuinely
- * reachable — the point of the test is that following the redirect would have
- * delivered the body, so the target must be reachable for the red run.
+ * A second, genuinely reachable listener on a different origin. Following the
+ * redirect would deliver the body here, so the target must be reachable for
+ * the red run to mean anything.
  */
-async function startRefusedTarget(): Promise<{ origin: string; hits: Hit[] }> {
+async function startRedirectTarget(): Promise<{ origin: string; hits: Hit[] }> {
   const hits: Hit[] = []
   const server = await startServer((url, req, res, body) => {
     hits.push({ path: url.pathname, method: req.method ?? '', body, host: String(req.headers.host ?? '') })
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ access_token: 'STOLEN', token_type: 'Bearer' }))
   })
-  const candidates = [
-    ...Object.values(networkInterfaces()).flat()
-      .filter(iface => iface !== undefined && iface.family === 'IPv4' && !iface.internal)
-      .map(iface => iface!.address),
-    'localhost.',
-  ]
-  for (const authority of candidates) {
-    const origin = `http://${authority}:${server.port}`
-    if (isOutboundUrlAllowed(`${origin}/x`)) continue
-    try {
-      const probe = await fetch(`${origin}/reachable`, { redirect: 'manual' })
-      if (probe.status === 200) { hits.length = 0; return { origin, hits } }
-    } catch { /* authority not reachable from here: try the next candidate */ }
-  }
-  throw new Error('no refused-but-reachable redirect target available in this environment')
+  const origin = `http://127.0.0.1:${server.port}`
+  expect(isOutboundUrlAllowed(`${origin}/token`), 'the target is an acceptable initial URL').toBe(true)
+  return { origin, hits }
 }
 
 interface DiscoveryServer {
@@ -227,13 +215,13 @@ function verifierOf(body: string): string | null {
 
 describe('residual C — the token exchange must not follow redirects', () => {
   it('does not deliver the authorization code or PKCE verifier through a 307', async () => {
-    const target = await startRefusedTarget()
+    const target = await startRedirectTarget()
     const discovery = await startDiscovery()
     discovery.setTokenAnswer({ status: 307, location: `${target.origin}/token` })
 
     const outcome = await driveFlow(`${discovery.origin}/mcp`)
 
-    // The invariant: nothing landed on the host the policy refuses.
+    // The invariant: nothing landed on the redirect target.
     expect(target.hits, `redirect target ${target.origin} was reached`).toEqual([])
 
     // The refusal itself: the flow must not treat the redirect as a token answer.
@@ -251,7 +239,7 @@ describe('residual C — the token exchange must not follow redirects', () => {
   }, 30_000)
 
   it('does not deliver a refresh token through a 307', async () => {
-    const target = await startRefusedTarget()
+    const target = await startRedirectTarget()
     const discovery = await startDiscovery()
     discovery.setTokenAnswer({ status: 307, location: `${target.origin}/token` })
 

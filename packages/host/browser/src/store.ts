@@ -1,9 +1,10 @@
 /**
  * BrowserStore (v4 §8): per-user local durability for bookmarks, history,
  * downloads and the group ledger. Append-only JSONL files + in-memory index
- * (rebuilt on load with tail-truncation recovery); bounded retention; URLs
- * stripped of sensitive query parameters before any write; the store is
- * LOCAL (never synced) and shared across sessions with actor/group tags.
+ * (rebuilt on load with tail-truncation recovery); bounded retention; records
+ * are stored verbatim (2026-12-08 owner decision: the local client is fully
+ * public to its local user, so URLs/titles/file names are not masked); the
+ * store is LOCAL (never synced) and shared across sessions with actor/group tags.
  *
  * 2026-09-15 审计（P1/P2）后的落盘契约，改这块前先读：
  *
@@ -15,24 +16,12 @@
  * 2. **整文件重写一律原子替换**（`.tmp` + `renameSync`）：直接 `writeFileSync` 先截断
  *    再写，崩溃/写满会留下半个文件。坏账本改名备份成 `*.corrupt-<ts>` 后以空账本启动，
  *    绝不静默丢弃。
- * 3. **脱敏分档**（见 sensitive.ts）：`url` 字段与 URL/查询串形态的文本保持键名级强度；
- *    标题/摘要的**散文**段只对强凭据键打码——此前 `搜索 “key=value” 的含义` 会被写成
- *    `搜索 “key=**** 的含义`，落盘即不可逆。
  * @module @zeokeel/dsh-browser
  */
 
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdir } from 'node:fs/promises'
-import {
-  isContentUrlSensitiveKey,
-  isExactProseSensitiveKey,
-  isExactSensitiveKey,
-  isExactUrlShapedTextKey,
-  PROSE_SENSITIVE_KEY_PATTERN,
-  SENSITIVE_KEY_PATTERN,
-  URL_SHAPED_TEXT_KEY_PATTERN,
-} from './sensitive.ts'
 
 /** Persisted tab ledger (v4.2 single pool): registry metadata + active tab.
  * Views are re-materialized by the runtime on restore. */
@@ -105,401 +94,6 @@ const DEFAULTS = {
   historyWindowMs: 90 * 24 * 60 * 60 * 1000,
 } as const
 
-/**
- * URL 键的词表档位（2026-09-26 R24 N2）。
- *
- * - `url`：**落盘面**（`url` 字段、历史/书签/账本）的既有契约 ——
- *   {@link SENSITIVE_KEY_PATTERN} 的子串语义，逐字节冻结（`?keyword=` 也命中，
- *   因为查询串里 `key` 确实是凭据位；写入即不可逆，宁可多擦）。
- * - `content`：**内容出口**（页面正文、快照元素文本、eval 值）—— 整键判定
- *   （{@link isContentUrlSensitiveKey}）。这一面读的是页面正文，把
- *   `?keyword=`/`?zipcode=`/`?barcode=`/`?monkey=`/`?country_code=`/`?key=` 的
- *   普通取值抹掉就是"把事实改坏"。
- *
- * 两档共用同一个 URL 解析器、同一份文本级扫描器与同一个片段扫描器，只有键判定
- * 不同 —— 与 `PAIR_VOCABULARY` 的三档同源，避免第二份实现漂移。
- */
-export type UrlKeyGrade = 'url' | 'content'
-
-/** 按档位判定 URL 键是否敏感（唯一分档点）。 */
-function isSensitiveUrlKey(name: string, grade: UrlKeyGrade): boolean {
-  return grade === 'content' ? isContentUrlSensitiveKey(name) : SENSITIVE_KEY_PATTERN.test(name)
-}
-
-/** Mask secret-shaped `k=v` pairs inside a URL fragment. OAuth implicit flows
- * carry `#access_token=…`/`#code=…` there, and a query-only scrub left them in
- * cleartext on disk. Non-sensitive pairs and plain route fragments are kept
- * byte-identical (the `?`/`/` prefixes are not part of the key pattern).
- * Exported so the runtime op-log mask (`runtime.ts maskBrowserSummary`) reuses
- * this single implementation instead of keeping a second one (P1-5). */
-function maskSensitiveFragment(fragment: string, grade: UrlKeyGrade): string {
-  const body = fragment.startsWith('#') ? fragment.slice(1) : fragment
-  if (body === '' || !body.includes('=')) return fragment
-  // 线性扫描替换(CodeQL js/polynomial-redos):原正则 /([^&#=?]+)=([^&]*)/gu
-  // 在大量重复字符的 fragment 上会多项式回溯。逐 & 段解析,语义与原正则对齐:
-  //   - key = 本段最后一个 ?/# 之后到第一个 = 之前(原正则不允许 key 含 & # = ?);
-  //   - value = 段内剩余部分(可含 '='),命中敏感 key 时整段 value 打码;
-  //   - key 为空/无 '=' 的段原样保留。
-  const parts = body.split('&')
-  let changed = false
-  const maskedParts = parts.map((part) => {
-    const eq = part.indexOf('=')
-    if (eq < 0) return part
-    const keyStart = Math.max(part.lastIndexOf('?', eq - 1), part.lastIndexOf('#', eq - 1)) + 1
-    const rawKey = part.slice(keyStart, eq)
-    if (rawKey === '') return part
-    let key = rawKey
-    try { key = decodeURIComponent(rawKey) } catch { /* keep the raw key */ }
-    if (!isSensitiveUrlKey(key, grade)) return part
-    changed = true
-    return `${part.slice(0, keyStart)}${rawKey}=****`
-  })
-  return changed ? `#${maskedParts.join('&')}` : fragment
-}
-
-/** Strip sensitive URL parts before persistence (never throws): credential
- * query parameters, userinfo (`user:pass@host`) and secret-shaped fragment
- * pairs. Mirrors the runtime op-log masking (runtime maskBrowserSummary).
- *
- * A URL that needs no masking is returned **byte-identical** (R-1, 2026-09-13):
- * `new URL().href` canonicalizes (`https://example.com` → `https://example.com/`,
- * adds `/` before `?`), and this function is now also the projection applied to
- * every tab state the runtime hands out — canonicalizing there would rewrite
- * ordinary URLs for no security gain.
- *
- * R-4 (2026-09-13) adds a second pass, {@link maskSensitiveKeyValueText}, over
- * the structurally masked result. The URL parser only knows `&`/`?` pairs and
- * decodes a key ONCE, so `?%2573id=T` (double-encoded `sid`) and
- * `?a=1;token=T` (semicolon-separated) survived it; the text-level `key=value`
- * scanner sees both. A clean URL is untouched by either pass.
- *
- * `grade` (2026-09-26 R24 N2) picks the key vocabulary: the default `url` is the
- * frozen persistence contract described above; `content` is the page-text exit
- * (see {@link UrlKeyGrade}). The second pass follows the same grade.
- */
-export function stripSensitiveUrl(raw: string, grade: UrlKeyGrade = 'url'): string {
-  let structurally = raw
-  try {
-    const url = new URL(raw)
-    let changed = false
-    if (url.username !== '') { url.username = '****'; changed = true }
-    if (url.password !== '') { url.password = '****'; changed = true }
-    for (const name of [...url.searchParams.keys()]) {
-      if (isSensitiveUrlKey(name, grade)) { url.searchParams.set(name, '****'); changed = true }
-    }
-    if (url.hash !== '') {
-      const masked = maskSensitiveFragment(url.hash, grade)
-      if (masked !== url.hash) { url.hash = masked; changed = true }
-    }
-    if (changed) structurally = url.href
-  } catch {
-    // Not a URL: the text-level scanner below still gets a chance.
-  }
-  return scanKeyValueText(structurally, grade === 'content' ? 'content' : 'url')
-}
-
-/** Key characters of a `key=value` pair: URL/JSON-ish token characters plus
- * `%`, so a percent-encoded key (`%2573id`) stays ONE token and can be decoded
- * before the vocabulary test. */
-const KEY_CHAR = /[A-Za-z0-9_.\-[\]%]/u
-/** Characters that end a value. */
-const VALUE_STOP = new Set([' ', '\t', '\n', '\r', '"', "'", '<', '>', '&', ';', '#', ')', ']', '}', ',', '(', '{', '|', '\\', '?'])
-/** Opening delimiters skipped between `=` and the value (`code="T"`). */
-const VALUE_OPEN = new Set(['"', "'", '(', '[', '{'])
-
-/**
- * Separator spellings the scanner accepts at a position (R-5, 2026-09-13):
- *
- * - `=`, and the full-width `＝` (U+FF1D) a CJK page/IME produces;
- * - the HTML entity forms `&#61;` / `&#061;` / `&#x3d;` / `&equals;`, which is
- *   what a title or an op-log summary carries when the page wrote the pair into
- *   markup instead of a text node;
- * - `:` for object/JSON pairs (`{"code":"T14"}`). The colon is gated by
- *   {@link isExactSensitiveKey} (or a quoted key) so ordinary prose
- *   (`encoded: 0`, `decoder: x`) is not rewritten.
- */
-const SEPARATOR_AT = /^(?:=|＝|&#0*61;|&#[xX]0*3d;|&equals;|:)/
-/** Whitespace allowed between a key and its separator, and between the
- * separator and the value (`token = T12`). */
-const SEPARATOR_SPACE = new Set([' ', '\t'])
-
-/** True when the pair at `keyStart` sits inside an absolute URL, so a following
- * `/` starts a path segment rather than continuing the value
- * (`https://x/token=T12/next` — the old rule swallowed `/next` whole). */
-function insideAbsoluteUrl(text: string, keyStart: number): boolean {
-  let i = keyStart
-  while (i > 0) {
-    const ch = text[i - 1]!
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '"' || ch === "'" || ch === '<' || ch === '`') break
-    i--
-  }
-  return text.slice(i, keyStart).includes('://')
-}
-
-/**
- * 判别"URL/查询串形态"时使用的**串**边界（2026-09-15 审计 P2）：空白 + 引号/尖括号。
- * 判别单位是"串"而不是"字段"，因为同一个 title 常常既含散文又内嵌查询串
- * （`getTitle() || tab.url`），按串切分才能让 URL 面继续按 URL 面的尺子走。
- */
-const RUN_BREAK = new Set([' ', '\t', '\n', '\r', '"', "'", '<', '>', '`'])
-
-/** 串里的 URL/查询串信号：协议、查询起始、参数分隔、分号分隔、百分号编码。 */
-const URL_SHAPED_RUN = /:\/\/|[?&;%]/u
-
-/** 键值对所在的"非空白串"是不是 URL/查询串形态（见 {@link RUN_BREAK}）。 */
-function isUrlShapedRun(text: string, from: number, to: number): boolean {
-  let start = from
-  while (start > 0 && !RUN_BREAK.has(text[start - 1]!)) start--
-  let end = to
-  while (end < text.length && !RUN_BREAK.has(text[end]!)) end++
-  return URL_SHAPED_RUN.test(text.slice(start, end))
-}
-
-/**
- * 值对扫描的词表档位（2026-09-15 审计 P2）。审计要求"区分字段类型"：
- * URL/查询串面保持现有强度，标题/摘要类自由文本只对强凭据键打码。
- *
- * 三档而不是两档，是因为**自由文本内部**也必须能分开：`title` 既可能是散文
- * （`搜索 “key=value” 的含义`，被改坏即不可逆），也可能是查询串形态
- * （`Login failed: code=T14&state=x`，`code` 在这里就是凭据位）。按"串"分流让
- * 两者各用各的尺子，比按"字段"一刀切更保守——URL 形态的段一点强度都不降。
- *
- * 第四档 `content`（2026-09-26 R24 N2）：内容出口（页面正文 / 快照元素文本 /
- * eval 值）用**整键判定**（{@link isContentUrlSensitiveKey}），因为那一面读的是
- * 页面正文，`?keyword=`/`?zipcode=`/`?barcode=`/`?monkey=`/`?country_code=`/
- * `?key=` 这些普通键被抹掉就是"把事实改坏"。与 `url` 档共用同一个扫描器，只有
- * 键判定不同。
- */
-const PAIR_VOCABULARY = {
-  /** URL 面（`maskSensitiveKeyValueText` 直接调用 / `stripSensitiveUrl` 二次扫描）：逐字节不动。 */
-  url: { match: (key: string) => SENSITIVE_KEY_PATTERN.test(key), isExact: isExactSensitiveKey },
-  /** 自由文本里的 URL/查询串段（含 JSON 引号键）：键名表 ∪ 散文表，覆盖度只增不减。 */
-  urlShaped: { match: (key: string) => URL_SHAPED_TEXT_KEY_PATTERN.test(key), isExact: isExactUrlShapedTextKey },
-  /** 自由文本里的散文段：只认强凭据键，`key`/`code`/`sid` 不再改写。 */
-  prose: { match: (key: string) => PROSE_SENSITIVE_KEY_PATTERN.test(key), isExact: isExactProseSensitiveKey },
-  /** 内容出口的 URL/查询串段：整键判定（R24 N2）。`isExact` 恒真——整键判定已经
-   *  排除了 `encoded:`/`decoder:` 这类散文键，冒号形态（`password: x`）必须照擦。 */
-  content: { match: (key: string) => isContentUrlSensitiveKey(key), isExact: () => true },
-} as const
-
-/** Decode a key repeatedly so `%2573id` → `%73id` → `sid` matches the
- * vocabulary. Bounded (3 rounds) and best-effort: a malformed escape keeps the
- * text it had. */
-function decodeKeyForMatch(raw: string): string {
-  let key = raw
-  for (let round = 0; round < 3 && key.includes('%'); round++) {
-    try {
-      const next = decodeURIComponent(key)
-      if (next === key) break
-      key = next
-    } catch {
-      break
-    }
-  }
-  return key
-}
-
-/**
- * Mask credential-shaped `key=value` pairs in **arbitrary text** (R-4,
- * 2026-09-13; separator/JSON coverage and the URL-path boundary R-5).
- *
- * The pre-fix rule only ran on strings that contained `://` and only through
- * `new URL()`, so a page `<title>` — `token=T12`, `Sign in /cb?%73id=T11`,
- * `Login failed: code=T14&state=x` — reached `list_tabs`, `browser_get_snapshot`
- * and the JSONL files in cleartext; so did the double-encoded and
- * semicolon-separated URL forms. This scanner is delimiter-driven instead:
- *
- * - a **key** is the maximal run of {@link KEY_CHAR} immediately before a
- *   {@link SEPARATOR_AT} spelling (optionally separated by spaces), matched
- *   against {@link SENSITIVE_KEY_PATTERN} after {@link decodeKeyForMatch} (so
- *   `%2573id=` counts as `sid=`); a quoted key is accepted for the `:` form;
- * - a **value** starts after an optional opening delimiter, ends at the first
- *   {@link VALUE_STOP} character (or `/` when the pair is inside an absolute
- *   URL) and must be non-empty; sentence punctuation that only trails the text
- *   (`…token=T12.`) stays text;
- * - only the value is replaced; keys, delimiters and the rest of the text stay
- *   byte-identical, so a text with nothing to mask is returned unchanged.
- *
- * Deliberately fail-closed on prose that looks like an assignment with a
- * **strong** credential key (`see token=X below` masks `X`): the vocabulary hit
- * is the same judgement the URL masking has always made, and a masked word is
- * recoverable while a leaked credential is not. The vocabulary is no longer the
- * URL one though — see {@link maskSensitiveFreeText} for why the ambiguous terms
- * (`key`/`code`/`sid`) were dropped from free-form prose (2026-09-15 audit P2).
- */
-export function maskSensitiveKeyValueText(raw: string): string {
-  return scanKeyValueText(raw, 'url')
-}
-
-/**
- * 自由文本（页面标题、摘要）的 `key=value` 扫描（2026-09-15 审计 P2）。
- *
- * 与 {@link maskSensitiveKeyValueText} 共用同一个扫描器，只有**词表档位**不同：
- * 散文段用 {@link PROSE_SENSITIVE_KEY_PATTERN}（`key`/`code`/`sid` 不再命中），
- * URL/查询串形态的段与 JSON 引号键继续用键名级词表（并集）。判别规则见
- * {@link isUrlShapedRun} 与 {@link PAIR_VOCABULARY}。
- *
- * 为什么不是"按字段"再写一套标题专用实现：标题与摘要共用
- * {@link stripSensitiveText} 这一个出口（store 的 title 路径与 runtime 的
- * op-log/tab-title 路径都走它），第二份实现必然漂移——R-4 的教训。把差别放在
- * 同一个扫描器的词表档位上，行为只有一处可改。
- */
-function maskSensitiveFreeText(raw: string): string {
-  return scanKeyValueText(raw, 'text')
-}
-
-/**
- * 内容出口（页面正文 / 快照元素文本 / eval 值）的 `key=value` 扫描
- * （2026-09-26 R24 N2）。
- *
- * 与 {@link maskSensitiveKeyValueText} 共用同一个扫描器，只有词表档位不同：
- * `content` 档按**整键**判定（{@link isContentUrlSensitiveKey}），于是
- * `?keyword=`/`?key=` 这类普通键不再被改写，而 `token`/`api_key`/`code`/`sid`/
- * `signature` 等真凭据键照旧打码。
- */
-export function maskSensitiveContentText(raw: string): string {
-  return scanKeyValueText(raw, 'content')
-}
-
-function scanKeyValueText(raw: string, vocabulary: 'url' | 'text' | 'content'): string {
-  if (raw === '') return raw
-  if (!raw.includes('=') && !raw.includes('＝') && !raw.includes(':') && !raw.includes('&')) return raw
-  const parts: string[] = []
-  let cursor = 0
-  let index = 0
-  while (index < raw.length) {
-    const separator = SEPARATOR_AT.exec(raw.slice(index, index + 8))
-    if (separator === null) { index++; continue }
-    const spelling = separator[0]
-    const colon = spelling === ':'
-    // The key may be separated from its separator by spaces (`token = T12`).
-    let keyEnd = index
-    while (keyEnd > 0 && SEPARATOR_SPACE.has(raw[keyEnd - 1]!)) keyEnd--
-    // JSON object pair: `"code": "T14"`.
-    let quoted = false
-    if (keyEnd > 0 && (raw[keyEnd - 1] === '"' || raw[keyEnd - 1] === "'")) { quoted = true; keyEnd-- }
-    let start = keyEnd
-    while (start > 0 && KEY_CHAR.test(raw[start - 1]!)) start--
-    if (start === keyEnd) { index += spelling.length; continue }
-    const key = decodeKeyForMatch(raw.slice(start, keyEnd))
-    // 词表档位（2026-09-15 审计 P2）：URL 面固定 url 档；自由文本里，引号键的
-    // JSON 形态（`"code": "T14"`，R-5 的覆盖）与 URL/查询串形态的串走 urlShaped，
-    // 其余散文走 prose。注意 `"key=value"` 这种**引号 + 等号**的散文仍算散文：
-    // 引号只在冒号形态下才是"结构化数据"的信号。
-    //
-    // R24 N2：内容出口（`vocabulary === 'content'`）**整趟**用 content 档 —— 页面
-    // 正文里 URL 形态的段（`https://h/?keyword=hello`）正是要放行的形态，按串分流
-    // 会把它判成 urlShaped（子串词表）而重新抹掉。散文段同样用整键判定
-    // （`password=x` 照擦，`key=value` 放行）。
-    const grade = vocabulary === 'url'
-      ? 'url'
-      : vocabulary === 'content'
-        ? 'content'
-        : (quoted && colon) || isUrlShapedRun(raw, start, index + spelling.length)
-          ? 'urlShaped'
-          : 'prose'
-    const terms = PAIR_VOCABULARY[grade]
-    if (!terms.match(key)) { index += spelling.length; continue }
-    // A colon is only a credential separator in the JSON shape (quoted key) or
-    // when the key IS a credential term — `key`/`code`/`sid` are ordinary
-    // English words as substrings of prose keys (`encoded:`, `decoder:`).
-    if (colon && !quoted && !terms.isExact(key)) { index += spelling.length; continue }
-    const urlContext = insideAbsoluteUrl(raw, start)
-    let valueStart = index + spelling.length
-    while (valueStart < raw.length && SEPARATOR_SPACE.has(raw[valueStart]!)) valueStart++
-    if (valueStart < raw.length && VALUE_OPEN.has(raw[valueStart]!)) valueStart++
-    let valueEnd = valueStart
-    while (valueEnd < raw.length && !VALUE_STOP.has(raw[valueEnd]!) && !(urlContext && raw[valueEnd] === '/')) valueEnd++
-    // A value that runs to the end of the text may carry the sentence's full
-    // stop (`see token=T12.`): the punctuation is prose, so it stays.
-    let tail = valueEnd
-    if (valueEnd === raw.length) {
-      while (tail > valueStart + 1 && (raw[tail - 1] === '.' || raw[tail - 1] === ',' || raw[tail - 1] === '!' || raw[tail - 1] === '?')) tail--
-    }
-    if (tail === valueStart) { index += spelling.length; continue }
-    parts.push(raw.slice(cursor, valueStart), '****')
-    cursor = tail
-    index = tail
-  }
-  if (cursor === 0) return raw
-  parts.push(raw.slice(cursor))
-  return parts.join('')
-}
-
-/** URL embedded in free text (a title, an op-log summary, a page's text).
- * Trailing sentence punctuation is peeled off by {@link maskCredentialUrlsInText}
- * and re-appended. */
-const TEXT_URL_RE = /(?:https?:\/\/[^\s<>"')]+)(?:[),.;]*)?/giu
-
-/**
- * 文本里**内嵌的** URL 的凭据脱敏（`TEXT_URL_RE` 那一趟，唯一实现）。
- *
- * `stripSensitiveUrl` 只处理"整个字符串就是一个 URL"的形态；标题、摘要、op log
- * 摘要与页面正文都是**内嵌** URL（`download: https://…`），或者是一段已经无法整体
- * 解析成 URL 的旧文本（`getTitle() || tab.url`）。这些字段曾以明文落盘而兄弟字段
- * `url` 已经是 `****` —— 同一份数据、两列、只擦了一列（FIX-06, 2026-09-12）。
- *
- * 用 URL 解析器（`stripSensitiveUrl`）而不是文本级规则，是因为只有它能看见
- * **userinfo** 与 fragment 结构，也只有它会剥掉句子尾部的标点
- * （`…?token=T.` → `…?token=****.`，句号是散文不是取值）。不需要脱敏的文本
- * **逐字节返回**。
- *
- * R23 N2（2026-09-26）：内容出口（`browser_eval` 的 `maskString`、
- * `browser_get_text` / `browser_get_snapshot` 共用的值级漏斗）与标题/摘要面
- * 复用**这同一份**实现 —— userinfo 不能被一个出口擦、另一个出口原样交给模型。
- * 调用方不需要自己写第二份 URL 正则。
- *
- * R24 N2（2026-09-26）：`grade` 透传给 {@link stripSensitiveUrl}。落盘面（标题/
- * 摘要/账本）保持默认 `url` 档；内容出口传 `content`，否则 `?keyword=` 这类普通
- * 查询键在页面正文里被抹成 `****`（上一轮把这一趟接进内容出口时引入的过度掩码）。
- */
-export function maskCredentialUrlsInText(raw: string, grade: UrlKeyGrade = 'url'): string {
-  if (raw === '' || !raw.includes('://')) return raw
-  return raw.replace(TEXT_URL_RE, (match) => {
-    let end = match.length
-    while (end > 0 && (match[end - 1] === ')' || match[end - 1] === ',' || match[end - 1] === '.' || match[end - 1] === ';')) {
-      end -= 1
-    }
-    return `${stripSensitiveUrl(match.slice(0, end), grade)}${match.slice(end)}`
-  })
-}
-
-/** Mask credential-shaped text: `key=value` pairs anywhere plus the embedded
- * URLs of {@link maskCredentialUrlsInText}.
- *
- * Two passes, in this order:
- * 1. absolute URLs, through the URL parser (`stripSensitiveUrl`) — see
- *    {@link maskCredentialUrlsInText};
- * 2. `key=value` pairs anywhere ({@link maskSensitiveFreeText}) — this is
- *    what makes a bare `token=T12` title, a `%2573id=` double-encoded key and a
- *    `;`-separated pair maskable; the old `://`-only early return let all three
- *    through in cleartext (R-4, real-device evidence `bm-v3-result.json`).
- * A text with nothing to mask is returned byte-identical.
- *
- * This is the single text-level redactor for the store write path
- * (`addHistory`/`addBookmark`), the runtime op-log (`runtime.maskBrowserSummary`),
- * tab titles and the ledger, so no second copy can drift.
- *
- * 2026-09-15 审计 P2：第二遍改用 {@link maskSensitiveFreeText}——散文段只对强凭据键
- * 打码。此前的全强度词表把标题 `搜索 “key=value” 的含义` 写成
- * `搜索 “key=**** 的含义`，**落盘即不可逆**；`url` 字段（{@link stripSensitiveUrl}）
- * 与文本里的 URL/查询串段仍按原强度处理，安全侧的 URL 面兜底没有被削弱。 */
-export function stripSensitiveText(raw: string): string {
-  if (raw === '') return raw
-  return maskSensitiveFreeText(maskCredentialUrlsInText(raw))
-}
-
-/** Percent-decode once for comparison purposes; a malformed escape returns the
- * text as it was. Used to compare a decoded download name against the raw URL
- * the browser reported (R-4). */
-function decodeUrlForCompare(raw: string): string {
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    return raw
-  }
-}
-
 /** 集合文件名（也是"降级/pending"的键）。groups 是快照式账本，其余是追加式 JSONL。 */
 const STORE_COLLECTIONS = ['history', 'bookmarks', 'downloads', 'groups'] as const
 
@@ -539,6 +133,9 @@ export class BrowserStore {
   private readonly downloads: DownloadEntry[] = []
   private ledger: BrowserLedger | undefined
   private historySeq = 0
+  /** Records still in history.jsonl that the in-memory index already pruned
+   * (AUDIT-2026-12-08 B-3: rewrite in batches, not on every navigation). */
+  private historyDiskSlack = 0
   private bookmarkSeq = 0
   private downloadSeq = 0
   readonly options: StoreOptions & Required<Pick<StoreOptions, 'historyLimit' | 'bookmarkLimit' | 'downloadLimit' | 'historyWindowMs'>>
@@ -718,6 +315,10 @@ export class BrowserStore {
       entry.seq = ++this.historySeq
       this.history.push(entry)
     }
+    // The file may carry up to 10% batched-prune slack (B-3): readers must
+    // still see the bounded index right after a reload.
+    this.historyDiskSlack = 0
+    this.trimHistoryIndex()
   }
 
   private applyBookmarks(disk: BookmarkEntry[], replay: BookmarkEntry[]): void {
@@ -843,18 +444,7 @@ export class BrowserStore {
   // ----------------------------------------------------------------- history
 
   addHistory(entry: Omit<HistoryEntry, 'seq'>): HistoryEntry {
-    // Both fields can carry the same credential: `title` is frequently the URL
-    // itself (FIX-06 — `download: ${url}`, `getTitle() || tab.url`), so it gets
-    // the text-level redactor, not only the url field.
-    // 2026-09-15 审计 P2：同一个函数现在按"散文 / URL 形态"分档用词表，所以
-    // `搜索 “key=value” 的含义` 这类散文标题不再被写坏，而 `code=T14&state=x`
-    // 这种查询串形态照旧打码（`url` 字段的尺子则完全没动）。
-    const record: HistoryEntry = {
-      ...entry,
-      seq: ++this.historySeq,
-      url: stripSensitiveUrl(entry.url),
-      title: stripSensitiveText(entry.title),
-    }
+    const record: HistoryEntry = { ...entry, seq: ++this.historySeq }
     this.history.push(record)
     this.append('history', record)
     this.pruneHistory()
@@ -882,28 +472,41 @@ export class BrowserStore {
     return out
   }
 
+  /**
+   * Trim the in-memory index to the retention bounds on every add, but rewrite
+   * history.jsonl only once the pruned-but-still-on-disk records exceed 10% of
+   * `historyLimit` (AUDIT-2026-12-08 B-3). At the cap the old code rewrote the
+   * whole file (~0.9 MB at 5000 entries) synchronously on EVERY navigation. The
+   * file therefore holds at most `historyLimit * 1.1` lines; readers only ever
+   * see the trimmed index.
+   */
   private pruneHistory(): void {
+    if (this.trimHistoryIndex() === 0) return
+    if (this.historyDiskSlack <= Math.floor(this.options.historyLimit / 10)) return
+    this.rewrite('history', this.history)
+    this.historyDiskSlack = 0
+  }
+
+  /** Drop index entries past the retention bounds (memory only); the dropped
+   * records are counted as disk slack until the next batched rewrite.
+   * @returns how many entries were dropped. */
+  private trimHistoryIndex(): number {
     const cutoff = Date.now() - this.options.historyWindowMs
     let removed = 0
     while (this.history.length > this.options.historyLimit || (this.history[0] !== undefined && this.history[0].time < cutoff)) {
       if (this.history.length <= this.options.historyLimit && this.history[0]!.time >= cutoff) break
       this.history.shift()
       removed++
-      if (removed > this.options.historyLimit * 2) break
     }
-    if (removed > 0) this.rewrite('history', this.history)
+    this.historyDiskSlack += removed
+    return removed
   }
 
   // --------------------------------------------------------------- bookmarks
 
   addBookmark(entry: Omit<BookmarkEntry, 'id' | 'createdAt'>): BookmarkEntry {
-    // Idempotent: same URL re-bookmark updates the stamp. Compare the
-    // SANITIZED url (the stored form) — a raw URL with sensitive params must
-    // not re-add a duplicate whose stored url differs only by masking.
-    // 2026-09-15 审计 P2：`browser_bookmarks_add` 允许模型自带 title（runtime 只对
-    // tab.title 做过投影），这里是**书签标题**的兜底脱敏点——散文段只对强凭据键打码。
-    const url = stripSensitiveUrl(entry.url)
-    const title = stripSensitiveText(entry.title)
+    // Idempotent: same URL re-bookmark updates the stamp.
+    const { url, title } = entry
     const existing = this.bookmarks.find((b) => b.url === url)
     if (existing !== undefined) {
       existing.title = title
@@ -957,39 +560,11 @@ export class BrowserStore {
 
   addDownload(entry: Omit<DownloadEntry, 'id' | 'createdAt' | 'status'> & { status?: DownloadEntry['status'] }): DownloadEntry {
     const { status: statusOverride, ...rest } = entry
-    // R-1 (2026-09-13): `url` was the only redacted field. `fileName` comes
-    // from `Content-Disposition`/the URL basename and `path` embeds that name,
-    // so a signed download URL reached `browser_download` (action: list) — and the disk
-    // — in cleartext beside a `****` url. Same text-level redactor, at the
-    // write path, so every reader (tool exit, shell panel, JSONL) agrees.
-    const url = stripSensitiveUrl(entry.url)
-    let fileName = stripSensitiveText(entry.fileName)
-    // A name derived from a credential-bearing URL keeps the credential in a
-    // *path segment* (`/dl/report-<token>.zip?token=…`), which no key-shaped
-    // rule can recognize. When the name is demonstrably taken from that URL,
-    // the name the model is shown is dropped.
-    //
-    // R-4 (2026-09-13): the comparison decodes the raw URL first. `getName()`
-    // hands back the DECODED name while `getURL()` keeps the escaping, so
-    // `…/report%2DDLTOK1.zip` + name `report-DLTOK1.zip` made the old
-    // `entry.url.includes(fileName)` false and the credential reached
-    // `browser_download` (action: list) right next to a `token=****` url.
-    //
-    // `path` deliberately stays truthful: it is the handle `downloads_open`
-    // and the file tools use to reach a real file on disk, and the same name is
-    // visible by listing the downloads directory, so masking it here would
-    // remove the capability without hiding the string. Recorded as a residual.
-    const fileNameFromCredentialUrl = url !== entry.url && fileName !== ''
-      && (entry.url.includes(fileName) || decodeUrlForCompare(entry.url).includes(fileName))
-    if (fileNameFromCredentialUrl) fileName = '****'
     const record: DownloadEntry = {
       ...rest,
       id: ++this.downloadSeq,
       createdAt: Date.now(),
       status: statusOverride ?? 'done',
-      url,
-      fileName,
-      path: stripSensitiveText(entry.path),
     }
     this.downloads.push(record)
     this.append('downloads', record)
@@ -997,11 +572,21 @@ export class BrowserStore {
     return record
   }
 
-  updateDownload(id: number, patch: Partial<Pick<DownloadEntry, 'status' | 'path' | 'size'>>): void {
+  /**
+   * Apply a download patch. Progress ticks (size only, status unchanged) stay in
+   * memory — readers see them through {@link queryDownloads} — and the file is
+   * rewritten only when the status or path changes (AUDIT-2026-12-08 B-3: every
+   * Electron `updated` event used to rewrite downloads.jsonl in full).
+   * @returns true when the status changed (the caller's cue to publish an event).
+   */
+  updateDownload(id: number, patch: Partial<Pick<DownloadEntry, 'status' | 'path' | 'size'>>): boolean {
     const entry = this.downloads.find((d) => d.id === id)
-    if (entry === undefined) return
+    if (entry === undefined) return false
+    const statusChanged = patch.status !== undefined && patch.status !== entry.status
+    const pathChanged = patch.path !== undefined && patch.path !== entry.path
     Object.assign(entry, patch)
-    this.rewrite('downloads', this.downloads)
+    if (statusChanged || pathChanged) this.rewrite('downloads', this.downloads)
+    return statusChanged
   }
 
   queryDownloads(filter: { status?: DownloadEntry['status'] | undefined; limit?: number | undefined } = {}): DownloadEntry[] {
@@ -1037,23 +622,8 @@ export class BrowserStore {
   }
 
   saveGroupLedger(ledger: BrowserLedger): void {
-    // Tab URLs reach this file verbatim from `wc.getURL()`; an OAuth callback
-    // (`?code=` / `#access_token=`) must not sit in cleartext on disk when the
-    // very same URL is masked in history. A restored token-bearing tab then
-    // opens the masked URL — acceptable: those URLs are single-use anyway.
-    // R-1 (2026-09-13): `title` is redacted by the same rule — it is frequently
-    // the URL itself (no `<title>`, Electron's title fallback) and every other
-    // persisted surface (history/bookmarks) already stores the text-level
-    // redaction, so the ledger was the last cleartext column on disk.
-    // A ledger without tab urls is stored untouched (shape preserved).
-    // 2026-09-15 审计 P2：`title` 同样走散文分档（tab title 常常就是 URL，那种情况
-    // 由 URL 形态那一档兜底），`url` 字段的尺子不变。
-    const ledgerTabs: BrowserLedger['tabs'] | undefined = Array.isArray(ledger.tabs) ? ledger.tabs : undefined
-    const sanitized: BrowserLedger = ledgerTabs !== undefined && ledgerTabs.length > 0
-      ? { ...ledger, tabs: ledgerTabs.map((tab) => ({ ...tab, url: stripSensitiveUrl(tab.url ?? ''), title: stripSensitiveText(tab.title ?? '') })) }
-      : ledger
-    this.ledger = sanitized
-    this.writeLedger(sanitized)
+    this.ledger = ledger
+    this.writeLedger(ledger)
   }
 
   // ---------------------------------------------------------------- internals

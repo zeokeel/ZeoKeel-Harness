@@ -50,7 +50,7 @@ func TestServingFollowsDeploymentPointerAfterRollback(t *testing.T) {
 	}
 
 	// 回滚 = 生产路径（部署事务）把指针指回 v1；不删版本、不动 v2 的字节。
-	dep, changed, err := serverstore.DeployWasmRelease(t.Context(), e.db, serverstore.DeployWasmReleaseInput{
+	dep, changed, err := e.deployDirect(serverstore.DeployWasmReleaseInput{
 		AppID: appID, ReleaseID: v1.ID, Actor: "alice", ActorRole: serverstore.ActorRoleOwner,
 		Message: "回滚到 v1",
 	})
@@ -94,7 +94,7 @@ func TestServingFollowsDeploymentPointerAfterRollback(t *testing.T) {
 	}
 
 	// 反向：再部署回 v2 ⇒ 交付与版本头都回到 v2（部署指针是真源，不是一次性的特殊情形）。
-	if _, _, derr := serverstore.DeployWasmRelease(t.Context(), e.db, serverstore.DeployWasmReleaseInput{
+	if _, _, derr := e.deployDirect(serverstore.DeployWasmReleaseInput{
 		AppID: appID, ReleaseID: v2.ID, Actor: "alice", ActorRole: serverstore.ActorRoleOwner,
 		Message: "再上线 v2",
 	}); derr != nil {

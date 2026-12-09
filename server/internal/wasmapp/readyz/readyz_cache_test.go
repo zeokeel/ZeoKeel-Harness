@@ -190,3 +190,29 @@ func TestSnapshotCarriesMemoryProfile(t *testing.T) {
 		t.Fatalf("未注入 MemoryPlan 时不得伪造档位：%+v", s3)
 	}
 }
+
+// AUDIT-2026-12-08 W-10：发布闸门同样走快照缓存。修前 AllowPublish 每次调用都做真活
+// （编译缓存目录全量 walk + statfs + db.Ping），而它在限流之前执行，任意登录用户的
+// 发布/预检请求都能放大这笔开销。判据：TTL 窗口内多次 AllowPublish 只采集一次。
+func TestAllowPublishUsesCachedSnapshot(t *testing.T) {
+	var rec countingRecorder
+	now := time.Unix(1_700_000_000, 0)
+	o := countingOpts(&rec)
+	o.Now = func() time.Time { return now }
+	c := New(o)
+	for i := 0; i < 5; i++ {
+		if err := c.AllowPublish(); err != nil {
+			t.Fatalf("第 %d 次 AllowPublish 应放行: %v", i+1, err)
+		}
+	}
+	if got := rec.pings.Load(); got != 1 {
+		t.Fatalf("TTL 窗口内 5 次 AllowPublish 做了 %d 次真活，want 1", got)
+	}
+	now = now.Add(limits.ReadyzSnapshotTTL + time.Second)
+	if err := c.AllowPublish(); err != nil {
+		t.Fatalf("过期后 AllowPublish 应放行: %v", err)
+	}
+	if got := rec.pings.Load(); got != 2 {
+		t.Fatalf("TTL 过期后必须重新采集：真活次数 = %d, want 2", got)
+	}
+}

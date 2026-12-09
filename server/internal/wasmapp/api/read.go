@@ -405,7 +405,7 @@ func (h *Handlers) appDBReadOnly(ctx context.Context, appID string) (db *sql.DB,
 // 表名先过平台自己的规则：sqlite_master 的内容是**应用可控**的（正常由 db.define 建，
 // 但文件可能被篡改），拼进 SQL 前必须校验；不合规的表被标成 skipped 而不是让整个
 // 自省失败 —— 一条脏表名不该让作者看不到其余的表。
-func listAppTables(ctx context.Context, db *sql.DB) ([]schemaTable, error) {
+func listAppTables(ctx context.Context, db sqlQueryer) ([]schemaTable, error) {
 	names, err := appTableNames(ctx, db)
 	if err != nil {
 		return nil, err
@@ -429,6 +429,53 @@ func listAppTables(ctx context.Context, db *sql.DB) ([]schemaTable, error) {
 		tables = append(tables, t)
 	}
 	return tables, nil
+}
+
+// sqlQueryer 是自省查询用到的最小读接口（*sql.DB 满足；用例可包一层计数）。
+type sqlQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// lookupAppTable 只自省**一张**表（列结构 + 行数），找不到时返回 nil 与表名清单
+// （最多 max 个，供错误提示）。
+//
+// 为什么不复用 listAppTables（AUDIT-2026-12-08 W-8）：数据浏览每翻一页都要定位目标表，
+// 修前走 listAppTables 对库内**每张表**做 PRAGMA + COUNT(*)，翻一页的代价随全库行数
+// 增长；而这一页只需要目标表的列类型与总行数。
+func lookupAppTable(ctx context.Context, db sqlQueryer, table string, max int) (*schemaTable, []string, error) {
+	names, err := appTableNames(ctx, db)
+	if err != nil {
+		return nil, nil, err
+	}
+	found := false
+	for _, n := range names {
+		if n == table {
+			found = true
+			break
+		}
+	}
+	if !found || !validateTableName(table) {
+		if len(names) > max {
+			names = names[:max]
+		}
+		return nil, names, nil
+	}
+	cols, err := tableColumns(ctx, db, table)
+	if err != nil {
+		return nil, nil, err
+	}
+	t := &schemaTable{Name: table, Columns: cols}
+	if n, cerr := tableRowCount(ctx, db, table); cerr == nil {
+		t.Rows = n
+	}
+	return t, nil, nil
+}
+
+// introspectContext 给自省面的单条语句套上与 appdb 同口径的硬超时（W-8：只读连接
+// 不经过 appdb 的语句预算，修前一条慢 COUNT 可以无界占住请求）。
+func introspectContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, limits.SQLStatementBudget)
 }
 
 // logicalUnderDataRoot 把宿主绝对路径渲染成"数据根之下的相对路径"（对外只暴露
@@ -487,7 +534,9 @@ func validateTableName(name string) bool {
 	return true
 }
 
-func appTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
+func appTableNames(ctx context.Context, db sqlQueryer) ([]string, error) {
+	ctx, cancel := introspectContext(ctx)
+	defer cancel()
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
@@ -505,7 +554,9 @@ func appTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
 	return out, rows.Err()
 }
 
-func tableColumns(ctx context.Context, db *sql.DB, table string) ([]schemaCol, error) {
+func tableColumns(ctx context.Context, db sqlQueryer, table string) ([]schemaCol, error) {
+	ctx, cancel := introspectContext(ctx)
+	defer cancel()
 	// PRAGMA 不能用占位符；表名来自 sqlite_master 且已过 validateTableName
 	//（只含 [a-z0-9_]）⇒ 没有注入面。
 	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+quoteIdent(table)+`)`)
@@ -527,7 +578,9 @@ func tableColumns(ctx context.Context, db *sql.DB, table string) ([]schemaCol, e
 	return out, rows.Err()
 }
 
-func tableRowCount(ctx context.Context, db *sql.DB, table string) (int64, error) {
+func tableRowCount(ctx context.Context, db sqlQueryer, table string) (int64, error) {
+	ctx, cancel := introspectContext(ctx)
+	defer cancel()
 	var n int64
 	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(table)).Scan(&n)
 	return n, err
@@ -702,6 +755,19 @@ func (h *Handlers) catalog(c *gin.Context) {
 		writeErr(c, internalErr("查询版本失败", verr))
 		return
 	}
+	// 首版行（见循环里的定案）只对归属人本人、且没有生效版本的行需要：一次批量取齐
+	// （AUDIT-2026-12-08 W-7：修前每行一次 ListWasmReleases，读出该应用全部版本行）。
+	var pendingIDs []string
+	for _, a := range apps {
+		if a.CurrentReleaseID <= 0 && a.Owner != "" && a.Owner == viewer.Username {
+			pendingIDs = append(pendingIDs, a.AppID)
+		}
+	}
+	firstReleases, ferr := h.firstReleasesOf(c.Request.Context(), pendingIDs)
+	if ferr != nil {
+		writeErr(c, internalErr("查询版本失败", ferr))
+		return
+	}
 	out := make([]gin.H, 0, len(apps))
 	for _, a := range apps {
 		// 目录条件（R34 + §8 + R6-B-3，收敛后**只剩三条**）：
@@ -756,14 +822,10 @@ func (h *Handlers) catalog(c *gin.Context) {
 			if !ownedByViewer {
 				continue
 			}
-			firstRelease, err = h.firstReleaseOf(c.Request.Context(), a.AppID)
-			if err != nil {
-				writeErr(c, internalErr("查询版本失败", err))
-				return
-			}
+			firstRelease = firstReleases[a.AppID]
 			if firstRelease == nil {
 				// 占名但从未发布成功（没有版本行）/ 审核已通过但部署事务失败（瞬时异常，
-				// 重试可自愈）：都不列 —— 见 firstReleaseOf 的注释。
+				// 重试可自愈）：都不列 —— 见 firstReleasesOf 的注释。
 				continue
 			}
 		}
@@ -901,13 +963,14 @@ func (h *Handlers) catalog(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"apps": out})
 }
 
-// firstReleaseOf 返回"还没有生效版本"的归属人行所需的**最近一次**版本。
+// firstReleasesOf 批量返回"还没有生效版本"的归属人行所需的**最近一次**版本（键 = app_id）。
 //
-// 只取最近一版（`ListWasmReleases` 按 `(created_at, id)` 升序，取末元素）：全部
+// 只取每个应用最近一版（与 ListWasmReleases 同序：`(created_at, id)`，未软删）：全部
 // 版本的读面仍然是 `GET …/:app_id/releases`（R1-pm-3）；目录行只需要回答"这一行
-// 现在处于哪个状态、撤回该用哪个版本号"。
+// 现在处于哪个状态、撤回该用哪个版本号"。一条 `DISTINCT ON` 取齐，不再逐应用读全部
+// 版本行（AUDIT-2026-12-08 W-7）。serverstore 没有这条批量查询，SQL 就近放在唯一调用方。
 //
-// 返回 nil 的两种情形（目录都不列这一行，与既有口径一致）：
+// 结果里缺席的两种情形（目录都不列这一行，与既有口径一致）：
 //   - **一个版本行都没有**：占名但从未发布成功（发布失败不落行）；
 //   - **最近一版是 approved 却没有生效指针**：这是"审核通过但部署事务失败"的
 //     瞬时异常（admin.go 的 approve 路径重试会自愈，见 admin_review_repair_test）。
@@ -915,19 +978,49 @@ func (h *Handlers) catalog(c *gin.Context) {
 //
 // 其余状态（pending / rejected / withdrawn）都要列：那正是作者**唯一**能看到"我的
 // 首版卡在哪、被什么理由拒了、要不要撤回重发"的地方（U-02）。
-func (h *Handlers) firstReleaseOf(ctx context.Context, appID string) (*serverstore.WasmRelease, error) {
-	releases, err := serverstore.ListWasmReleases(ctx, h.opt.DB, appID, false)
+// pgTextArray 把字符串切片编码成 PG 数组字面量（与 serverstore.pgInt64Array 同一做法）。
+// 元素一律加双引号并转义反斜杠与双引号。
+func pgTextArray(items []string) string {
+	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, it := range items {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('"')
+		b.WriteString(esc.Replace(it))
+		b.WriteByte('"')
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+func (h *Handlers) firstReleasesOf(ctx context.Context, appIDs []string) (map[string]*serverstore.WasmRelease, error) {
+	out := make(map[string]*serverstore.WasmRelease, len(appIDs))
+	if len(appIDs) == 0 {
+		return out, nil
+	}
+	rows, err := h.opt.DB.QueryContext(ctx, `SELECT DISTINCT ON (app_id)
+			app_id, version, title, description, status, reason, config_json
+		FROM app_releases
+		WHERE kind = $1 AND app_id = ANY($2::text[]) AND deleted_at IS NULL
+		ORDER BY app_id, created_at DESC, id DESC`, serverstore.AppKindWasmApp, pgTextArray(appIDs))
 	if err != nil {
 		return nil, err
 	}
-	if len(releases) == 0 {
-		return nil, nil
+	defer rows.Close()
+	for rows.Next() {
+		var r serverstore.WasmRelease
+		if err := rows.Scan(&r.AppID, &r.Version, &r.Title, &r.Description, &r.Status, &r.Reason, &r.ConfigJSON); err != nil {
+			return nil, err
+		}
+		if r.Status == serverstore.ReleaseStatusApproved {
+			continue
+		}
+		out[r.AppID] = &r
 	}
-	latest := releases[len(releases)-1]
-	if latest.Status == serverstore.ReleaseStatusApproved {
-		return nil, nil
-	}
-	return &latest, nil
+	return out, rows.Err()
 }
 
 // ---------------------------------------------------------------------------

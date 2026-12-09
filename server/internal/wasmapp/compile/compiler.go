@@ -348,6 +348,18 @@ type uploadState struct {
 type job struct {
 	modulePath string
 	resp       chan jobResult
+	// onDone 在任务**真正结束**（编完/失败/关闭时被回绝）时由 worker 调用一次，
+	// 先于结果送达（见 CompileReleasing）。nil = 没有要跟随任务释放的占位。
+	onDone func()
+}
+
+// finish 先释放跟随任务的占位，再送达结果：调用方拿到结果后立即重试时，
+// 占位已经归还（否则会撞上"同时 1 次编译中"）。
+func (j *job) finish(r jobResult) {
+	if j.onDone != nil {
+		j.onDone()
+	}
+	j.resp <- r
 }
 
 type jobResult struct {
@@ -493,14 +505,31 @@ func New(opt Options) (*Compiler, error) {
 //   - 异常退出（被杀/OOM）⇒ COMPILE_OOM(500)，details 带 exit code/signal；
 //   - 静态校验失败 ⇒ SECTION_MALFORMED / IMPORT_* / COMPONENT_MODEL_UNSUPPORTED(422)。
 func (c *Compiler) Compile(ctx context.Context, modulePath string) (*Result, *apperr.Error) {
+	return c.CompileReleasing(ctx, modulePath, nil)
+}
+
+// CompileReleasing 与 Compile 相同，另把调用方持有的占位（"每用户同时 1 次编译"）
+// 交给任务本身：release 恰好调用一次 —— 任务没能入队时立即调用，入队后在任务真正
+// 结束时由 worker 调用（无论调用方是否还在等）。
+//
+// 为什么要这样（AUDIT-2026-12-08 W-13）：调用方（HTTP 请求）断开后 Compile 立即返回、
+// 编译仍在后台跑；修前调用方随即 defer ReleaseUpload，于是同一用户可以"断开 → 重发"
+// 叠起任意多个在跑的编译，"同时 1 次"形同虚设。
+func (c *Compiler) CompileReleasing(ctx context.Context, modulePath string, release func()) (*Result, *apperr.Error) {
 	if modulePath == "" || !filepath.IsAbs(modulePath) {
+		if release != nil {
+			release()
+		}
 		return nil, apperr.New(apperr.CodeValidation, "module_path 必须是绝对路径")
 	}
-	j := &job{modulePath: modulePath, resp: make(chan jobResult, 1)}
+	j := &job{modulePath: modulePath, resp: make(chan jobResult, 1), onDone: release}
 	select {
 	case c.jobs <- j:
 	default:
 		// 队列满：**不阻塞**（阻塞会把"上传洪水"变成"HTTP 连接洪水"）。
+		if release != nil {
+			release()
+		}
 		return nil, compileBusyError(len(c.jobs), c.opt.MaxQueue)
 	}
 	select {
@@ -720,7 +749,7 @@ func (c *Compiler) drain() {
 	for {
 		select {
 		case j := <-c.jobs:
-			j.resp <- jobResult{err: apperr.New(apperr.CodeInternal, "编译器正在关闭")}
+			j.finish(jobResult{err: apperr.New(apperr.CodeInternal, "编译器正在关闭")})
 		default:
 			return
 		}
@@ -760,7 +789,7 @@ func (c *Compiler) runJob(j *job) {
 	if _, _, rerr := c.reclaimIfDue(); rerr != nil {
 		c.logger.Printf("compile: 缓存回收失败（下次继续尝试）: %v", rerr)
 	}
-	j.resp <- jobResult{res: res, err: err}
+	j.finish(jobResult{res: res, err: err})
 }
 
 // compileOne 是单个编译的完整路径：准备子进程 → 发请求 → 判定缓存命中 → 收尾。

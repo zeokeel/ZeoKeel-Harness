@@ -3,10 +3,6 @@ package reports
 import (
 	"context"
 	"net"
-	"os"
-	"path/filepath"
-	"regexp"
-	"strings"
 	"testing"
 )
 
@@ -102,17 +98,30 @@ func TestHookBlockedCIDRsStillAllowPublicTargets(t *testing.T) {
 	}
 }
 
-// TestHookBlockedCIDRCoversConnectorBlockedNetworks:防漂移守卫 —— webhook 名单必须
-// **覆盖**连接器侧镜像表(server/internal/serverstore/connectors.go 的
-// connectorBlockedNetworks)。方向是单向的、也是安全上唯一站得住的方向:webhook
-// 目标只允许公网(回环也拒),连接器策略额外允许"回环 http"(本地开发),所以
-// 「连接器拒的 ⇒ webhook 也拒」必须成立;反向不成立(127/8、::1 只在 webhook 表里)。
+// hookConnectorEraBaseline 是 2026-12-08 之前连接器侧 Go 镜像表
+// (serverstore.connectorBlockedNetworks)的最后一版,冻结在这里作为 webhook
+// 名单的**下限**。
 //
-// 扫描面取自真实源文件(与 serverstore 侧解析 outbound.ts 的守卫同一形态):
-// 解析不到/条目数缩水一律 fail-loud,不得静默通过 —— 这条 finding 的成因正是
-// 「两张表各写一份、没人对拍」。
+// 2026-12-08 负责人决定("agent 是员工的分身"):连接器出站不再做地址分类,
+// 连接器表随之删除 —— 但那条决定只覆盖**客户端代员工发起**的连接器请求。月报
+// webhook 是**服务端自己**发起的出站请求(SSRF 面),不在该决定范围内,防护
+// 不得随连接器表一起消失。所以此前「webhook ⊇ 连接器表」的跨文件守卫改为
+// 「webhook ⊇ 冻结基线」:基线只能增不能删。
+var hookConnectorEraBaseline = []string{
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12",
+	"192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+	"203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+	"::/128", "2001::/32", "2002::/16", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64",
+	"2001:db8::/32", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+}
+
+// TestHookBlockedCIDRCoversConnectorBlockedNetworks:防退化守卫 —— webhook 名单
+// 必须**覆盖**冻结基线(见 hookConnectorEraBaseline)。webhook 目标只允许公网
+// (回环也拒),所以 127/8、::1 只在 webhook 表里,不在基线里。
 func TestHookBlockedCIDRCoversConnectorBlockedNetworks(t *testing.T) {
-	connector := hookReadConnectorBlockedNetworks(t)
+	if len(hookConnectorEraBaseline) != 24 {
+		t.Fatalf("冻结基线条数 = %d,want 24 —— 基线只能增不能删", len(hookConnectorEraBaseline))
+	}
 	hook := make(map[string]struct{}, len(blockedHookCIDRs))
 	for _, n := range blockedHookCIDRs {
 		hook[n.String()] = struct{}{}
@@ -121,45 +130,13 @@ func TestHookBlockedCIDRCoversConnectorBlockedNetworks(t *testing.T) {
 		t.Fatalf("webhook 名单解析条数 = %d,声明 = %d —— 有网段被静默丢弃(防护无声消失)",
 			len(blockedHookCIDRs), len(blockedHookCIDRList))
 	}
-	for _, c := range connector {
+	for _, c := range hookConnectorEraBaseline {
 		_, network, err := net.ParseCIDR(c)
 		if err != nil {
-			t.Fatalf("连接器侧网段 %q 解析失败: %v", c, err)
+			t.Fatalf("基线网段 %q 解析失败: %v", c, err)
 		}
 		if _, ok := hook[network.String()]; !ok {
-			t.Errorf("webhook SSRF 名单缺 %s(连接器侧 connectorBlockedNetworks 已有):"+
-				"两侧必须同族口径,否则同一个地址「连接器拒绝、月报 webhook 放行」", c)
+			t.Errorf("webhook SSRF 名单缺 %s(冻结基线已有):服务端自己发起的出站请求不得放宽", c)
 		}
 	}
-}
-
-// hookReadConnectorBlockedNetworks 从连接器侧 Go 镜像表里读出段清单。
-func hookReadConnectorBlockedNetworks(t *testing.T) []string {
-	t.Helper()
-	path := filepath.Join("..", "serverstore", "connectors.go")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("读取连接器侧镜像表失败(%s): %v —— 扫描面取不到时必须失败", path, err)
-	}
-	const marker = "connectorBlockedNetworks = []string{"
-	text := string(raw)
-	start := strings.Index(text, marker)
-	if start < 0 {
-		t.Fatalf("%s 里找不到 %q —— 表改名/搬走时本判据必须失败而不是空跑", path, marker)
-	}
-	rest := text[start+len(marker):]
-	end := strings.Index(rest, "\n\t}")
-	if end < 0 {
-		t.Fatalf("%s 的 %s 块找不到结束行", path, marker)
-	}
-	var out []string
-	for _, m := range regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(rest[:end], -1) {
-		if _, _, err := net.ParseCIDR(m[1]); err == nil {
-			out = append(out, m[1])
-		}
-	}
-	if len(out) < 20 {
-		t.Fatalf("从 %s 只解析出 %d 条网段(应 ≥20 条)—— 扫描面缩水必须失败", path, len(out))
-	}
-	return out
 }

@@ -1,0 +1,54 @@
+{
+  "id": "2026-12-08-gw-model-routing-chain",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 §2.5（M-1/P1-7、M-2、M-4、M-5）：新增 OpenAI 协议上游后客户端对话必然 404 —— 同步模型与转发对话用两套 URL 拼法（版本段非 /v1 的上游能同步、能下发、对话 404），双协议 + /v1 结尾的 base 拼出 /v1/anthropic/v1，路由缓存在删除上游与渠道同步后不失效，目录还会下发 key 解不开 / models JSON 损坏的 provider 的模型。",
+    "en": "AUDIT-2026-12-08 §2.5 (M-1/P1-7, M-2, M-4, M-5): chats against newly added OpenAI-protocol upstreams always 404'd — model sync and chat forwarding built URLs differently (non-/v1 version segments synced and listed but 404'd on chat), dual-protocol bases ending in /v1 produced /v1/anthropic/v1, the route cache was not invalidated after provider deletion or channel sync, and the catalog advertised models of providers whose key or models JSON could not be decoded."
+  },
+  "modules": [
+    "server/internal/llmgateway/upstream_url.go",
+    "server/internal/llmgateway/upstream.go",
+    "server/internal/llmgateway/models.go",
+    "server/internal/llmgateway/sync.go",
+    "server/internal/llmgateway/admin.go",
+    "server/internal/llmgateway/handlers.go",
+    "server/internal/llmgateway/handler.go",
+    "server/internal/llmgateway/completions.go",
+    "server/internal/llmgateway/embedding.go",
+    "server/internal/llmgateway/messages.go",
+    "server/internal/llmgateway/files.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "§2.5 证据表转成的表驱动用例全绿：只有域名的 base 补 /v1，带路径的 base（/v1、/api/v3、/api/paas/v4、/v1beta/openai）原样拼接；同步 /models 与 chat/embeddings/completions/responses 同根；both + /v1 结尾的 base 落到 /anthropic/v1/messages；回退到旧 upstreamURLFor 拼法后这些用例变红（已在修复前以旧拼法桩实测 5 条全红）。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/llmgateway/ -count=1 -run 'TestOpenAIEndpointURL|TestSyncAndChatShareOpenAIRoot|TestAnthropicMessagesURLTable|TestLegacyOpenAIBaseNotice|TestProviderSaveCarriesLegacyBaseNotice'"
+    },
+    {
+      "criterion": "预热路由缓存后：管理端新增模型立即请求不 404、删除上游立即 404、渠道同步新增模型立即 200（修复前 3 条全红）。需要 PG_DSN_TEST；命令里的 `postgres://…` 是占位符，执行前由调用者换成可连接的测试库 DSN（命令模板可原样粘贴）。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestNewModelRoutableImmediatelyAfterAdminCreate|TestRouteCacheInvalidated'"
+    },
+    {
+      "criterion": "ListModels 与 LoadUpstreams 按同一判据过滤：坏 key / 坏 models JSON 的 provider 不下发，无 key 的手动型上游路由与目录都可用（修复前红：目录多出 m-badjson、m-badkey）。需要 PG_DSN_TEST。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ ./internal/bootstrap/ -count=1 -run 'TestListModelsMatchesRoutableProviders|Bootstrap'"
+    }
+  ],
+  "risk": "有意的行为变化：带路径、但依赖旧的自动补 /v1 的 OpenAI 侧 base（例如反代挂在 https://proxy.example.com/openai、真实地址是 /openai/v1/chat/completions）升级后会打到 /openai/chat/completions。不静默改库：服务端启动时扫描 enabled provider，命中判据（带路径且末段不是版本段）的逐条打 `gateway: WARNING provider ...` 日志；创建/更新 provider 时同样打日志并在响应体带 base_url_notice。处理方式：把 /v1 写进 base_url。另：空 api_key 的手动型上游此前在生产里不可路由（空串解密失败）却在目录里可见，现在按无鉴权上游可路由。同步自定义 base 时 /models 也改为与对话同根（纯域名 base 变为 /v1/models）。",
+  "rollback": "git revert 本提交；无数据库迁移。已按提示补过 /v1 的 base 在回滚后仍然可用（以 /v1 结尾的 base 两种拼法结果一致）。",
+  "verification": [
+    {
+      "command": "cd server && go test ./internal/llmgateway/ -count=1 -run 'TestOpenAIEndpointURL|TestSyncAndChatShareOpenAIRoot|TestAnthropicMessagesURLTable|TestLegacyOpenAIBaseNotice|TestProviderSaveCarriesLegacyBaseNotice'",
+      "result": "5 个用例 PASS（含 12 条子表）；修复前以旧拼法桩运行 5 条全部 FAIL。"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestNewModelRoutableImmediatelyAfterAdminCreate|TestRouteCacheInvalidated'",
+      "result": "3 个用例 PASS（本机 PG，PG_DSN_TEST 指向 127.0.0.1 测试实例）；修复前 3 条全部 FAIL（新增模型 404 / 删除后仍 200 / 同步后 404）。"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ ./internal/bootstrap/ -count=1 -run 'TestListModelsMatchesRoutableProviders|Bootstrap'",
+      "result": "ok：TestListModelsMatchesRoutableProviders PASS（修复前 FAIL：ListModels = [m-badjson m-badkey m-good m-keyless]），bootstrap 包目录用例全绿；另跑 serverstore 的 R13-GH3 search_path 静态登记守卫 ok。"
+    }
+  ]
+}

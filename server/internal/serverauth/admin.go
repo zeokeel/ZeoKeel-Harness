@@ -472,7 +472,7 @@ func (a *AdminAPI) handleLoginMFA(c *gin.Context) {
 	lim := adminLoginLimiter(a.DB)
 	mfaIPKey := "mfa-ip:" + c.ClientIP()
 	if !lim.allow(mfaIPKey) {
-		_ = serverstore.AuditLog(a.DB, "mfa", "login_fail", "rate_limited ip="+c.ClientIP())
+		rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), "mfa", "login_fail", "rate_limited")
 		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "验证尝试过于频繁,请稍后再试")
 		return
 	}
@@ -489,7 +489,7 @@ func (a *AdminAPI) handleLoginMFA(c *gin.Context) {
 	}
 	mfaUserKey := "u:" + u.Username + "|mfa"
 	if !lim.allow(mfaUserKey) {
-		_ = serverstore.AuditLog(a.DB, u.Username, "login_fail", "rate_limited mfa user ip="+c.ClientIP())
+		rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), u.Username, "login_fail", "rate_limited mfa user")
 		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "验证尝试过于频繁,请稍后再试")
 		return
 	}
@@ -847,6 +847,12 @@ const maxPage = 100000
 //   - size:非法/越界(<1 或非数字)→ defaultSize;> maxSize → defaultSize
 //
 // 返回值是钳制后的页码、页大小,以及可直接交给 DAO 的 offset。
+// Paginate 是 paginate 的导出入口：其它管理面包（如 capabilities 审批队列）分页时
+// 复用同一份夹取口径，不各写一套。
+func Paginate(c *gin.Context, defaultSize, maxSize int) (page, size, offset int) {
+	return paginate(c, defaultSize, maxSize)
+}
+
 func paginate(c *gin.Context, defaultSize, maxSize int) (page, size, offset int) {
 	page, _ = strconv.Atoi(c.DefaultQuery("page", "1"))
 	size, _ = strconv.Atoi(c.DefaultQuery("size", strconv.Itoa(defaultSize)))
@@ -1224,6 +1230,13 @@ func (a *AdminAPI) usage(c *gin.Context) {
 	// 日期解析失败 → 400,而不是静默无界范围(审计2026-L7)
 	from, to, ok := usageDateRange(c)
 	if !ok {
+		return
+	}
+	// AUDIT-2026-12-08 A-7：窗口跨度上限必须与 /usage/overview、/usage/requests 同
+	// 口径。此前只有后两者接了这道闸，而本端点（只读 auditor 角色即可调用、用量
+	// 中心的 models/members/departments 页直接打它）仍接受任意 from/to ⇒ 一次请求
+	// 触发全保留期聚合。校验必须在任何聚合之前（此处还没有任何 DB 往返）。
+	if !usageWindowWithinMax(c, from, to) {
 		return
 	}
 	group := c.DefaultQuery("group", "day")

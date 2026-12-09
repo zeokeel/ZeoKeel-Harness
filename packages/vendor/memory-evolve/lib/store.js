@@ -36,7 +36,7 @@ import { spawnSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { extractEntryId, genEntryId, legacyIdFor, stripEntryId } from './sync/entryid.js'
-import { assertSafeRepoTarget, isInsideRoot, isSymlinkFreeRepoTarget, openExclusiveSafe, removeCreatedFile, resolveSafeRepoTarget, writeFileAtomicSafe } from './sync/filesets.js'
+import { appendFileSafeAt, assertSafeRepoTarget, isInsideRoot, isSymlinkFreeRepoTarget, openExclusiveSafe, removeCreatedFile, resolveSafeRepoTarget, writeFileAtomicSafe } from './sync/filesets.js'
 
 /** Entry delimiter, byte-compatible with Hermes MEMORY.md / USER.md. */
 export const ENTRY_DELIMITER = '\n§\n'
@@ -1627,6 +1627,19 @@ export class MemoryStore {
  * Append-only JSONL queue of background-review memory suggestions
  * (the "learned track" awaiting user confirmation).
  */
+/**
+ * 待审建议队列的上限（AUDIT-2026-12-08 C-9）：建议需要用户逐条审批，积压到
+ * 数百条已无人能审完；无上限时每次入队的整份读写成本随条数线性增长。超出时
+ * 淘汰最旧的条目。
+ */
+export const SUGGESTIONS_MAX = 500
+
+/** 原地裁到上限（淘汰最旧的，即数组头部）。 */
+export function capSuggestions(entries) {
+  if (entries.length > SUGGESTIONS_MAX) entries.splice(0, entries.length - SUGGESTIONS_MAX)
+  return entries
+}
+
 export class SuggestionQueue {
   /**
    * @param {string} file - the JSONL file path.
@@ -1664,11 +1677,22 @@ export class SuggestionQueue {
     if (written.ok !== true) throw symlinkRefusedError(written.refusedPath)
   }
 
-  /** Append one suggestion under the directory lock. */
+  /**
+   * Append one suggestion under the directory lock.
+   *
+   * AUDIT-2026-12-08 C-9：未到上限时只追加一行（`appendFileSafeAt`：写前落点
+   * 断言 + 按 fd 写 + 打开后复检，与 FIX-26 的写侧口径一致），不再整份重写；
+   * 只有到达上限需要淘汰最旧条目时才走一次原子重写。
+   */
   append(entry) {
     return withLock(dirname(this.file), () => {
       const entries = this.read()
+      if (entries.length < SUGGESTIONS_MAX) {
+        appendFileSafeAt(this.file, JSON.stringify(entry) + '\n', { anchorDir: this.dir })
+        return { ok: true, queued: entries.length + 1 }
+      }
       entries.push(entry)
+      capSuggestions(entries)
       this.write(entries)
       return { ok: true, queued: entries.length }
     })

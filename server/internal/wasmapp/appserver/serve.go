@@ -1,6 +1,7 @@
 package appserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -61,7 +62,14 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 		edge.WriteAppNotFound(w, r, appID, s.selfOrigin(r))
 		return
 	}
-	app, err := serverstore.GetWasmAppByHost(r.Context(), s.opt.DB, appID)
+	// 路由缓存（W-9，见 routecache.go）：命中时①②都不查库。gen 是查库前的世代号，
+	// 回填时用它判定"期间是否发生过失效"。
+	route, routeGen, routeHit := s.routes.get(appID)
+	app := route.app
+	var err error
+	if !routeHit {
+		app, err = serverstore.GetWasmAppByHost(r.Context(), s.opt.DB, appID)
+	}
 	switch {
 	case errors.Is(err, serverstore.ErrNotFound):
 		// 未登记 ⇒ 404。
@@ -118,7 +126,14 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// ⚠️ 取的是**当前部署指针**（apps.current_release_id）指向的版本，不是 max(id) approved：
 	// 回滚 = 用旧版本再部署一次，只改指针不改 id 顺序（2026-10-22 反证审计 P0）。
 	// 用 LatestApprovedWasmReleaseMeta 会让"回滚"在管理台成功、在用户侧无效。
-	rel, rerr := serverstore.CurrentWasmReleaseMeta(r.Context(), s.opt.DB, appID)
+	rel := route.rel
+	var rerr error
+	if rel == nil {
+		rel, rerr = serverstore.CurrentWasmReleaseMeta(r.Context(), s.opt.DB, appID)
+		if rerr == nil {
+			s.routes.put(appID, routeGen, app, rel)
+		}
+	}
 	switch {
 	case errors.Is(rerr, serverstore.ErrNotFound):
 		s.writeHTMLFailure(w, r, http.StatusNotFound, apperr.CodeNotFound,
@@ -146,7 +161,8 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// ===== ③ 身份（§7.1 身份契约 / §8.2）=====
 	// 身份是**注入**的（客户端已持员工会话，见 client.go）：不读任何 Cookie，
 	// 也不查应用会话表（那张表随旧模型一起删，见迁移 0073）。
-	user := s.clientFrameUser(r.Context(), clientUser, app)
+	// 帧内身份（展示名/部门要多查一次库）推迟到真正交给 wasm 之前再投影（W-9）：
+	// 准入只看"有没有身份"，静态资源与 304 用不到帧。
 
 	// ===== ④ 随包资源 + 应用配置（§4.2 / R24/R25）=====
 	// 随包资源（wasm 自定义段）**不再落盘**（2026-09-20 定案）：这里按
@@ -159,9 +175,15 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// "资源加载失败"属于平台故障，必须 fail-loud 500 —— 绝不能因为读不到配置就按匿名放行
 	// （那会把要求登录的应用意外开放）。
 	key := moduleKey{AppID: appID, Version: rel.Version, ReleaseID: rel.ID}
+	// coldFull 是本请求冷加载资源集时读到的整份制品（命中缓存则为 nil）。
+	// 同一次冷启动接着要编译模块时直接复用它（AUDIT-2026-12-08 W-6：修前编译 loader
+	// 再从 PG 读一遍 ≤32 MiB 的 archive，而且两次读都在容量为 1 的 compileSem 内串行）。
+	var coldFull *serverstore.WasmRelease
 	entry, releaseEntry, aerr := s.modules.acquireSet(r.Context(), key,
 		func(cctx context.Context) (*assets.Set, *apperr.Error) {
-			return s.loadReleaseAssets(cctx, appID, rel)
+			set, full, lerr := s.loadReleaseAssets(cctx, appID, rel)
+			coldFull = full
+			return set, lerr
 		})
 	if aerr != nil {
 		s.logf("appserver: 随包资源加载失败 app=%s release=%d: %v", appID, rel.ID, aerr)
@@ -186,7 +208,7 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	// 历史配置里的 `access=public` 在读取侧即 `login`（`RequiresLogin()` 恒真，
 	// 见 appcfg 的兼容读）：平台没有匿名面，`legacyAnonymous` 那条分支随旧子域路径
 	// 一起删除（W4 的两段时序：W1 清语义 / W4 删代码，见 §8.4）。
-	if cfg.RequiresLogin() && user == nil {
+	if cfg.RequiresLogin() && clientUser == nil {
 		// 客户端模式：没有浏览器换票这一跳，也不该让应用看到匿名身份
 		//（R25 的语义是"要求登录"，不是"尽量登录"）⇒ 结构化 401，由客户端
 		// 引导员工登录后重试。forceJSON=false：页面导航拿可读 HTML，应用内 API
@@ -226,7 +248,11 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 		s.writeBodyTooLarge(w, r, r.ContentLength)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, edge.MaxBodyBytes())
+	// 已在内存里的请求体（客户端信封解码结果，见 NewPreloadedBody）不再包 MaxBytesReader：
+	// 包了就认不出来，readRequestBody 只能再复制一份（W-5）。它的上限由 readRequestBody 判。
+	if _, preloaded := r.Body.(*preloadedBody); !preloaded {
+		r.Body = http.MaxBytesReader(w, r.Body, edge.MaxBodyBytes())
+	}
 
 	// ===== ⑦ 静态资源（§4.2 / §4.6 响应缓存）=====
 	// 命中"本版本抽取出的资源"就由宿主直接服务（缓存键 app_id + version + path）；
@@ -237,7 +263,8 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 	}
 
 	// ===== ⑧ 交给 wasm（§6.1 ⑤）=====
-	s.serveWasm(w, r, appID, rel, cfg, entry.set, user, sessionKey)
+	user := s.clientFrameUser(r.Context(), clientUser, app)
+	s.serveWasm(w, r, appID, rel, coldFull, cfg, entry.set, user, sessionKey)
 }
 
 // loadReleaseAssets 冷加载一个版本的随包资源集（读制品字节 → 抽自定义段 → 构造）。
@@ -249,27 +276,29 @@ func (s *Server) serveApp(w http.ResponseWriter, r *http.Request, appLabel strin
 // 落盘只是把同一份内容抄一份到宿主盘上，代价是"两份权威 + 两处实现 + 一条磁盘攻击面"。
 // 配置从**库内** `config_json` 注入（保留资源名 `zeokeel.app.json`，仍然永不直出），
 // 因此宿主判准入与应用 `assets.read` 读到的是同一份。
+//
+// 第二个返回值是读到的整份制品（带字节），供同一请求随后的冷编译复用（W-6）。
 func (s *Server) loadReleaseAssets(ctx context.Context, appID string,
-	rel *serverstore.WasmRelease) (*assets.Set, *apperr.Error) {
+	rel *serverstore.WasmRelease) (*assets.Set, *serverstore.WasmRelease, *apperr.Error) {
 
 	full, aerr := s.loadReleaseWasm(ctx, rel)
 	if aerr != nil {
-		return nil, aerr
+		return nil, nil, aerr
 	}
 	sections, err := wasmmod.ExtractCustomSections(full.Wasm)
 	if err != nil {
 		// 发布期已校验过模块结构；这里失败属于平台状态异常（字节被换/被截断）。
 		s.logf("appserver: 解析随包资源失败 app=%s release=%d: %v", appID, full.ID, err)
-		return nil, apperr.New(apperr.CodeInternal, "随包资源解析失败（平台故障）").
+		return nil, nil, apperr.New(apperr.CodeInternal, "随包资源解析失败（平台故障）").
 			WithCause(err).
 			WithHint("随包资源来自 wasm 的自定义段；这里解析失败说明制品字节异常，请联系平台管理员")
 	}
 	set, aerr := assets.Build(appID, strconv.FormatInt(full.ID, 10), sections, []byte(full.ConfigJSON))
 	if aerr != nil {
 		s.logf("appserver: 随包资源集构造失败 app=%s release=%d: %v", appID, full.ID, aerr)
-		return nil, aerr
+		return nil, nil, aerr
 	}
-	return set, nil
+	return set, full, nil
 }
 
 // loadAppConfig 解析 `zeokeel.app.json`（§4.2 / R25）。
@@ -334,8 +363,9 @@ func (s *Server) requestBudgets() runtime.InstanceLimits {
 	}
 }
 
+// coldFull 非 nil = 本请求刚冷加载过资源集、手里已有整份制品，编译时直接用它（W-6）。
 func (s *Server) serveWasm(w http.ResponseWriter, r *http.Request, appID string,
-	rel *serverstore.WasmRelease, cfg appcfg.Config, set *assets.Set, user *abi.User, sessionKey string) {
+	rel, coldFull *serverstore.WasmRelease, cfg appcfg.Config, set *assets.Set, user *abi.User, sessionKey string) {
 
 	// ===== 应用日志（§5.1）=====
 	// 每请求一个 logbuf（它的限额语义唯一实现在那个包），请求结束后由 flushAppLogs
@@ -389,7 +419,11 @@ func (s *Server) serveWasm(w http.ResponseWriter, r *http.Request, appID string,
 	//（P0-3）。命中时既不查 archive，也不碰 loadReleaseWasm。
 	key := moduleKey{AppID: appID, Version: rel.Version, ReleaseID: rel.ID}
 	mod, release, aerr := s.modules.acquire(ctx, key, func(cctx context.Context) (compiledResult, *apperr.Error) {
-		full, lerr := s.loadReleaseWasm(cctx, rel)
+		src := rel
+		if coldFull != nil {
+			src = coldFull // loadReleaseWasm 见到已带字节的版本对象即直接返回，不再查库
+		}
+		full, lerr := s.loadReleaseWasm(cctx, src)
 		if lerr != nil {
 			return compiledResult{}, lerr
 		}
@@ -499,9 +533,8 @@ func (s *Server) serveWasm(w http.ResponseWriter, r *http.Request, appID string,
 	// 诊断的版本维度：本次请求实际执行的版本（不是"最新版本"）。
 	metrics.Version = rel.Version
 	metrics.QueueWaitMS = ticket.EnqueuedMS
-	st := db.Stats()
-	metrics.DBRows = st.Rows
-	metrics.DBBytes = st.Bytes
+	// 本请求的计量（W-2）：不走 Stats()，那里还会 stat 两次库文件，诊断字段用不到。
+	metrics.DBRows, metrics.DBBytes = db.requestStats()
 
 	// 句柄回收判据（§11 的连接污染兜底）：请求在"可能有语句被放弃"的形态下结束
 	// （超时 / 被杀 / 宿主调用超预算）时，句柄可能已被 appdb 标脏 ⇒ 下一次 release
@@ -619,6 +652,12 @@ func readRequestBody(r *http.Request) ([]byte, *apperr.Error) {
 	if r == nil || r.Body == nil {
 		return nil, nil
 	}
+	if pb, ok := r.Body.(*preloadedBody); ok {
+		if int64(len(pb.b)) > limits.AppRequestBodyMaxBytes {
+			return nil, bodyTooLargeError(limits.AppRequestBodyMaxBytes)
+		}
+		return pb.b, nil
+	}
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -634,6 +673,23 @@ func readRequestBody(r *http.Request) ([]byte, *apperr.Error) {
 		return nil, bodyTooLargeError(limits.AppRequestBodyMaxBytes)
 	}
 	return data, nil
+}
+
+// preloadedBody 是"已经整体在内存里"的请求体（客户端信封解码结果）。
+type preloadedBody struct {
+	*bytes.Reader
+	b []byte
+}
+
+func (*preloadedBody) Close() error { return nil }
+
+// NewPreloadedBody 把已在内存里的请求体交给管线，管线直接使用这份字节而不再复制。
+//
+// 为什么要有它（AUDIT-2026-12-08 W-5）：调度器按 len(body) 记排队内存账；若管线再
+// io.ReadAll 一遍，同一请求在排队期间就有两份等长副本，记账系统性少记。调用方交出
+// b 之后不得再修改它。
+func NewPreloadedBody(b []byte) io.ReadCloser {
+	return &preloadedBody{Reader: bytes.NewReader(b), b: b}
 }
 
 func bodyTooLargeError(limit int64) *apperr.Error {

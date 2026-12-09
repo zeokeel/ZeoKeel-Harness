@@ -25,8 +25,9 @@ import (
 //  1. **放大**：`map[string]any` 往返的瞬时内存是请求体字节的数倍（实测见
 //     `TestBodyRewritePeakAmplification`），而请求体上限是 64MiB，且解析发生在限流/余额
 //     闸门**之前** —— 并发叠加时 RSS 会被单方面推高；
-//  2. **次数**：同一份体在候选 provider 循环里还会被 `applyChannelOverrides` /
-//     `applyMaxTokensDefault` / `applyStreamUsageRequest` 各自再整体往返一次。
+//  2. **次数**：同一份体在候选 provider 循环里曾被渠道 override / max_tokens 缺省 /
+//     include_usage 各自再整体往返一次（AUDIT-2026-12-08 S-10 起合并为
+//     prepareCandidateBody 的一次往返）。
 //
 // 本文件的三个不变量：
 //   - 所有"整 body map 往返"只走 `rewriteJSONObjectBody` 一个实现（放大的唯一来源）；
@@ -84,15 +85,22 @@ type gatewayLimits struct {
 	fileExpiry time.Duration
 }
 
-var gatewayLimitsCache struct {
-	mu     sync.Mutex
-	loaded bool
-	at     time.Time
-	val    gatewayLimits
-	// src 记录这份快照是从哪个 *sql.DB 读出来的：进程里可能同时存在多个库
-	// （测试逐用例建库、运维脚本可能连第二个库），不按库分键会读到别的库的值
-	// （审计 2026-09-22 R4：测试实测 db2 读到 db1 的配置）。
-	src *sql.DB
+// gatewayLimitsCache 按 *sql.DB 分键(进程里可能同时存在多个库:测试逐用例建库;
+// 审计 2026-09-22 R4 实测 db2 读到 db1 的配置)。
+//
+// S-7(AUDIT-2026-12-08):修复前持全局锁做 DB 查询 —— 缓存过期且连接池饱和时,
+// 所有网关请求在这把锁上串行。现在锁外加载、同一时刻只有一个调用方查库,过期期间
+// 其余调用方直接用旧值(refreshCache)。
+// serverstore.GetAllSettings 不接受 ctx,接请求 ctx 需要 serverstore 侧新增入口(不在本包)。
+var gatewayLimitsCache = refreshCache[gatewayLimits]{ttl: gatewayLimitsTTL}
+
+// defaultGatewayLimits 是两个可配数值的缺省值。
+func defaultGatewayLimits() gatewayLimits {
+	return gatewayLimits{
+		maxFileRefs: DefaultMaxFileRefsPerRequest,
+		budgetBytes: int64(DefaultBodyParseBudgetMB) << 20,
+		fileExpiry:  DefaultFileExpiryDays * 24 * time.Hour,
+	}
 }
 
 // gatewayLimitsFor 读两个可配数值（10s TTL 缓存）。
@@ -101,21 +109,18 @@ var gatewayLimitsCache struct {
 // 读库失败/值非法 ⇒ 回落缺省值：这两个值只影响"允许多大/多少"，回落缺省是保守方向
 // （缺省值本身就是闸门，不是"关闸门"）。
 func gatewayLimitsFor(db *sql.DB) gatewayLimits {
-	def := gatewayLimits{
-		maxFileRefs: DefaultMaxFileRefsPerRequest,
-		budgetBytes: int64(DefaultBodyParseBudgetMB) << 20,
-		fileExpiry:  DefaultFileExpiryDays * 24 * time.Hour,
-	}
 	if db == nil {
-		return def
+		return defaultGatewayLimits()
 	}
-	gatewayLimitsCache.mu.Lock()
-	defer gatewayLimitsCache.mu.Unlock()
-	if gatewayLimitsCache.loaded && gatewayLimitsCache.src == db &&
-		time.Since(gatewayLimitsCache.at) < gatewayLimitsTTL {
-		return gatewayLimitsCache.val
-	}
-	out := def
+	v, _ := gatewayLimitsCache.get(db, true, func() (gatewayLimits, error) {
+		return loadGatewayLimits(db), nil
+	})
+	return v
+}
+
+// loadGatewayLimits 查库并解析;任何失败都回落缺省(并照常缓存一个 TTL,与修复前一致)。
+func loadGatewayLimits(db *sql.DB) gatewayLimits {
+	out := defaultGatewayLimits()
 	if all, err := serverstore.GetAllSettings(db); err == nil {
 		if n, err := strconv.Atoi(strings.TrimSpace(all[SettingMaxFileRefs])); err == nil && n > 0 && n <= MaxMaxFileRefsPerRequest {
 			out.maxFileRefs = n
@@ -127,19 +132,11 @@ func gatewayLimitsFor(db *sql.DB) gatewayLimits {
 			out.fileExpiry = time.Duration(n) * 24 * time.Hour
 		}
 	}
-	gatewayLimitsCache.val = out
-	gatewayLimitsCache.at = time.Now()
-	gatewayLimitsCache.loaded = true
-	gatewayLimitsCache.src = db
 	return out
 }
 
 // InvalidateGatewayLimits 让下一次读取重新查库（管理端保存后调用；测试也用它复位）。
-func InvalidateGatewayLimits() {
-	gatewayLimitsCache.mu.Lock()
-	gatewayLimitsCache.loaded = false
-	gatewayLimitsCache.mu.Unlock()
-}
+func InvalidateGatewayLimits() { gatewayLimitsCache.invalidate() }
 
 // ParseMaxFileRefs / ParseBodyParseBudgetMB 供管理端保存前校验（返回 0/false 表示非法）。
 func ParseMaxFileRefs(v string) (int, bool) {

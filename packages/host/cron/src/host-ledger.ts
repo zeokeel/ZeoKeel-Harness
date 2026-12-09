@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { dshHome } from './dsh-home.ts'
 import { currentTimeZone, isValidCron, nextRunAtMs } from './cron.ts'
 import {
-  createJob, jobIsRunning, jobVisibleTo, normalizeOwner, settleExecution, startExecution, updateJob,
+  createJob, jobIsRunning, jobVisibleTo, normalizeOwner, promptFieldsOf, settleExecution, startExecution, updateJob,
   rollNextRunWithGaps, type ExecutionRecord, type JobRecord, type NextRunRoll,
 } from './jobs.ts'
 import { CRON_SCHEMA_VERSION, type CronAction, type CronSchedulerSnapshot, type SkippedOccurrence } from './protocol.ts'
@@ -220,6 +220,38 @@ function wallClockOf(at: number, timeZone: string): string {
 
 function cloneJobs(jobs: readonly JobRecord[]): JobRecord[] {
   return JSON.parse(JSON.stringify(jobs)) as JobRecord[]
+}
+
+/**
+ * Rollback copy for {@link HostCronLedger.mutate} (AUDIT-2026-12-08 C-2).
+ *
+ * The previous JSON round-trip deep-cloned every job, every execution row and
+ * every prompt on each write (≈100 ms for a 20 MB ledger, on the Host main
+ * thread). Mutators only ever reassign fields of a job record, replace whole
+ * elements of `executions`, or replace whole records in `jobs` — they never
+ * edit an execution row, an action or a skip record in place — so a copy of
+ * each job's own fields plus its `executions` array (references only) restores
+ * the exact pre-mutation state. A mutator that starts editing nested objects in
+ * place must switch back to a deep copy.
+ */
+function backupJobs(jobs: readonly JobRecord[]): JobRecord[] {
+  return jobs.map(job => ({ ...job, executions: [...job.executions] }))
+}
+
+/**
+ * Drop the full prompt copy a pre-C-2 execution row carried, keeping its
+ * digest + excerpt (AUDIT-2026-12-08 C-2). Returns the same record when there
+ * is nothing to compact, so the loader can tell whether a flush is pending.
+ */
+function compactExecutionPrompts(job: JobRecord): JobRecord {
+  if (!job.executions.some(execution => typeof (execution as { prompt?: unknown }).prompt === 'string')) return job
+  return {
+    ...job,
+    executions: job.executions.map((execution) => {
+      const { prompt, ...rest } = execution as ExecutionRecord & { prompt?: unknown }
+      return typeof prompt === 'string' ? { ...rest, ...promptFieldsOf(prompt) } : execution
+    }),
+  }
 }
 
 function fingerprintOf(requestId: string, action: CronAction): string {
@@ -537,8 +569,8 @@ export class HostCronLedger {
       // (trim + lower-case) form. Reads already match normalised keys, so this
       // is pure convergence — the next successful write persists it, and
       // skipping it would lose nothing.
-      const normalized = jobs.map(normalizeJobOwner)
-      // `normalizeJobOwner` returns the very same record when nothing changed.
+      const normalized = jobs.map(job => compactExecutionPrompts(normalizeJobOwner(job)))
+      // Both normalizers return the very same record when nothing changed.
       if (normalized.some((job, index) => job !== jobs[index])) pendingFlush = true
       jobs = normalized
       const state: LedgerState = {
@@ -817,7 +849,7 @@ export class HostCronLedger {
     this.assertWritable()
     const before: LedgerState = {
       revision: this.current.revision,
-      jobs: cloneJobs(this.current.jobs),
+      jobs: backupJobs(this.current.jobs),
       scheduler: { ...this.current.scheduler },
     }
     if (!mutator(this.current)) return
@@ -1034,8 +1066,26 @@ export class HostCronLedger {
     return { from, to: zone, rescheduled }
   }
 
-  /** Scheduler-owned: record a tick time (persisted, revision-bumped). */
+  /**
+   * Scheduler-owned: patch the scheduler block.
+   *
+   * `lastTickAt` alone is memory-only (AUDIT-2026-12-08 C-2 / O-2): the tick
+   * used to rewrite + fsync the whole ledger and bump the revision every 30 s
+   * (0.7–3.5 GB of writes a day, an SSE frame and two `/state` pulls per tick)
+   * for a value nothing reads back — the scheduler keeps its own in-memory
+   * tick for gap detection, and a restart is a recovery tick regardless. The
+   * value still rides along with the next real write. Writability is checked
+   * first so a sealed/read-only ledger keeps refusing loudly.
+   */
   setScheduler(patch: Omit<Partial<CronSchedulerSnapshot>, 'error'> & { error?: string | undefined }): void {
+    this.assertWritable()
+    const { lastTickAt, error: _error, ...durable } = patch
+    void _error
+    const touchesError = 'error' in patch && (patch.error !== undefined || this.current.scheduler.error !== undefined)
+    if (Object.keys(durable).length === 0 && !touchesError) {
+      if (lastTickAt !== undefined) this.current.scheduler = { ...this.current.scheduler, lastTickAt }
+      return
+    }
     this.mutate((state) => {
       // `error: undefined` explicitly clears a previously recorded error.
       const { error, ...rest } = patch
@@ -1046,8 +1096,21 @@ export class HostCronLedger {
     })
   }
 
-  /** Scheduler-owned: settle an execution with a result. Prunes old history. */
-  settle(jobId: string, executionId: string, result: 'succeeded' | 'failed' | 'cancelled', error?: string): void {
+  /**
+   * Scheduler-owned: settle an execution with a result. Prunes old history.
+   *
+   * The launch facts (spawned session, sent prompt) land in the SAME write
+   * (AUDIT-2026-12-08 C-2): they used to be two extra full-ledger mutations per
+   * run, and the prompt was copied verbatim into the row — now only its digest
+   * and a bounded excerpt are kept.
+   */
+  settle(
+    jobId: string,
+    executionId: string,
+    result: 'succeeded' | 'failed' | 'cancelled',
+    error?: string,
+    launch: { sessionId?: string | undefined, prompt?: string | undefined } = {},
+  ): void {
     this.mutate((state) => {
       const job = state.jobs.find(candidate => candidate.id === jobId)
       if (job === undefined) {
@@ -1059,40 +1122,20 @@ export class HostCronLedger {
       }
       const index = job.executions.findIndex(execution => execution.id === executionId)
       if (index < 0) return false
-      const settled = settleExecution(job.executions[index]!, result, this.now(), error)
+      const pending = job.executions[index]!
+      // A row that already ended keeps its launch facts (the former attach*
+      // methods refused to touch a settled row as well).
+      const launched: ExecutionRecord = pending.endedAt !== undefined ? pending : {
+        ...pending,
+        ...(launch.sessionId === undefined ? {} : { sessionId: launch.sessionId }),
+        ...(launch.prompt === undefined ? {} : promptFieldsOf(launch.prompt)),
+      }
+      const settled = settleExecution(launched, result, this.now(), error)
       job.executions[index] = settled
       // 裁剪执行的旧历史(审计 2026-08-25 P2-5):只保留最近 N 条。
       if (job.executions.length > MAX_EXECUTION_HISTORY) {
         job.executions = job.executions.slice(job.executions.length - MAX_EXECUTION_HISTORY)
       }
-      return true
-    })
-  }
-
-  /** Scheduler-owned: attach the spawned session id to a pending execution. */
-  attachSession(jobId: string, executionId: string, sessionId: string): void {
-    this.mutate((state) => {
-      const job = state.jobs.find(candidate => candidate.id === jobId)
-      if (job === undefined) return false
-      const index = job.executions.findIndex(execution => execution.id === executionId)
-      if (index < 0) return false
-      const execution = job.executions[index]!
-      if (execution.endedAt !== undefined) return false
-      job.executions[index] = { ...execution, sessionId }
-      return true
-    })
-  }
-
-  /** Scheduler-owned: attach the prompt text to a pending execution. */
-  attachPrompt(jobId: string, executionId: string, prompt: string): void {
-    this.mutate((state) => {
-      const job = state.jobs.find(candidate => candidate.id === jobId)
-      if (job === undefined) return false
-      const index = job.executions.findIndex(execution => execution.id === executionId)
-      if (index < 0) return false
-      const execution = job.executions[index]!
-      if (execution.endedAt !== undefined) return false
-      job.executions[index] = { ...execution, prompt }
       return true
     })
   }

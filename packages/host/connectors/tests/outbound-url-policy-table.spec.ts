@@ -1,18 +1,18 @@
 /**
- * Audit R3 residual N4: the client-side outbound-URL verdict table.
+ * Client-side outbound-URL verdict table (audit R3 residual N4, rewritten for
+ * the 2026-12-08 owner decision).
  *
- * R3 measured 24 divergences between this policy and the Go
- * `connectorURLAllowed` mirror. Every divergence in the "Go is wider" direction
- * is a segment the CLIENT must refuse; this table pins the client's verdict for
- * all of them (plus the loopback/metadata/scheme/authority families the policy
- * exists for), so the client side can be compared against the server side case
- * by case without re-deriving it from the implementation.
+ * The decision: "the agent is the employee's avatar — whatever network the
+ * employee can reach, the agent's connectors may reach too." The table
+ * therefore pins that EVERY address class (public, private, loopback,
+ * link-local, CGNAT, unique-local, reserved, metadata names, the machine's own
+ * hostname) is accepted over http AND https, and that only format problems are
+ * refused: unparseable values, non-http(s) schemes and userinfo in the
+ * authority (kept so credentials never ride in a URL that is echoed into logs
+ * and error rows, and never become a Basic header by accident).
  *
- * The second, stronger assertion is the invariant that makes the
- * normalization-driven divergences harmless: the verdict is computed on the
- * WHATWG-parsed URL, i.e. on the exact host `fetch` will connect to. A raw
- * spelling that normalizes onto a refused host is refused, and one that
- * normalizes onto loopback is judged as loopback — never the other way round.
+ * The second assertion keeps the normalization invariant: the verdict is
+ * computed on the WHATWG-parsed URL, so a raw spelling never flips a verdict.
  */
 import { hostname } from 'node:os'
 import { describe, expect, it } from 'vitest'
@@ -27,7 +27,7 @@ interface Case {
   why: string
 }
 
-/** Loopback names/literals over http: the one non-public range that is allowed. */
+/** Loopback names/literals over http. */
 const LOOPBACK: Case[] = [
   { url: 'http://localhost/', verdict: 'allow', why: 'RFC 6761 loopback name' },
   { url: 'http://localhost:3000/mcp', verdict: 'allow', why: 'loopback name with port' },
@@ -48,7 +48,7 @@ const LOOPBACK: Case[] = [
   { url: 'http://１２７.0.0.1/mcp', verdict: 'allow', why: 'fullwidth digits normalize to 127.0.0.1' },
 ]
 
-/** Public https endpoints — the intended target of a connector. */
+/** Public https endpoints. */
 const PUBLIC: Case[] = [
   { url: 'https://example.com/mcp', verdict: 'allow', why: 'public DNS name over https' },
   { url: 'https://api.example.com/mcp', verdict: 'allow', why: 'public DNS name over https' },
@@ -58,64 +58,79 @@ const PUBLIC: Case[] = [
   { url: 'https://[::1]/mcp', verdict: 'allow', why: 'IPv6 loopback over https' },
 ]
 
-/** http towards anything that is not loopback. */
+/** Plain http to non-loopback hosts (refused before 2026-12-08). */
 const HTTP_NOT_LOOPBACK: Case[] = [
-  { url: 'http://example.com/mcp', verdict: 'deny', why: 'http only for loopback' },
-  { url: 'http://8.8.8.8/mcp', verdict: 'deny', why: 'http only for loopback' },
+  { url: 'http://example.com/mcp', verdict: 'allow', why: 'http only for loopback (allowed since 2026-12-08)' },
+  { url: 'http://8.8.8.8/mcp', verdict: 'allow', why: 'http only for loopback (allowed since 2026-12-08)' },
 ]
 
-/** Cloud metadata services, by name. */
+/** Metadata-service names: no longer special-cased (2026-12-08). */
 const METADATA: Case[] = [
-  { url: 'https://metadata.google.internal/mcp', verdict: 'deny', why: 'metadata hostname' },
-  { url: 'https://METADATA.GOOGLE.INTERNAL/mcp', verdict: 'deny', why: 'metadata hostname, uppercase' },
-  { url: 'https://metadata.google.internal./mcp', verdict: 'deny', why: 'metadata hostname with root dot' },
-  { url: 'https://METADATA.GOOGLE.INTERNAL./mcp', verdict: 'deny', why: 'uppercase + root dot' },
-  { url: 'https://metadata.goog/mcp', verdict: 'deny', why: 'metadata hostname' },
-  { url: 'https://metadata/mcp', verdict: 'deny', why: 'metadata hostname' },
-  { url: 'https://instance-data/mcp', verdict: 'deny', why: 'metadata hostname' },
-  { url: 'https://instance-data.ec2.internal/mcp', verdict: 'deny', why: 'EC2 metadata hostname' },
-  { url: 'https://ⓜetadata.google.internal/mcp', verdict: 'deny', why: 'IDN normalizes onto the metadata hostname' },
+  { url: 'https://metadata.google.internal/mcp', verdict: 'allow', why: 'metadata hostname (allowed since 2026-12-08)' },
+  { url: 'https://METADATA.GOOGLE.INTERNAL/mcp', verdict: 'allow', why: 'metadata hostname, uppercase (allowed since 2026-12-08)' },
+  { url: 'https://metadata.google.internal./mcp', verdict: 'allow', why: 'metadata hostname with root dot (allowed since 2026-12-08)' },
+  { url: 'https://METADATA.GOOGLE.INTERNAL./mcp', verdict: 'allow', why: 'uppercase + root dot (allowed since 2026-12-08)' },
+  { url: 'https://metadata.goog/mcp', verdict: 'allow', why: 'metadata hostname (allowed since 2026-12-08)' },
+  { url: 'https://metadata/mcp', verdict: 'allow', why: 'metadata hostname (allowed since 2026-12-08)' },
+  { url: 'https://instance-data/mcp', verdict: 'allow', why: 'metadata hostname (allowed since 2026-12-08)' },
+  { url: 'https://instance-data.ec2.internal/mcp', verdict: 'allow', why: 'EC2 metadata hostname (allowed since 2026-12-08)' },
+  { url: 'https://ⓜetadata.google.internal/mcp', verdict: 'allow', why: 'IDN normalizes onto the metadata hostname (allowed since 2026-12-08)' },
 ]
 
-/** The IPv4 reserve/private segments the Go mirror was wider on (R3 N4). */
+/** IPv4 private/reserved segments: reachable like any other address (2026-12-08). */
 const IPV4_RESERVED: Case[] = [
-  { url: 'https://0.0.0.0/mcp', verdict: 'deny', why: '0.0.0.0/8 unspecified' },
-  { url: 'https://0.1.2.3/mcp', verdict: 'deny', why: '0.0.0.0/8 unspecified' },
-  { url: 'https://10.0.0.1/mcp', verdict: 'deny', why: '10/8 private' },
-  { url: 'https://100.64.0.1/mcp', verdict: 'deny', why: '100.64/10 CGNAT' },
-  { url: 'https://100.127.255.255/mcp', verdict: 'deny', why: '100.64/10 CGNAT, last address' },
-  { url: 'https://169.254.169.254/mcp', verdict: 'deny', why: '169.254/16 link-local metadata' },
-  { url: 'https://172.16.0.1/mcp', verdict: 'deny', why: '172.16/12 private' },
-  { url: 'https://192.0.0.1/mcp', verdict: 'deny', why: '192.0.0.0/24 IETF protocol assignments' },
-  { url: 'https://192.0.2.1/mcp', verdict: 'deny', why: '192.0.2/24 documentation' },
-  { url: 'https://192.168.1.1/mcp', verdict: 'deny', why: '192.168/16 private' },
-  { url: 'https://198.18.0.1/mcp', verdict: 'deny', why: '198.18/15 benchmarking' },
-  { url: 'https://198.51.100.7/mcp', verdict: 'deny', why: '198.51.100/24 documentation' },
-  { url: 'https://203.0.113.5/mcp', verdict: 'deny', why: '203.0.113/24 documentation' },
-  { url: 'https://224.0.0.1/mcp', verdict: 'deny', why: '224/4 multicast' },
-  { url: 'https://239.255.255.255/mcp', verdict: 'deny', why: '224/4 multicast, last address' },
-  { url: 'https://240.0.0.1/mcp', verdict: 'deny', why: '240/4 reserved' },
-  { url: 'https://255.255.255.255/mcp', verdict: 'deny', why: '240/4 broadcast' },
+  { url: 'https://0.0.0.0/mcp', verdict: 'allow', why: '0.0.0.0/8 unspecified (allowed since 2026-12-08)' },
+  { url: 'https://0.1.2.3/mcp', verdict: 'allow', why: '0.0.0.0/8 unspecified (allowed since 2026-12-08)' },
+  { url: 'https://10.0.0.1/mcp', verdict: 'allow', why: '10/8 private (allowed since 2026-12-08)' },
+  { url: 'https://100.64.0.1/mcp', verdict: 'allow', why: '100.64/10 CGNAT (allowed since 2026-12-08)' },
+  { url: 'https://100.127.255.255/mcp', verdict: 'allow', why: '100.64/10 CGNAT, last address (allowed since 2026-12-08)' },
+  { url: 'https://169.254.169.254/mcp', verdict: 'allow', why: '169.254/16 link-local metadata (allowed since 2026-12-08)' },
+  { url: 'https://172.16.0.1/mcp', verdict: 'allow', why: '172.16/12 private (allowed since 2026-12-08)' },
+  { url: 'https://192.0.0.1/mcp', verdict: 'allow', why: '192.0.0.0/24 IETF protocol assignments (allowed since 2026-12-08)' },
+  { url: 'https://192.0.2.1/mcp', verdict: 'allow', why: '192.0.2/24 documentation (allowed since 2026-12-08)' },
+  { url: 'https://192.168.1.1/mcp', verdict: 'allow', why: '192.168/16 private (allowed since 2026-12-08)' },
+  { url: 'https://198.18.0.1/mcp', verdict: 'allow', why: '198.18/15 benchmarking (allowed since 2026-12-08)' },
+  { url: 'https://198.51.100.7/mcp', verdict: 'allow', why: '198.51.100/24 documentation (allowed since 2026-12-08)' },
+  { url: 'https://203.0.113.5/mcp', verdict: 'allow', why: '203.0.113/24 documentation (allowed since 2026-12-08)' },
+  { url: 'https://224.0.0.1/mcp', verdict: 'allow', why: '224/4 multicast (allowed since 2026-12-08)' },
+  { url: 'https://239.255.255.255/mcp', verdict: 'allow', why: '224/4 multicast, last address (allowed since 2026-12-08)' },
+  { url: 'https://240.0.0.1/mcp', verdict: 'allow', why: '240/4 reserved (allowed since 2026-12-08)' },
+  { url: 'https://255.255.255.255/mcp', verdict: 'allow', why: '240/4 broadcast (allowed since 2026-12-08)' },
 ]
 
-/** The IPv6 reserve/private segments the Go mirror was wider on (R3 N4). */
+/** IPv6 private/reserved segments; a zone id is still unparseable and refused. */
 const IPV6_RESERVED: Case[] = [
-  { url: 'https://[::]/mcp', verdict: 'deny', why: 'unspecified' },
-  { url: 'https://[64:ff9b::a9fe:a9fe]/mcp', verdict: 'deny', why: 'NAT64 64:ff9b::/96 onto metadata' },
-  { url: 'https://[64:ff9b::7f00:1]/mcp', verdict: 'deny', why: 'NAT64 64:ff9b::/96 onto loopback' },
-  { url: 'https://[100::1]/mcp', verdict: 'deny', why: '100::/64 discard-only' },
-  { url: 'https://[2001:db8::1]/mcp', verdict: 'deny', why: '2001:db8::/32 documentation' },
-  { url: 'https://[fc00::1]/mcp', verdict: 'deny', why: 'fc00::/7 unique-local' },
-  { url: 'https://[fd12:3456::1]/mcp', verdict: 'deny', why: 'fc00::/7 unique-local' },
-  { url: 'https://[fe80::1]/mcp', verdict: 'deny', why: 'fe80::/10 link-local' },
-  { url: 'https://[ff02::1]/mcp', verdict: 'deny', why: 'ff00::/8 multicast' },
-  { url: 'https://[::ffff:10.0.0.1]/mcp', verdict: 'deny', why: 'IPv4-mapped private' },
-  { url: 'https://[::ffff:169.254.169.254]/mcp', verdict: 'deny', why: 'IPv4-mapped link-local metadata' },
+  { url: 'https://[::]/mcp', verdict: 'allow', why: 'unspecified (allowed since 2026-12-08)' },
+  { url: 'https://[64:ff9b::a9fe:a9fe]/mcp', verdict: 'allow', why: 'NAT64 64:ff9b::/96 onto metadata (allowed since 2026-12-08)' },
+  { url: 'https://[64:ff9b::7f00:1]/mcp', verdict: 'allow', why: 'NAT64 64:ff9b::/96 onto loopback (allowed since 2026-12-08)' },
+  { url: 'https://[100::1]/mcp', verdict: 'allow', why: '100::/64 discard-only (allowed since 2026-12-08)' },
+  { url: 'https://[2001:db8::1]/mcp', verdict: 'allow', why: '2001:db8::/32 documentation (allowed since 2026-12-08)' },
+  { url: 'https://[fc00::1]/mcp', verdict: 'allow', why: 'fc00::/7 unique-local (allowed since 2026-12-08)' },
+  { url: 'https://[fd12:3456::1]/mcp', verdict: 'allow', why: 'fc00::/7 unique-local (allowed since 2026-12-08)' },
+  { url: 'https://[fe80::1]/mcp', verdict: 'allow', why: 'fe80::/10 link-local (allowed since 2026-12-08)' },
+  { url: 'https://[ff02::1]/mcp', verdict: 'allow', why: 'ff00::/8 multicast (allowed since 2026-12-08)' },
+  { url: 'https://[::ffff:10.0.0.1]/mcp', verdict: 'allow', why: 'IPv4-mapped private (allowed since 2026-12-08)' },
+  { url: 'https://[::ffff:169.254.169.254]/mcp', verdict: 'allow', why: 'IPv4-mapped link-local metadata (allowed since 2026-12-08)' },
   { url: 'https://[fe80::1%25eth0]/mcp', verdict: 'deny', why: 'IPv6 zone id: not parseable, refused outright' },
   { url: 'https://[fe80::1%eth0]/mcp', verdict: 'deny', why: 'IPv6 zone id (raw %): not parseable, refused outright' },
 ]
 
-/** Authority credentials and non-http schemes. */
+/**
+ * Regression set for the 2026-12-08 decision: intranet targets by IP or by a
+ * single-label name, over http or https, are accepted.
+ */
+const INTRANET: Case[] = [
+  { url: 'http://10.0.0.5/mcp', verdict: 'allow', why: 'private IPv4 over plain http' },
+  { url: 'http://127.0.0.1:8080/', verdict: 'allow', why: 'loopback with port over http' },
+  { url: 'https://192.168.1.10/', verdict: 'allow', why: 'private IPv4 over https' },
+  { url: 'http://intranet-wiki/mcp', verdict: 'allow', why: 'single-label intranet name over http' },
+  { url: 'https://intranet-wiki:8443/mcp', verdict: 'allow', why: 'single-label intranet name over https' },
+  { url: 'http://mcp.corp.example/mcp', verdict: 'allow', why: 'intranet DNS name over plain http' },
+  { url: 'http://[fd00::5]/mcp', verdict: 'allow', why: 'unique-local IPv6 over http' },
+  { url: 'http://169.254.10.20/mcp', verdict: 'allow', why: 'link-local IPv4 over http' },
+]
+
+/** Authority credentials and non-http schemes (format refusals that remain). */
 const AUTHORITY_AND_SCHEME: Case[] = [
   { url: 'https://user:pass@example.com/mcp', verdict: 'deny', why: 'credentials in the authority' },
   { url: 'https://user@example.com/mcp', verdict: 'deny', why: 'username in the authority' },
@@ -124,6 +139,11 @@ const AUTHORITY_AND_SCHEME: Case[] = [
   { url: 'javascript:alert(1)', verdict: 'deny', why: 'non-http scheme' },
   { url: 'ws://example.com/mcp', verdict: 'deny', why: 'non-http scheme' },
   { url: 'data:text/plain,hi', verdict: 'deny', why: 'non-http scheme' },
+  { url: 'ftp://x', verdict: 'deny', why: 'non-http scheme, short form' },
+  { url: 'ftp://10.0.0.5/mcp', verdict: 'deny', why: 'non-http scheme to an intranet address' },
+  { url: '::garbage::', verdict: 'deny', why: 'unparseable' },
+  { url: '', verdict: 'deny', why: 'empty' },
+  { url: 'http://user:pass@10.0.0.5/mcp', verdict: 'deny', why: 'userinfo is refused even for intranet targets' },
 ]
 
 /** Shapes the WHATWG parser rewrites; the verdict follows the parsed host. */
@@ -146,8 +166,9 @@ const CORPUS: Case[] = [
   ...PUBLIC,
   ...HTTP_NOT_LOOPBACK,
   ...METADATA,
-  { url: `https://${HOSTNAME}/mcp`, verdict: 'deny', why: 'the machine\u2019s own hostname' },
-  { url: `https://${HOSTNAME.toUpperCase()}/mcp`, verdict: 'deny', why: 'own hostname, uppercase' },
+  { url: `https://${HOSTNAME}/mcp`, verdict: 'allow', why: 'the machine\u2019s own hostname (allowed since 2026-12-08)' },
+  { url: `http://${HOSTNAME.toUpperCase()}/mcp`, verdict: 'allow', why: 'own hostname, uppercase, http (allowed since 2026-12-08)' },
+  ...INTRANET,
   ...IPV4_RESERVED,
   ...IPV6_RESERVED,
   ...AUTHORITY_AND_SCHEME,
@@ -172,24 +193,19 @@ describe('R3-N4: client outbound-URL verdict table', () => {
     },
   )
 
-  it('refuses every reserved segment the reviewer listed as GO-WIDER (N4 list)', () => {
-    const goWider = [
+  it('accepts every reserved segment the R3 N4 list used to refuse (2026-12-08 decision)', () => {
+    const formerlyRefused = [
       'https://100.64.0.1/mcp', // CGNAT 100.64/10
       'https://0.1.2.3/mcp', // 0.0.0.0/8
       'https://192.0.0.1/mcp', // 192.0.0.0/24
-      'https://192.0.2.1/mcp', // documentation
-      'https://198.51.100.1/mcp', // documentation
-      'https://203.0.113.1/mcp', // documentation
+      'http://198.51.100.1/mcp', // documentation, plain http
       'https://198.18.0.1/mcp', // benchmarking
       'https://240.0.0.1/mcp', // reserved
       'https://[64:ff9b::a9fe:a9fe]/mcp', // NAT64
-      'https://[100::1]/mcp', // discard-only
+      'http://[100::1]/mcp', // discard-only, plain http
       'https://[2001:db8::1]/mcp', // documentation
-      'https://[fe80::1%25eth0]/mcp', // zone-id link-local
     ]
-    const accepted = goWider.filter(url => isOutboundUrlAllowed(url))
-    console.log(`[N4] go-wider corpus = ${goWider.length} | accepted by the client = ${JSON.stringify(accepted)}`)
-    expect(accepted).toEqual([])
+    expect(formerlyRefused.filter(url => !isOutboundUrlAllowed(url))).toEqual([])
   })
 
   it('decides on the WHATWG-normalized URL, so no raw spelling can flip a verdict', () => {

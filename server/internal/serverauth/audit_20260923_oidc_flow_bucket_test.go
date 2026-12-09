@@ -223,8 +223,10 @@ func TestOIDCFlowCapacityRejectionsDoNotConsumeFailureBudget(t *testing.T) {
 				"SELECT COUNT(*) FROM audit_logs WHERE action = 'login_fail'").Scan(&failRows); err != nil {
 				t.Fatal(err)
 			}
-			if capacityRows != n {
-				t.Fatalf("审计里 oidc_flow_capacity 行数 = %d，want %d", capacityRows, n)
+			// A-1（AUDIT-2026-12-08）：容量拒绝审计按 (ip, 动作, 来源) 每分钟最多一条，
+			// 次数由上面的独立计数承担 —— 逐条写会让攻击者挤满审计队列。
+			if capacityRows != 1 {
+				t.Fatalf("审计里 oidc_flow_capacity 行数 = %d，want 1（每分钟节流）", capacityRows)
 			}
 			if failRows != 0 {
 				t.Fatalf("容量拒绝写进了 login_fail：%d 行，want 0", failRows)

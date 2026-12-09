@@ -187,9 +187,9 @@ func (h *Handlers) clientRequest(c *gin.Context) {
 	if !h.requireProof(c, appID, user, appProofIsIdempotent(peek.Method)) {
 		return
 	}
-	// 复原请求体供严格解码（DisallowUnknownFields）使用。
-	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
-	h.serveClientRequest(c, appID, user)
+	// 缓冲直接交给严格解码（DisallowUnknownFields），不再复原成 c.Request.Body：
+	// 那会让原始信封字节在整个排队/执行期间一直可达（AUDIT-2026-12-08 W-5）。
+	h.serveClientRequest(c, appID, user, raw)
 }
 
 // serveClientRequest 是入口的实现：校验信封 → 合成请求 → 共用管线 → 编码响应。
@@ -197,7 +197,12 @@ func (h *Handlers) clientRequest(c *gin.Context) {
 // appID 由调用方（clientRequest）传入：它已经过 validateAppIDServing，并且是 proof 绑定的
 // 输入 —— 两处各自从路由参数再解析一次会让"proof 校验用的 app_id"与"管线执行的
 // app_id"存在两套归一化路径（当前两者逐字节相同，但没有任何东西保证将来也是）。
-func (h *Handlers) serveClientRequest(c *gin.Context, appID string, user *serverstore.User) {
+//
+// 内存口径（AUDIT-2026-12-08 W-5）：调度器按"解码后的应用请求体字节"记排队内存账，
+// 修前同时持有原始信封 raw、信封里的 base64 字符串、解码结果、管线 ReadAll 的副本
+// 四份（实放约为记账的 3–4 倍）。现在解码完即丢弃 raw 与 base64 串，解码结果经
+// appserver.NewPreloadedBody 原样交给管线（管线识别后不再复制）⇒ 排队期间只剩记账的那一份。
+func (h *Handlers) serveClientRequest(c *gin.Context, appID string, user *serverstore.User, raw []byte) {
 	if h.opt.ServeClientRequest == nil {
 		writeErr(c, apperr.New(apperr.CodeInternal, "客户端访问通道未装配").
 			WithHint("平台缺少 appserver 的客户端请求处理器；请联系平台管理员"))
@@ -207,7 +212,7 @@ func (h *Handlers) serveClientRequest(c *gin.Context, appID string, user *server
 	// 请求体已在 clientRequest 里按 maxClientEnvelopeBytes 缓冲并复原（见那里的注释：
 	// 为了在 proof 校验之前窥探应用方法）；这里只做严格解码。
 	var env clientRequestEnvelope
-	dec := json.NewDecoder(c.Request.Body)
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&env); err != nil {
 		var maxErr *http.MaxBytesError
@@ -223,7 +228,7 @@ func (h *Handlers) serveClientRequest(c *gin.Context, appID string, user *server
 		return
 	}
 
-	req, aerr := h.buildClientRequest(c, appID, env)
+	req, aerr := h.buildClientRequest(c, appID, &env)
 	if aerr != nil {
 		writeErr(c, aerr)
 		return
@@ -278,7 +283,10 @@ func (h *Handlers) clientAppOrigin(appID string) string {
 // 合成请求的每个字段都只来自**被校验过的**信封内容：Host（应用 origin 的来源）、
 // 方法、路径+原始查询串、白名单头、base64 体。请求上下文沿用 gin 的请求上下文
 // （取消/超时随调用方断开而传播到 wasm 执行与 DB）。
-func (h *Handlers) buildClientRequest(c *gin.Context, appID string, env clientRequestEnvelope) (*http.Request, *apperr.Error) {
+//
+// env.Body（base64 串）解码后即清空：调用方之后不再需要它，留着就是排队期间多一份
+// 约 1.33 倍体积的常驻内存（W-5）。
+func (h *Handlers) buildClientRequest(c *gin.Context, appID string, env *clientRequestEnvelope) (*http.Request, *apperr.Error) {
 	method := strings.ToUpper(strings.TrimSpace(env.Method))
 	if _, ok := clientAllowedMethods[method]; !ok {
 		return nil, apperr.New(apperr.CodeValidation, "请求方法不受支持").
@@ -346,6 +354,7 @@ func (h *Handlers) buildClientRequest(c *gin.Context, appID string, env clientRe
 				WithHint("把大请求拆小，或用 db.* 在宿主侧分页处理")
 		}
 		body = decoded
+		env.Body = ""
 	}
 
 	req := &http.Request{
@@ -353,7 +362,7 @@ func (h *Handlers) buildClientRequest(c *gin.Context, appID string, env clientRe
 		URL:           u,
 		Host:          host,
 		Header:        headers,
-		Body:          io.NopCloser(bytes.NewReader(body)),
+		Body:          appserver.NewPreloadedBody(body),
 		ContentLength: int64(len(body)),
 		// RemoteAddr 是匿名限流（步骤⑥）的输入：如实取平台看到的对端地址，
 		// 绝不用信封里的字段（那是调用方自报的）。

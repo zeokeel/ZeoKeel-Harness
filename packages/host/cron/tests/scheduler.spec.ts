@@ -72,7 +72,8 @@ describe('HostCronScheduler', () => {
     await scheduler['tick'](false)
     expect(ledger.opened).toHaveLength(1)
     expect(executor.execute).toHaveBeenCalledTimes(1)
-    expect(ledger.settle).toHaveBeenCalledWith('job-1', ledger.opened[0]!.execution.id, 'succeeded', undefined)
+    // AUDIT-2026-12-08 C-2: launch facts ride the settling write (one mutation per run).
+    expect(ledger.settle).toHaveBeenCalledWith('job-1', ledger.opened[0]!.execution.id, 'succeeded', undefined, { sessionId: undefined, prompt: undefined })
     scheduler.dispose()
   })
 

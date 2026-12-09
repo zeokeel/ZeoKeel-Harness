@@ -1,0 +1,43 @@
+{
+  "id": "2026-12-08-wc-cron-ledger-churn",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-08 C-2 / O-2：调度器每 30s 为一个 lastTickAt 全量深拷贝 + 重写 + fsync 账本并 bump revision（每 30s 一帧 SSE + 两次 /state），每次执行 4 次全量 mutate，执行记录原样复制无上限的 prompt，50 任务 × 4 KB prompt 时账本约 20 MB、单次 mutate 约 100 ms。",
+    "en": "AUDIT-2026-12-08 C-2 / O-2: every 30 s tick deep-cloned, rewrote and fsynced the whole ledger and bumped the revision just for lastTickAt (an SSE frame plus two /state pulls each time), each run cost four full mutations, and run records copied unbounded prompts verbatim (~20 MB ledger, ~100 ms per mutation at 50 jobs x 4 KB)."
+  },
+  "modules": [
+    "packages/host/cron/src/host-ledger.ts",
+    "packages/host/cron/src/host-scheduler.ts",
+    "packages/host/cron/src/host-service.ts",
+    "packages/host/cron/src/jobs.ts",
+    "packages/host/cron/src/protocol.ts",
+    "packages/host/cron/src/client/controller.ts",
+    "packages/host/cron/src/client/CronJobTab.tsx",
+    "packages/host/cron/src/client/locales.ts",
+    "packages/host/cron/tests/audit-1208-cron-ledger-churn.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "纯 tick 不写盘/不 bump revision/不通知订阅者/不推 SSE；清错误时照常落盘；结算一次写且执行记录只有 promptDigest+promptExcerpt；旧账本完整 prompt 加载时压缩；写失败回滚精确；面板从 job 读 prompt；只差 lastTickAt 的帧不重拉、换账号（scope）重拉。回退实现后 6/8 条变红（另 2 条是不变量守卫）。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-cron vitest run tests/audit-1208-cron-ledger-churn.spec.ts"
+    },
+    {
+      "criterion": "cron 单包门禁通过（构建 + 全量测试）。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-cron"
+    }
+  ],
+  "risk": "执行记录字段从 prompt 换成 promptDigest/promptExcerpt（SSE/state 协议形状变化，面板同包同步）；旧账本的完整 prompt 副本加载时被压缩、不可恢复（任务本身的 prompt 不受影响）。lastTickAt 只在下一次真实写入时落盘，崩溃后磁盘上的值可能偏旧——它只是信息字段，调度器的间隙判断用的是内存里的值，重启本来就走恢复 tick。mutate 的回滚备份改为每个 job 的浅拷贝，前提是 mutator 不原地改嵌套对象（已在 backupJobs 注释写明，并有回滚用例）。",
+  "rollback": "回退本次 packages/host/cron 改动；旧代码读新账本时执行记录缺 prompt 字段只影响面板显示。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-cron vitest run tests/audit-1208-cron-ledger-churn.spec.ts",
+      "result": "Tests 8 passed (8)；回退 src/ 到 HEAD 后同一 spec 6 failed | 2 passed（剩下的 2 条是清错误落盘 / 写失败回滚的不变量守卫）"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-cron",
+      "result": "✓ @zeokeel/dsh-cron 45.5s（构建 + 全量 30 个测试文件）；同一轮里根守卫中唯一的失败是 check:change-intent，原因是本记录当时还没有 verification，以及别的泳道的 connectors 记录"
+    }
+  ]
+}

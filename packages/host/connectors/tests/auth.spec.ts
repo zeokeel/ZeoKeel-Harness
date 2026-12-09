@@ -150,10 +150,10 @@ describe('connector auth', () => {
    * 视 unhandled rejection 为致命、会退出整个应用）。
    */
   it('建流阶段抛出后清除超时定时器与取消监听，不产生 unhandled rejection（R3B2-1）', async () => {
-    // 0.0.0.0/8 被出站策略拒 ⇒ flowUrl 在 listen 成功之后抛，正是修复前的泄漏路径；
+    // 非 http(s) 协议被出站 URL 格式校验拒 ⇒ flowUrl 在 listen 成功之后抛，正是修复前的泄漏路径；
     // 静态 clientId 让流程不做出网注册，用例完全离线。
     const def = oauthDef()
-    def.auth = { ...def.auth!, registrationEndpoint: '', clientId: 'static-client', authorizeUrl: 'http://0.0.0.0/authorize' }
+    def.auth = { ...def.auth!, registrationEndpoint: '', clientId: 'static-client', authorizeUrl: 'ftp://auth.example/authorize' }
     const controller = new AbortController()
     const unhandled: unknown[] = []
     const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }

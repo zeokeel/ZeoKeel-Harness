@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/zeokeel/zeokeel-harness/server/internal/llmgateway/channels"
 	"github.com/zeokeel/zeokeel-harness/server/internal/serverauth"
 	"github.com/zeokeel/zeokeel-harness/server/internal/serverstore"
 )
@@ -92,30 +91,9 @@ func (a *API) handleResponses(c *gin.Context) {
 	var respSecrets []string
 	var chosenProviderID int64 // 实际命中的 provider(计费取价用,P1-6)
 	for i := range ups {
-		body := outbound
-		if ups[i].Channel != "" {
-			if ch, ok := channels.Get(ups[i].Channel); ok {
-				ov, rm := ch.RequestOverrides(req.Model)
-				if raw2, err := a.applyChannelOverrides(body, ov, rm); err == nil {
-					body = raw2
-				} else if a.rejectBusyBodyEdit(c, usageID, err) {
-					return
-				}
-			}
-		}
-		if defaultParams != "" {
-			if raw2, err := a.applyMaxTokensDefault(body, defaultParams); err == nil {
-				body = raw2
-			} else if a.rejectBusyBodyEdit(c, usageID, err) {
-				return
-			}
-		}
-		if req.Stream {
-			if raw2, err := a.applyStreamUsageRequest(body); err == nil {
-				body = raw2
-			} else if a.rejectBusyBodyEdit(c, usageID, err) {
-				return
-			}
+		body, ok := a.prepareCandidateBody(c, usageID, &ups[i], req.Model, outbound, defaultParams, req.Stream)
+		if !ok {
+			return
 		}
 		resp, err = a.forwardEndpoint(c, &ups[i], body, req.Stream, "/responses")
 		if a.rejectForwardError(c, usageID, err) {

@@ -181,7 +181,13 @@ describe('published package surface', () => {
 
   it('installs Host command PATHs after the launch snapshot and before profile boot', () => {
     const main = readFileSync(new URL('src/main.ts', packageRoot), 'utf8')
-    const recover = main.indexOf('await resolveDesktopShellEnvironment')
+    // D-6：捕获在 whenReady 之前**发起**、在应用前 await —— 锚点取发起点与 await 点两处。
+    const startRecover = main.indexOf('= resolveDesktopShellEnvironment(')
+    const ready = main.indexOf('await app.whenReady()')
+    const recover = main.indexOf('await shellEnvironmentPending')
+    expect(startRecover, '登录 shell 环境捕获必须在 app.whenReady() 之前发起').toBeGreaterThanOrEqual(0)
+    expect(startRecover).toBeLessThan(ready)
+    expect(recover).toBeGreaterThan(ready)
     const applyRecovered = main.indexOf('Object.entries(shellEnvironmentResolution.updates)')
     const snapshot = main.indexOf('const environment = loadLayeredEnv')
     const prepare = main.indexOf('const prepared = await prepareDesktopProfile')

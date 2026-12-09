@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -81,22 +82,36 @@ const tokenTouchInterval = time.Minute
 
 // TouchTokenLastUsed records the last successful verification time, at most
 // once per tokenTouchInterval per token.
+//
+// S-13（AUDIT-2026-12-08）：节流判定下沉到 UPDATE 的谓词里，一条语句完成。修前先
+// SELECT last_used_at 再决定是否 UPDATE —— 而调用方（VerifyToken）刚用 GetTokenByHash
+// 读过同一行，每次鉴权白白多一次往返。被节流时 UPDATE 命中 0 行、不产生行版本。
+// 令牌不存在时同样命中 0 行并返回 nil（唯一调用方本来就忽略错误：这是尽力而为的簿记）。
 func TouchTokenLastUsed(db *sql.DB, tokenID int64) error {
-	var lastUsed sql.NullTime
-	if err := db.QueryRow("SELECT last_used_at FROM api_tokens WHERE id = ?", tokenID).Scan(&lastUsed); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		return err
-	}
-	if lastUsed.Valid {
-		if time.Since(lastUsed.Time) < tokenTouchInterval {
-			return nil // throttled
-		}
-	}
-	_, err := db.Exec("UPDATE api_tokens SET last_used_at = ? WHERE id = ?",
-		time.Now().UTC().Format(time.RFC3339), tokenID)
+	_, err := db.Exec(`UPDATE api_tokens SET last_used_at = now()
+		WHERE id = ? AND (last_used_at IS NULL OR last_used_at < now() - ?::interval)`,
+		tokenID, touchIntervalArg(tokenTouchInterval))
 	return err
+}
+
+// adminSessionTouchInterval 节流管理会话的滑动空闲窗口刷新（S-13）：每个已验证的管理
+// 请求都无条件 UPDATE admin_sessions 是纯写放大；空闲超时是 60 分钟量级，1 分钟的
+// 刷新粒度只会让空闲到期最多提前 1 分钟（方向仍是 fail-closed）。
+const adminSessionTouchInterval = time.Minute
+
+// TouchAdminSessionLastUsed 刷新管理会话的 last_used_at（按 secret_hash 定位），每个
+// 会话至多每 adminSessionTouchInterval 写一次（条件 UPDATE，一条语句）。
+// 供 serverauth.ValidateAdminSession 的滑动窗口簿记使用（替代其中的无节流 UPDATE）。
+func TouchAdminSessionLastUsed(db *sql.DB, secretHash string) error {
+	_, err := db.Exec(`UPDATE admin_sessions SET last_used_at = now()
+		WHERE secret_hash = ? AND last_used_at < now() - ?::interval`,
+		secretHash, touchIntervalArg(adminSessionTouchInterval))
+	return err
+}
+
+// touchIntervalArg 把节流间隔渲染成 PG interval 字面量参数（秒粒度）。
+func touchIntervalArg(d time.Duration) string {
+	return fmt.Sprintf("%d seconds", int64(d/time.Second))
 }
 
 // TokenListMax 是管理面「用户令牌」列表的单次返回上限（R15C-R-01，审计

@@ -45,6 +45,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -242,39 +243,112 @@ func normalizeIssuer(raw string) string {
 // 生产实现 = serverauth.LookupExternalIdentity）。只读、不写库。
 var lookupExternalIdentity = serverauth.LookupExternalIdentity
 
+// errNotRBACIdentity：当前登录身份确定不是（或解析服务明确答复不是）可用的 RBAC
+// 员工身份 ⇒ 409。errIdentityResolveUnavailable：解析服务故障/未配置 ⇒ 503。
+// 两者分开是 AUDIT-2026-12-08 A-6 的修复：修前端点宕机也回 409「身份不符」。
+var (
+	errNotRBACIdentity            = errors.New("not an RBAC employee identity")
+	errIdentityResolveUnavailable = errors.New("identity resolve unavailable")
+)
+
 // rbacUIDForAssertion 把“当前登录用户”映射到可签发的 RBAC uid：
 //   - 已经是 identity.external 登录的用户：ExternalSource=rbac，直接去前缀；
 //   - 生产的历史企微用户：ExternalSource=wecom + ExternalID=wecom:<corp>:<userid>，
 //     用登录会话里的渠道身份按需向 RBAC 解析一次（不启用全局外部身份源，未绑定
-//     员工仍能正常登录，只是本次连接器回退扫码）。
-//   - 解析失败/停用/非企微：返回 false，调用方统一 409（客户端静默回退）。
-func rbacUIDForAssertion(ctx context.Context, db *sql.DB, u *serverstore.User) (string, bool) {
+//     员工仍能正常登录，只是本次连接器回退扫码）。结果进短 TTL 缓存（见 identityCache）；
+//   - 明确没有绑定/停用/非企微：errNotRBACIdentity（409，客户端静默回退）；
+//   - 解析服务故障：errIdentityResolveUnavailable（503，客户端同样回退）。
+func rbacUIDForAssertion(ctx context.Context, db *sql.DB, u *serverstore.User) (string, error) {
 	if u == nil {
-		return "", false
+		return "", errNotRBACIdentity
 	}
 	if u.ExternalSource == "rbac" {
 		uid := strings.TrimPrefix(u.ExternalID, "rbac:")
 		if uid == "" || uid == u.ExternalID {
-			return "", false
+			return "", errNotRBACIdentity
 		}
-		return uid, true
+		return uid, nil
 	}
 	if u.ExternalSource != "wecom" {
-		return "", false
+		return "", errNotRBACIdentity
 	}
 	parts := strings.SplitN(u.ExternalID, ":", 3)
 	if len(parts) != 3 || parts[0] != "wecom" || parts[1] == "" || parts[2] == "" {
-		return "", false
+		return "", errNotRBACIdentity
 	}
-	ident, err := lookupExternalIdentity(ctx, db, "wecom", parts[2])
-	if err != nil || ident.Status != 1 {
-		return "", false
+	return identityCache.resolve(ctx, db, "wecom", parts[2])
+}
+
+// identityResolveCache 是按需身份解析的短 TTL 缓存（AUDIT-2026-12-08 A-6）。
+//
+// 修前每次签发都读全部 settings 并同步外呼身份端点：客户端每次连接/重连都签一次，
+// 外呼没有任何节流。现在：
+//   - 解析成功、以及解析服务**明确**答复"没有绑定/已停用"，缓存 identityCacheTTL；
+//   - 服务故障只缓存 identityFailureTTL（很短：既不让每个请求都去打一个已宕机的
+//     端点，也不让一次抖动把员工挡在外面太久）；
+//   - 条目数有上限，满了先清过期项，仍满则本次不缓存（不驱逐有效项）。
+type identityResolveCache struct {
+	mu      sync.Mutex
+	entries map[string]identityCacheEntry
+	now     func() time.Time
+}
+
+type identityCacheEntry struct {
+	uid     string
+	err     error
+	expires time.Time
+}
+
+const (
+	identityCacheTTL        = time.Minute
+	identityFailureTTL      = 5 * time.Second
+	identityCacheMaxEntries = 4096
+)
+
+var identityCache = &identityResolveCache{entries: map[string]identityCacheEntry{}, now: time.Now}
+
+func (ic *identityResolveCache) resolve(ctx context.Context, db *sql.DB, provider, providerUserID string) (string, error) {
+	// 键带库指针：测试多库并存时互不串扰；生产只有一个库。
+	key := fmt.Sprintf("%p", db) + "\x00" + provider + "\x00" + providerUserID
+	now := ic.now()
+	ic.mu.Lock()
+	if e, ok := ic.entries[key]; ok && now.Before(e.expires) {
+		ic.mu.Unlock()
+		return e.uid, e.err
+	}
+	ic.mu.Unlock()
+
+	uid, ttl, err := lookupRBACUID(ctx, db, provider, providerUserID)
+
+	ic.mu.Lock()
+	if len(ic.entries) >= identityCacheMaxEntries {
+		for k, e := range ic.entries {
+			if !now.Before(e.expires) {
+				delete(ic.entries, k)
+			}
+		}
+	}
+	if len(ic.entries) < identityCacheMaxEntries {
+		ic.entries[key] = identityCacheEntry{uid: uid, err: err, expires: now.Add(ttl)}
+	}
+	ic.mu.Unlock()
+	return uid, err
+}
+
+// lookupRBACUID 外呼一次并把结果分类；第二个返回值是该结果的缓存时长。
+func lookupRBACUID(ctx context.Context, db *sql.DB, provider, providerUserID string) (string, time.Duration, error) {
+	ident, err := lookupExternalIdentity(ctx, db, provider, providerUserID)
+	if err != nil {
+		if errors.Is(err, serverauth.ErrExternalIdentityNotBound) {
+			return "", identityCacheTTL, errNotRBACIdentity
+		}
+		return "", identityFailureTTL, errIdentityResolveUnavailable
 	}
 	uid := strings.TrimSpace(ident.UID)
-	if uid == "" {
-		return "", false
+	if ident.Status != 1 || uid == "" {
+		return "", identityCacheTTL, errNotRBACIdentity
 	}
-	return uid, true
+	return uid, identityCacheTTL, nil
 }
 
 // issueAssertion 构造 POST /api/client/v2/connectors/:id/assertion 的 handler。
@@ -317,14 +391,19 @@ func issueAssertion(db *sql.DB) gin.HandlerFunc {
 		// 4) 断言 sub 必须是 RBAC uid：
 		//    - 已用 identity.external 登录的用户直接使用 rbac: 前缀后的 uid；
 		//    - 历史企微用户（external_source=wecom）按需向 RBAC 解析一次；
-		//    - 解析不到/停用/非企微 ⇒ 409，客户端静默回退（登录本身不受影响）。
+		//    - 解析不到/停用/非企微 ⇒ 409，客户端静默回退（登录本身不受影响）；
+		//    - 解析服务故障 ⇒ 503（A-6：不是"身份不符"，不能误导排障）。
 		u := serverauth.CurrentUser(c)
 		if u == nil {
 			serverauth.WriteError(c, http.StatusUnauthorized, "AUTH_REQUIRED", "未认证")
 			return
 		}
-		rbacUID, ok := rbacUIDForAssertion(c.Request.Context(), db, u)
-		if !ok {
+		rbacUID, err := rbacUIDForAssertion(c.Request.Context(), db, u)
+		if errors.Is(err, errIdentityResolveUnavailable) {
+			serverauth.WriteError(c, http.StatusServiceUnavailable, "UPSTREAM", "身份解析服务暂不可用")
+			return
+		}
+		if err != nil {
 			serverauth.WriteError(c, http.StatusConflict, "CONFLICT", "当前登录身份不是 RBAC 员工身份")
 			return
 		}

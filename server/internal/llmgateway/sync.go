@@ -94,7 +94,7 @@ func SyncProvider(db *sql.DB, ch channels.Channel, p *serverstore.GatewayProvide
 	customBase := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
 	if customBase != "" && customBase != strings.TrimRight(ch.BaseURL(), "/") {
 		var raw []byte
-		raw, err = f(customBase + "/models")
+		raw, err = f(openAIEndpointURL(customBase, "/models"))
 		if err == nil {
 			models, err = channels.ParseOAIModels(raw)
 		}
@@ -154,6 +154,10 @@ func SyncProvider(db *sql.DB, ch channels.Channel, p *serverstore.GatewayProvide
 	seen := make(map[string]bool, len(models))
 	var newNames []string
 	added := 0
+	// M-2(AUDIT-2026-12-08):下面每条写都是独立提交的,任何一条成功都会让目录
+	// (ListModels 直接查库)与路由缓存分叉 ⇒ 从这里起无论成功还是中途失败返回,
+	// 都在返回前失效路由缓存(写已提交;失效本身幂等、零成本)。
+	defer notifyModelsChanged()
 	for _, m := range models {
 		if seen[m.ID] || excludedSet[m.ID] {
 			continue

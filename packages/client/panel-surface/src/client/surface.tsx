@@ -123,8 +123,20 @@ export function mountPanelSurface(options: PanelSurfaceOptions): PanelSurfaceHan
   /** 激活时把焦点移进面板**之前**焦点在谁身上（关闭时归还的目标）。 */
   let focusReturnTo: HTMLElement | null = null
 
+  /** 上一次交给 React 的打开态；undefined = 当前 root 还没渲染过。 */
+  let renderedOpen: boolean | undefined
+
   function ensureContainer(): HTMLDivElement | undefined {
-    if (container !== undefined) return container
+    if (container !== undefined && container.isConnected) return container
+    // AUDIT-2026-12-08 C-4：宿主重挂中列时旧容器随之脱离文档，此后面板渲染到一个
+    // 看不见的节点里 ⇒ 丢掉旧 root/容器，下面在新中列里重建。
+    if (container !== undefined) {
+      root?.unmount()
+      root = undefined
+      renderedOpen = undefined
+      container.remove()
+      container = undefined
+    }
     const column = findCenterColumn(document)
     if (column === null) return undefined
     const element = document.createElement('div')
@@ -143,11 +155,21 @@ export function mountPanelSurface(options: PanelSurfaceOptions): PanelSurfaceHan
     const element = ensureContainer()
     if (element === undefined) return
     if (root === undefined) root = createRoot(element)
-    root.render(activePanelId(document) === id ? createElement(PanelContent, { render, close }) : null)
+    const open = activePanelId(document) === id
+    // 只在打开态变化（或 root 新建）时 render：每次 render 都传新 props，会让整棵面板
+    // 重渲染，而观察器对任何 DOM 变化都会走到这里（AUDIT-2026-12-08 C-4）。
+    if (renderedOpen === open) return
+    renderedOpen = open
+    root.render(open ? createElement(PanelContent, { render, close }) : null)
   }
 
-  /** 中列在启动早期还不存在 —— 观察等待它出现（框架挂载晚于插件 apply）。 */
-  const observer = new MutationObserver(() => { sync() })
+  /**
+   * 中列在启动早期还不存在 —— 观察等待它出现（框架挂载晚于插件 apply）；中列被宿主
+   * 重挂时容器脱离文档，同样需要重建。其余 DOM 变化与本面板无关，不进 sync。
+   */
+  const observer = new MutationObserver(() => {
+    if (container === undefined || !container.isConnected) sync()
+  })
   observer.observe(document.body, { childList: true, subtree: true })
   sync()
 
@@ -250,6 +272,7 @@ export function mountPanelSurface(options: PanelSurfaceOptions): PanelSurfaceHan
         root.unmount()
         root = undefined
       }
+      renderedOpen = undefined
       container?.remove()
       container = undefined
       style.remove()

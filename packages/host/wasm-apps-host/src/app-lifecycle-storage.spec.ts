@@ -28,6 +28,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import { createWasmAppsRoute, WASM_APP_LIFECYCLE_EVENT, type WasmAppsFence } from './wasm-apps.ts'
 
+// 出站经 `gatewayFetch`，它先 `import('electron')`；本机没有 Electron 二进制时（离线装机）
+// 那一步会去下载并挂住整个 spec。这里只把出站换成下面 stub 的全局 fetch —— 被测的是
+// wasm 路由的生命周期/存储接线，不是出站通道的选择。
+vi.mock('@zeokeel/dsh-gateway-client/auth', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@zeokeel/dsh-gateway-client/auth')>(),
+  gatewayFetch: (input: string, init?: RequestInit) => globalThis.fetch(input, init),
+}))
+
 /** 一次记录下来的出站请求。 */
 interface Forwarded {
   url: string

@@ -34,6 +34,8 @@ export class CronController {
   private disposed = false
   private refetchTimer: ReturnType<typeof setTimeout> | undefined
   private unsubscribeTransport: (() => void) | undefined
+  /** Previous SSE frame minus `lastTickAt` ({@link frameMoved}). */
+  private lastFrameKey: string | undefined
 
   constructor(deps: CronControllerDeps) {
     this.transport = deps.transport
@@ -50,7 +52,7 @@ export class CronController {
   start(): void {
     if (this.started || this.disposed) return
     this.started = true
-    this.unsubscribeTransport = this.transport.subscribe(() => { this.scheduleRefetch() })
+    this.unsubscribeTransport = this.transport.subscribe((event) => { if (this.frameMoved(event)) this.scheduleRefetch() })
     void this.refresh()
   }
 
@@ -172,6 +174,27 @@ export class CronController {
     else set.delete(jobId)
     this.snapshot = { ...this.snapshot, pendingJobIds: [...set] }
     this.notify()
+  }
+
+  /**
+   * Whether an SSE frame can change what `/state` returns (AUDIT-2026-12-08
+   * C-2): a frame that differs from the previous one only in `lastTickAt`
+   * moved nothing the panel shows, and used to cost two `/state` pulls (a full
+   * job-list clone on the Host) every 30 s. `undefined` (stream error /
+   * no EventSource) always refetches.
+   */
+  private frameMoved(event: CronEventPayload | undefined): boolean {
+    // A frame without a scheduler block is not one this Host writes: refetch.
+    if (event === undefined || typeof event.scheduler !== 'object' || event.scheduler === null) {
+      this.lastFrameKey = undefined
+      return true
+    }
+    const { lastTickAt: _tick, ...scheduler } = event.scheduler
+    void _tick
+    const key = JSON.stringify({ ...event, scheduler })
+    if (key === this.lastFrameKey) return false
+    this.lastFrameKey = key
+    return true
   }
 
   private scheduleRefetch(): void {

@@ -22,6 +22,7 @@
  */
 
 import { APP_PROOF_HEADER } from './app-proof.ts'
+import { abortable } from './deadline.ts'
 // `normalizeServerURL` 2026-09-23 起只有一份实现（`server-url.ts`）：本文件原先那份与
 // `handler.ts` / `window-catalog.ts` 里的逐字节相同。
 import { normalizeServerURL } from './server-url.ts'
@@ -210,20 +211,26 @@ export function createAppOpenGate(deps: AppOpenGateDeps): AppOpenGate {
       const endpoint = `${normalizeServerURL(session.serverURL)}${APP_OPEN_PATH}/${encodeURIComponent(appId)}/open`
       const controller = new AbortController()
       const timer = setTimeout(() => { controller.abort() }, timeoutMs)
+      const budgetExceeded = `app open budget exceeded (${String(timeoutMs)}ms)`
       try {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           Authorization: `Bearer ${session.token}`,
         }
-        const proof = await deps.appProof?.get(appId, false)
+        // AUDIT-2026-12-08 P1-3：proof 签发也受本次预算约束（修前在超时之外，签发挂住
+        // ⇒ 打开校验永不返回）。
+        const proof = deps.appProof === undefined
+          ? undefined
+          : await abortable(deps.appProof.get(appId, false), controller.signal, budgetExceeded)
         if (typeof proof === 'string' && proof !== '') headers[APP_PROOF_HEADER] = proof
-        const response = await deps.fetch(endpoint, {
+        // 预算不依赖适配器是否尊重 signal（与请求面同口径）。
+        const response = await abortable(deps.fetch(endpoint, {
           method: 'POST',
           headers,
           body: JSON.stringify({ current_version: currentVersion }),
           signal: controller.signal,
-        })
+        }), controller.signal, budgetExceeded)
         // 端点还不存在（滚动升级窗口）：405/501 一律按"不支持"继续打开。
         if (response.status === 405 || response.status === 501) {
           warn(`zeokeel-wasm-apps-host: the platform has no app open endpoint yet (HTTP ${String(response.status)}); opening without a version check`)
@@ -250,14 +257,14 @@ export function createAppOpenGate(deps: AppOpenGateDeps): AppOpenGate {
           // 401：proof 失效时重签一次再试（与请求面同口径）。
           if (response.status === 401 && deps.appProof !== undefined) {
             deps.appProof.invalidate()
-            const retryProof = await deps.appProof.get(appId, true)
+            const retryProof = await abortable(deps.appProof.get(appId, true), controller.signal, budgetExceeded)
             if (typeof retryProof === 'string' && retryProof !== '') {
-              const retry = await deps.fetch(endpoint, {
+              const retry = await abortable(deps.fetch(endpoint, {
                 method: 'POST',
                 headers: { ...headers, [APP_PROOF_HEADER]: retryProof },
                 body: JSON.stringify({ current_version: currentVersion }),
                 signal: controller.signal,
-              })
+              }), controller.signal, budgetExceeded)
               if (retry.ok) {
                 const parsedRetry = parseAppOpenResponse(await retry.json().catch(() => undefined))
                 if (parsedRetry !== null) return { kind: 'ok', ...parsedRetry }

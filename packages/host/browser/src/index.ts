@@ -44,7 +44,7 @@ import { BrowserStore } from './store.ts'
 import { PROGRAM_HELPERS } from './program.ts'
 import { createRestrictedProgramRuntime } from './program-child.ts'
 import { DEFAULT_GROUPS, applyBrowserTools, parseToolGroups } from './tools.ts'
-import { browserOverlayHtml, browserShellHtml } from './shell-pages.ts'
+import { SSE_HEARTBEAT_MS, browserOverlayHtml, browserShellHtml } from './shell-pages.ts'
 import { hostLocaleFrom, type HostLocale } from '@zeokeel/dsh-host-locale'
 import type { BrowserToolOptions, CredentialResolver } from './types.ts'
 import type { DownloadEntry } from './store.ts'
@@ -1026,9 +1026,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       const off = runtime.onAny((event) => {
         res.write(`event: ${event}\ndata: {}\n\n`)
       })
+      // Named event, not a comment frame: EventSource drops comments silently, so
+      // the pages saw a "stale" stream and polled /state + /ops forever (B-2).
       const heartbeat = setInterval(() => {
-        res.write(': ping\n\n')
-      }, 15_000)
+        res.write('event: ping\ndata: {}\n\n')
+      }, SSE_HEARTBEAT_MS)
       res.on('close', () => {
         clearInterval(heartbeat)
         off()

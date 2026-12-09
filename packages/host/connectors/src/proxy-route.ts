@@ -32,12 +32,12 @@
  * through throws {@link ConnectorProxyRouteError} instead of quietly going
  * direct or quietly using something else.
  *
- * ## What proxy mode costs (stated here because it is a security property)
+ * ## What proxy mode costs
  *
- * Through a CONNECT tunnel the name is resolved **by the proxy**. The address
- * pin cannot exist in that mode, so the local guarantees shrink to the ones that
- * do not need a resolution: protocol/credential rules, blocked literals,
- * metadata hostnames and reserved (`*.localhost`) names. See
+ * Through a CONNECT tunnel the name is resolved **by the proxy**, so there is
+ * no local address pin and no local resolution deadline; what stays local is
+ * the URL format check (http(s), parseable, no userinfo — address classes are
+ * not judged since the 2026-12-08 owner decision) and the redirect fence. See
  * `pinned-http.ts`'s `sendViaConnectProxy` and the residual section of
  * `temp/audit-v282/fixes/P8.md`.
  *
@@ -135,8 +135,8 @@ function bareHost(hostname: string): string {
  *
  * Loopback traffic is never proxied: a CONNECT proxy cannot reach the client's
  * own loopback, and every proxy convention (`NO_PROXY`, curl, undici) excludes
- * it. This is the transport's own copy of a notion the policy also has
- * (`outbound.ts`'s `classifyHost` returns `loopback`); the gate passes ITS
+ * it. This is the transport's own copy of a notion `outbound.ts` also has
+ * (`isLoopbackLiteral`); `resolveOutboundTarget` passes ITS
  * verdict in, so the two can only disagree on the transport's standalone path —
  * and `tests/audit-1004-proxy-connect.spec.ts` pins both paths to "direct".
  * @param hostname - `URL.hostname` (brackets allowed).

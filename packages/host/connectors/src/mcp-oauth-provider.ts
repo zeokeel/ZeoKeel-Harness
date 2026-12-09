@@ -22,7 +22,7 @@
  *    credential is left untouched.
  *
  * Both connector shapes are covered without a second discovery path:
- * `discoverMcpOAuth` (our SSRF-policy-checked RFC 9728/RFC 8414 discovery)
+ * `discoverMcpOAuth` (our format-checked, redirect-fenced RFC 9728/RFC 8414 discovery)
  * resolves the authorization server + token endpoint, and the result is fed to
  * the SDK as saved discovery state so it does not re-discover a second time.
  *
@@ -57,7 +57,8 @@ import type {
  * modelled here: dropping it silently is exactly the defect this alias prevents.
  */
 export type StoredOAuthTokens = OAuthTokens & { issuer?: string }
-import { discoverMcpOAuth } from './auth.ts'
+import { discoverMcpOAuth, requestOAuthRefreshGrant } from './auth.ts'
+import type { OAuthRefreshGrantResult } from './auth.ts'
 import {
   assertOutboundUrlAllowed,
   attachOutboundOrigins,
@@ -120,6 +121,17 @@ export interface RefreshedTokens {
   refreshToken?: string
   /** Absolute epoch milliseconds. */
   expiresAt: number
+  /**
+   * SEP-2352 authorization-server stamp, the same value the SDK writes with
+   * `saveTokens`.
+   *
+   * Carried by the engine because the SDK-free path (a plain-http token
+   * endpoint outside the SDK's loopback exemption) must stamp the credential
+   * itself; dropping it would make the next process read the credential as
+   * "unstamped" and disable the SDK's cross-AS isolation (the 2026-09-23 audit
+   * found exactly that).
+   */
+  issuer?: string
 }
 
 type RefreshFailureReason =
@@ -446,6 +458,9 @@ export function createOAuthProvider(
     lastRefreshAt = Date.now()
     const refreshToken = next.refreshToken ?? tokens?.refresh_token
     expiresAt = next.expiresAt
+    // An engine-run refresh carries the SEP-2352 stamp with the tokens; keep
+    // the live view in step with what the caller persisted.
+    if (next.issuer !== undefined) issuer = next.issuer
     tokens = {
       access_token: next.accessToken,
       token_type: 'Bearer',
@@ -933,6 +948,114 @@ export async function resolveAuthorizationServer(
 }
 
 /**
+ * Whether the pinned SDK refuses this token endpoint **before** sending
+ * anything.
+ *
+ * `@modelcontextprotocol/client@2.0.0`'s `auth()` runs
+ * `assertSecureTokenEndpoint` (SEP-2207), which accepts plain http only for
+ * localhost / 127.0.0.1 / ::1. The package's outbound policy deliberately
+ * allows an intranet IdP over plain http (owner decision 2026-12-08), so such
+ * an endpoint must take the package's own grant: otherwise `auth()` throws
+ * `InsecureTokenEndpointError`, that failure is classified `transient`, and the
+ * sweep re-presents the stored refresh token forever without a single request
+ * (P2-8, audit 2026-12-09).
+ * @param tokenEndpoint - policy-checked token endpoint the refresh would use.
+ * @returns true when the SDK's exemption does not cover this endpoint.
+ */
+function sdkRefusesTokenEndpoint(tokenEndpoint: string): boolean {
+  let url: URL
+  try {
+    url = new URL(tokenEndpoint)
+  } catch {
+    return false
+  }
+  if (url.protocol !== 'http:') return false
+  const host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/u, '$1')
+  return host !== 'localhost' && host !== '127.0.0.1' && host !== '::1'
+}
+
+/**
+ * Refresh a credential whose token endpoint the pinned SDK refuses, using the
+ * package's own RFC 6749 §6 POST.
+ *
+ * This is NOT a second outbound path: the request goes through
+ * `requestOAuthRefreshGrant` (the same URL/credential policy, pinned
+ * resolution, redirect refusal, deadline and 1 MiB cap as the interactive
+ * flow). Only the transport layer changes; classification, issuance of the
+ * terminal marker and persistence stay with the caller.
+ * @param credential - the credential being refreshed.
+ * @param refreshToken - its refresh token (non-empty; checked by the caller).
+ * @param target - the connector's OAuth facts.
+ * @param resolved - policy-checked authorization-server facts.
+ * @param options - deadline override and the caller's locale.
+ * @returns the same `RefreshOutcome` shape the SDK path produces.
+ */
+async function refreshThroughOwnGrant(
+  credential: ConnectorCredential,
+  refreshToken: string,
+  target: OAuthTarget,
+  resolved: { discovery?: DiscoveredAuthorizationServer | undefined; resource?: string | undefined },
+  options: { timeoutMs?: number | undefined; locale: HostLocale },
+): Promise<RefreshOutcome> {
+  const discovery = resolved.discovery
+  if (discovery === undefined) {
+    return { ok: false, reason: 'not-applicable', message: hostT(options.locale, 'refresh.noTokenEndpoint') }
+  }
+  // Same RFC 8707 value the SDK flow derives for this target: the discovery
+  // document's resource wins, then the definition's MCP endpoint.
+  const resource = resolved.resource ?? target.resourceUrl ?? target.discoveryUrl
+  let result: OAuthRefreshGrantResult
+  try {
+    result = await requestOAuthRefreshGrant({
+      tokenUrl: discovery.tokenEndpoint,
+      refreshToken,
+      ...(credential.clientId === undefined ? {} : { clientId: credential.clientId }),
+      ...(credential.clientSecret === undefined ? {} : { clientSecret: credential.clientSecret }),
+      ...(resource === undefined ? {} : { resource }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      locale: options.locale,
+    })
+  } catch (error) {
+    // A policy refusal stays visible exactly like a blocked discovery URL
+    // (`TokenRefresher` turns it into `outboundBlocked`); a network/parser
+    // failure is retryable with the SAME credential.
+    if (error instanceof OutboundUrlBlockedError) throw error
+    return {
+      ok: false,
+      reason: 'transient',
+      message: hostT(options.locale, 'refresh.failed', { message: error instanceof Error ? error.message : String(error) }),
+    }
+  }
+  if (!result.ok) {
+    // The same taxonomy the SDK path applies to an `OAuthError`: the refusal
+    // code is what decides between a dead grant, a permanently refused request
+    // and a retryable answer.
+    const code = result.code
+    if (code !== undefined && DEAD_GRANT_CODES.has(code)) {
+      return { ok: false, reason: 'reauthorize', message: hostT(options.locale, 'refresh.grantRejected', { code }) }
+    }
+    if (code !== undefined && REQUEST_REJECTED_CODES.has(code)) {
+      return { ok: false, reason: 'terminal', message: hostT(options.locale, 'refresh.requestRejected', { code }) }
+    }
+    return { ok: false, reason: 'transient', message: hostT(options.locale, 'refresh.failed', { message: result.detail }) }
+  }
+  // Keep an existing stamp; a first-time stamp uses exactly the value the SDK's
+  // saved discovery state carries.
+  const issuer = credential.issuer ?? discovery.authorizationServerUrl
+  return {
+    ok: true,
+    tokens: {
+      accessToken: result.tokens.accessToken,
+      // RFC 6749 §6: the server may omit a new refresh token; preserve the one
+      // that was just presented instead of dropping the only renewal material.
+      refreshToken: result.tokens.refreshToken ?? refreshToken,
+      expiresAt: result.tokens.expiresAt,
+      ...(issuer === '' ? {} : { issuer }),
+    },
+  }
+}
+
+/**
  * Refresh one credential through the official SDK flow. Storage is the
  * caller's business: this returns the token facts to persist.
  */
@@ -942,7 +1065,8 @@ export async function refreshCredentialTokens(
   options: { timeoutMs?: number; locale?: HostLocale } = {},
 ): Promise<RefreshOutcome> {
   const locale = options.locale ?? DEFAULT_HOST_LOCALE
-  if (credential.refreshToken === undefined) {
+  const refreshToken = credential.refreshToken
+  if (refreshToken === undefined) {
     return {
       ok: false,
       reason: 'not-applicable',
@@ -961,6 +1085,15 @@ export async function refreshCredentialTokens(
     return { ok: false, reason: 'transient', message: hostT(locale, 'refresh.authorizationServerResolveFailed', { message: error instanceof Error ? error.message : String(error) }) }
   }
   if (resolved.failure) return resolved.failure
+
+  // The pinned SDK's https-only token endpoint rule exempts loopback only, but
+  // this package's outbound policy allows an intranet IdP over plain http. Such
+  // an endpoint goes through the package's own grant; `auth()` would throw
+  // before the POST and the failure would be retried forever (P2-8).
+  const discoveredTokenEndpoint = resolved.discovery?.tokenEndpoint
+  if (discoveredTokenEndpoint !== undefined && sdkRefusesTokenEndpoint(discoveredTokenEndpoint)) {
+    return await refreshThroughOwnGrant(credential, refreshToken, target, resolved, { ...options, locale })
+  }
 
   // The provider persists through this patch buffer so a failed `auth()` never
   // half-writes a credential.
@@ -1028,6 +1161,10 @@ export async function refreshCredentialTokens(
   if (saved?.accessToken === undefined) {
     return { ok: false, reason: 'transient', message: hostT(locale, 'refresh.missingAccessToken') }
   }
+  // `auth()` stamps the value it saves with the issuer of the discovery state
+  // this provider handed it; persist that stamp instead of dropping it on the
+  // way to disk (SEP-2352 isolation, see `RefreshedTokens.issuer`).
+  const issuer = saved.issuer ?? credential.issuer ?? resolved.discovery?.authorizationServerUrl
   return {
     ok: true,
     tokens: {
@@ -1035,8 +1172,9 @@ export async function refreshCredentialTokens(
       // RFC 6749 §6: the server may omit a new refresh token, in which case
       // the existing one stays valid. Preserve it explicitly — the caller
       // replaces the stored credential with this patch.
-      refreshToken: saved.refreshToken ?? credential.refreshToken,
+      refreshToken: saved.refreshToken ?? refreshToken,
       expiresAt: saved.expiresAt ?? Date.now() + DEFAULT_TOKEN_LIFETIME_MS,
+      ...(issuer === undefined || issuer === '' ? {} : { issuer }),
     },
   }
 }
@@ -1280,6 +1418,9 @@ export class TokenRefresher {
       accessToken: outcome.tokens.accessToken,
       ...(outcome.tokens.refreshToken === undefined ? {} : { refreshToken: outcome.tokens.refreshToken }),
       expiresAt: outcome.tokens.expiresAt,
+      // Keep the SEP-2352 stamp in the stored credential: the SDK refuses a
+      // plain-http non-loopback endpoint, so that path cannot stamp it itself.
+      ...(outcome.tokens.issuer === undefined ? {} : { issuer: outcome.tokens.issuer }),
       refreshedAt: Date.now(),
     }
     let persisted: ConnectorCredential
@@ -1309,6 +1450,7 @@ export class TokenRefresher {
           accessToken: current.accessToken ?? outcome.tokens.accessToken,
           ...(current.refreshToken === undefined ? {} : { refreshToken: current.refreshToken }),
           expiresAt: current.expiresAt ?? Date.now() + DEFAULT_TOKEN_LIFETIME_MS,
+          ...(current.issuer === undefined ? {} : { issuer: current.issuer }),
         }
         this.deps.onRefreshed?.(scopeAtStart, id, tokens, current)
         return { ok: true, tokens }

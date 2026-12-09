@@ -808,9 +808,11 @@ func TestAssertionJTIUnique(t *testing.T) {
 
 // TestAssertionOnDemandWecomIdentity：历史企微用户（external_source=wecom）没有
 // identity.external 登录闸门，但 RBAC 里已有绑定；断言端点按需解析一次后仍应签发
-// （sub=RBAC uid）。解析失败则 409，不影响登录。
+// （sub=RBAC uid）。明确没有绑定则 409、解析服务故障则 503（A-6），都不影响登录。
 func TestAssertionOnDemandWecomIdentity(t *testing.T) {
 	f := newAssertionFixture(t)
+	resetIdentityCacheForTest()
+	t.Cleanup(resetIdentityCacheForTest)
 	f.configure("60s")
 
 	if _, err := serverstore.CreateUserWithPassword(f.db, "wecom-user", "pw123456"); err != nil {
@@ -853,11 +855,21 @@ func TestAssertionOnDemandWecomIdentity(t *testing.T) {
 		t.Fatalf("sub = %v, want wecom-rbac-uid", claims["sub"])
 	}
 
-	// 解析不到（status=0 或 error）→ 409，客户端回退；登录链路不受影响。
+	// 解析服务明确答复"没有绑定" → 409，客户端回退；登录链路不受影响。
+	// （A-6：结果有短 TTL 缓存，切换假实现前先清缓存。）
+	resetIdentityCacheForTest()
 	lookupExternalIdentity = func(context.Context, *sql.DB, string, string) (serverauth.ExternalIdentity, error) {
-		return serverauth.ExternalIdentity{}, fmt.Errorf("not found")
+		return serverauth.ExternalIdentity{}, serverauth.ErrExternalIdentityNotBound
 	}
 	if w := f.post(assertionTestConnectorID, tok); w.Code != http.StatusConflict {
 		t.Fatalf("解析失败应 409，实际 %d（body=%s）", w.Code, w.Body.String())
+	}
+	// 解析服务故障 → 503（A-6：不是"身份不符"）。
+	resetIdentityCacheForTest()
+	lookupExternalIdentity = func(context.Context, *sql.DB, string, string) (serverauth.ExternalIdentity, error) {
+		return serverauth.ExternalIdentity{}, serverauth.ErrExternalIdentityUnavailable
+	}
+	if w := f.post(assertionTestConnectorID, tok); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("解析服务故障应 503，实际 %d（body=%s）", w.Code, w.Body.String())
 	}
 }

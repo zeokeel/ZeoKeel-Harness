@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { ConnectorAuthRequest, ConnectorDef, DeviceAuthConfig, OAuthAuthConfig } from './types.ts'
 import type { ConnectorCredential } from './store.ts'
-import { assertOutboundUrlAllowed, OutboundTimeoutError, OutboundUrlBlockedError, outboundFetch } from './outbound.ts'
+import { assertOutboundUrlAllowed, OutboundTimeoutError, OutboundUrlBlockedError, outboundFetch, readOutboundJson } from './outbound.ts'
 import { expiryFromResponse } from './token-lifetime.ts'
 import { DEFAULT_HOST_LOCALE, hostT, type HostLocale } from './host-copy.ts'
 import { ConnectorError } from './connector-error.ts'
@@ -267,7 +267,7 @@ async function registerClient(
   }, outbound)
   const response = await outboundFetch(registrationEndpoint, 'OAuth 客户端注册端点', call.init, call.options)
   if (!response.ok) throw new Error(hostT(outboundLocale(outbound), 'auth.registrationFailed', { status: String(response.status) }))
-  const data = (await response.json()) as { client_id?: string }
+  const data = (await readOutboundJson(response, 'OAuth 客户端注册端点', outboundLocale(outbound))) as { client_id?: string }
   if (!data.client_id) throw new Error(hostT(outboundLocale(outbound), 'auth.registrationMissingClientId'))
   return data.client_id
 }
@@ -375,7 +375,7 @@ export async function discoverMcpOAuth(mcpUrl: string, outbound: OutboundCallOpt
     const metadataCall = outboundCall({ headers: { Accept: 'application/json' } }, outbound)
     const metadataResponse = await outboundFetch(metadataUrl, 'OAuth resource metadata', metadataCall.init, metadataCall.options)
     if (!metadataResponse.ok) continue
-    const resourceMetadata = (await metadataResponse.json()) as ProtectedResourceMetadata
+    const resourceMetadata = (await readOutboundJson(metadataResponse, 'OAuth resource metadata', locale)) as ProtectedResourceMetadata
     const authorizationServer = resourceMetadata.authorization_servers?.[0]
     if (!authorizationServer) continue
 
@@ -391,7 +391,7 @@ export async function discoverMcpOAuth(mcpUrl: string, outbound: OutboundCallOpt
     const asCall = outboundCall({ headers: { Accept: 'application/json' } }, outbound)
     const metadataResponse2 = await outboundFetch(wellKnownUrl.toString(), 'OAuth authorization server metadata', asCall.init, asCall.options)
     if (!metadataResponse2.ok) continue
-    const meta = (await metadataResponse2.json()) as OAuthServerMetadata
+    const meta = (await readOutboundJson(metadataResponse2, 'OAuth authorization server metadata', locale)) as OAuthServerMetadata
     if (!meta.authorization_endpoint || !meta.token_endpoint) continue
     // The RFC 8414 document names the endpoints that will receive the
     // authorization code and the PKCE verifier: check all three before use.
@@ -627,7 +627,7 @@ async function runOAuth(def: ConnectorDef, options: AuthRunOptions): Promise<Par
   )
   const response = await flowFetch(tokenUrl, 'OAuth token 端点', tokenCall.init, tokenCall.options)
   if (!response.ok) throw authRequired(hostT(locale, 'auth.tokenExchangeFailed', { status: String(response.status) }))
-  const data = (await response.json()) as Record<string, unknown>
+  const data = (await readOutboundJson(response, 'OAuth token 端点', locale)) as Record<string, unknown>
   const accessToken = String(data.access_token ?? '')
   if (!accessToken) throw authRequired(hostT(locale, 'auth.tokenMissingAccessToken'))
   return {
@@ -637,6 +637,114 @@ async function runOAuth(def: ConnectorDef, options: AuthRunOptions): Promise<Par
     // it the token is treated as "possibly stale" on the next restore.
     expiresAt: expiryFromResponse(data),
     ...(typeof data.refresh_token === 'string' ? { refreshToken: data.refresh_token } : {}),
+  }
+}
+
+/**
+ * Inputs of one raw RFC 6749 §6 refresh POST.
+ *
+ * Kept separate from {@link refreshOAuthToken} because the endpoint is not
+ * always the definition's own: the MCP refresh engine (`mcp-oauth-provider.ts`)
+ * learns it from RFC 9728/8414 discovery and, for a plain-http endpoint
+ * outside the pinned SDK's loopback exemption, must perform the grant itself
+ * (P2-8, audit 2026-12-09). Both call sites share THIS request shape and THIS
+ * outbound fence; only the failure classification differs.
+ */
+export interface OAuthRefreshGrantRequest {
+  /** Token endpoint learned from the definition or from discovery. */
+  tokenUrl: string
+  /** The stored (single-use) refresh token this grant presents. */
+  refreshToken: string
+  clientId?: string | undefined
+  clientSecret?: string | undefined
+  /** RFC 8707 resource indicator (absolute URL); omitted when none is named. */
+  resource?: string | undefined
+  signal?: AbortSignal | undefined
+  timeoutMs?: number | undefined
+  locale?: HostLocale | undefined
+}
+
+/**
+ * Token facts, or the authorization server's refusal.
+ *
+ * `status` 0 never occurs: a transport failure (blocked URL, refused redirect,
+ * deadline, oversized body, malformed JSON) throws instead of returning, so a
+ * policy refusal cannot be mistaken for "the server said no". A non-2xx answer
+ * is returned with the RFC 6749 §5.2 `error` code when the body carries one;
+ * the caller owns the reauthorize / terminal / transient decision.
+ */
+export type OAuthRefreshGrantResult =
+  | { ok: true; tokens: { accessToken: string; expiresAt: number; refreshToken?: string } }
+  | { ok: false; status: number; code?: string; detail: string }
+
+/**
+ * POST one RFC 6749 §6 `refresh_token` grant through the package's outbound
+ * funnel and report what came back.
+ *
+ * The funnel is the same one every `auth.ts` hop uses: format/credential URL
+ * policy, one pinned resolution, `redirect: 'manual'` (a 3xx throws), a bounded
+ * deadline and the 1 MiB response cap. The grant omits `scope` (echoing the
+ * configured scope back was answered `invalid_scope` by a real authorization
+ * server, 2026-09-14) and carries the RFC 8707 `resource` only when the caller
+ * names one.
+ * @param request - endpoint, grant material and the caller's outbound knobs.
+ * @returns token facts, or the HTTP status + RFC 6749 `error` code.
+ */
+export async function requestOAuthRefreshGrant(
+  request: OAuthRefreshGrantRequest,
+): Promise<OAuthRefreshGrantResult> {
+  const locale = request.locale ?? DEFAULT_HOST_LOCALE
+  // Checked before the body is built so a blocked endpoint never receives the
+  // refresh token, even by mistake in a future refactor.
+  const tokenUrl = assertOutboundUrlAllowed(request.tokenUrl, 'OAuth token 端点', locale).toString()
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: request.refreshToken,
+  })
+  if (request.clientId !== undefined && request.clientId !== '') body.set('client_id', request.clientId)
+  // Confidential registrations authenticate the refresh grant the same way the
+  // SDK's `client_secret_post` path does; public clients send no secret.
+  if (request.clientSecret !== undefined && request.clientSecret !== '') body.set('client_secret', request.clientSecret)
+  if (request.resource !== undefined) body.set('resource', request.resource)
+  const response = await outboundFetch(tokenUrl, 'OAuth token 端点', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body,
+    ...(request.signal === undefined ? {} : { signal: request.signal }),
+  }, {
+    timeoutMs: request.timeoutMs ?? TOKEN_REQUEST_TIMEOUT_MS,
+    locale,
+  })
+  if (!response.ok) {
+    // The error document names the RFC 6749 §5.2 code the caller classifies on.
+    // Read it through the same cap; an unusable body still yields a
+    // status-only refusal instead of failing the refresh on a parser error.
+    let code: string | undefined
+    try {
+      const payload = (await readOutboundJson(response, 'OAuth token 端点', locale)) as Record<string, unknown>
+      if (typeof payload.error === 'string' && payload.error !== '') code = payload.error
+    } catch {
+      // no code available; the HTTP status carries the retry decision
+    }
+    return {
+      ok: false,
+      status: response.status,
+      ...(code === undefined ? {} : { code }),
+      detail: code === undefined ? `HTTP ${String(response.status)}` : `HTTP ${String(response.status)} (${code})`,
+    }
+  }
+  const data = (await readOutboundJson(response, 'OAuth token 端点', locale)) as Record<string, unknown>
+  const accessToken = String(data.access_token ?? '')
+  if (!accessToken) {
+    return { ok: false, status: response.status, detail: 'token response has no access_token' }
+  }
+  return {
+    ok: true,
+    tokens: {
+      accessToken,
+      expiresAt: expiryFromResponse(data),
+      ...(typeof data.refresh_token === 'string' ? { refreshToken: data.refresh_token } : {}),
+    },
   }
 }
 
@@ -653,15 +761,11 @@ export async function refreshOAuthToken(
     ...(options.outboundTimeoutMs === undefined ? {} : { timeoutMs: options.outboundTimeoutMs }),
     ...(options.locale === undefined ? {} : { locale: options.locale }),
   }
-  const body = new URLSearchParams({
-    grant_type: 'refresh_token',
-    refresh_token: credential.refreshToken,
-    client_id: credential.clientId ?? auth.clientId,
-  })
   // RFC 8707: refresh tokens are bound to the MCP resource too.
+  let resource: string | undefined
   if (auth.discoveryUrl) {
     const mcp = new URL(auth.discoveryUrl)
-    body.set('resource', mcp.origin + mcp.pathname.replace(/\/+$/, ''))
+    resource = mcp.origin + mcp.pathname.replace(/\/+$/, '')
   }
   let tokenUrl = options.tokenUrlOverride ?? auth.tokenUrl
   if (!tokenUrl && auth.discoveryUrl) {
@@ -672,31 +776,29 @@ export async function refreshOAuthToken(
   }
   if (!tokenUrl) return null
   // FIX-20 / residual C: a refresh POSTs the refresh token — same policy as the
-  // exchange, including the redirect fence. A refused redirect is reported like
-  // any other failed refresh (null): the stored credential stays untouched and
-  // the connector keeps working with it.
-  tokenUrl = assertOutboundUrlAllowed(tokenUrl, 'OAuth token 端点', outboundLocale(outbound)).toString()
-  let response: Response
+  // exchange, including the redirect fence. Format/credential refusals throw
+  // (they are definition errors), while a refused redirect is reported like any
+  // other failed refresh (null): the stored credential stays untouched and the
+  // connector keeps working with it.
+  const checkedTokenUrl = assertOutboundUrlAllowed(tokenUrl, 'OAuth token 端点', outboundLocale(outbound)).toString()
+  const clientId = credential.clientId ?? auth.clientId
+  let result: OAuthRefreshGrantResult
   try {
-    response = await outboundFetch(tokenUrl, 'OAuth token 端点', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body,
+    result = await requestOAuthRefreshGrant({
+      tokenUrl: checkedTokenUrl,
+      refreshToken: credential.refreshToken,
+      ...(clientId === undefined ? {} : { clientId }),
+      ...(credential.clientSecret === undefined ? {} : { clientSecret: credential.clientSecret }),
+      ...(resource === undefined ? {} : { resource }),
       ...(outbound.signal === undefined ? {} : { signal: outbound.signal }),
-    }, { timeoutMs: outbound.timeoutMs ?? TOKEN_REQUEST_TIMEOUT_MS })
+      timeoutMs: outbound.timeoutMs ?? TOKEN_REQUEST_TIMEOUT_MS,
+      locale: outboundLocale(outbound),
+    })
   } catch (error) {
     if (error instanceof OutboundUrlBlockedError) return null
     throw error
   }
-  if (!response.ok) return null
-  const data = (await response.json()) as Record<string, unknown>
-  const accessToken = String(data.access_token ?? '')
-  if (!accessToken) return null
-  return {
-    accessToken,
-    expiresAt: expiryFromResponse(data),
-    ...(typeof data.refresh_token === 'string' ? { refreshToken: data.refresh_token } : {}),
-  }
+  return result.ok ? result.tokens : null
 }
 
 /** Device-code flow: surface verification URL + user code, poll until connected. */

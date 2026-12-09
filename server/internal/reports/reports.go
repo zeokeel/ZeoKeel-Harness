@@ -73,8 +73,12 @@ var allowPrivateHookHosts = false
 // 能让 webhook 打到 NAT64/6to4 包着的私网地址、或让运维把月报 POST 到文档段。
 // 故按连接器侧**同一口径**补齐(错的是"更宽",不会收紧到误拒公网目标)。
 //
-// 清单是常量:解析失败即编程错误 ⇒ panic(与连接器侧
-// serverstore.connectorMustParseCIDRs 同口径)。**不要**改回 `if err == nil`
+// 2026-12-08:连接器侧地址段表随负责人决定("agent 是员工的分身",连接器出站
+// 不做地址分类)删除;该决定只覆盖客户端代员工发起的连接器请求,**不覆盖**服务端
+// 自己发起的 webhook 推送(SSRF 面),本表保持不变。删除前的连接器表冻结为
+// hook_cidr_policy_test.go 的 hookConnectorEraBaseline,本表必须覆盖它。
+//
+// 清单是常量:解析失败即编程错误 ⇒ panic。**不要**改回 `if err == nil`
 // 静默跳过 —— 一个拼错的网段会让整段防护无声消失,而服务照常启动、判据照常绿。
 var blockedHookCIDRList = []string{
 	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -84,8 +88,8 @@ var blockedHookCIDRList = []string{
 	// IPv6 过渡/翻译机制与文档段:每个过渡前缀都把 IPv4 地址藏在位域里
 	// (6to4 = 网关地址,Teredo = 服务端/客户端地址,NAT64 = 被翻译地址),
 	// 而 `net.IP` 的 IsPrivate/IsLinkLocal* 对这些全局单播字面量全部为假 ——
-	// 只有整段拒绝才拦得住(理由与连接器侧同一份,见 outbound.ts 的
-	// buildBlockedList)。
+	// 只有整段拒绝才拦得住(理由最初来自连接器侧的同族表,该表已于 2026-12-08
+	// 删除,见上方说明)。
 	"2001::/32",      // Teredo(RFC 4380)
 	"2002::/16",      // 6to4(RFC 3056;RFC 7526 弃用)
 	"64:ff9b::/96",   // NAT64(RFC 6052)

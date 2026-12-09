@@ -92,6 +92,9 @@ type Server struct {
 	// releases 是 `(app_id, release_id)` 级的资源/配置缓存（R1-rt-2/3，见 releasecache.go）。
 	// 它有界、可逐出，并在下架/冻结/删除/逐出与换版本时失效。
 	releases *releaseCache
+	// routes 是 app_id → (应用行, 生效版本元数据) 的短 TTL 缓存（W-9，见 routecache.go），
+	// 由 EvictApp 立即失效。
+	routes *routeCache
 
 	scheduler *queue.Scheduler
 
@@ -212,6 +215,7 @@ func New(opt Options) (*Server, error) {
 	// (app_id, release_id) 级资源元数据/配置缓存：上限来自 limits 真源（不是本包的常量）。
 	// 只有条目数上限 —— 字节不再由本缓存持有（随包资源计入模块缓存的 module_cache_mb）。
 	s.releases = newReleaseCache(limits.ReleaseCacheMaxReleases, now)
+	s.routes = newRouteCache(routeCacheTTL, now)
 	s.reclaim = newReclaimer(freeOSMemory, now, logger)
 	logger("appserver: %s；生效限制项 %s（队列并发/实例内存/模块缓存/库句柄均按它强制）", prof.Report(), lim.Encode())
 
@@ -277,7 +281,8 @@ func (s *Server) sweepOnce() {
 // EvictApp 立即丢掉某应用的进程内驻留（模块 + 库句柄 + 资源/配置缓存），并把内存还给 OS。
 //
 // 触发点：应用下架 / 冻结 / 删除 —— 这几件事之后该应用大概率长时间不会被访问，
-// 与其等 TTL 扫描，不如事件驱动立刻释放（用户要求的"更快释放"）。
+// 与其等 TTL 扫描，不如事件驱动立刻释放（用户要求的"更快释放"）；以及生效版本切换
+// （发布即生效 / 部署 / 回滚 / 审核通过）—— 路由缓存必须立即失效（W-9）。
 // 返回被逐出的模块数与记账字节数（日志/测试用）。
 // 在途请求不受影响（refs > 0 的模块留给 TTL 路径）。
 func (s *Server) EvictApp(appID string) (int, int64) {
@@ -286,6 +291,8 @@ func (s *Server) EvictApp(appID string) (int, int64) {
 	}
 	var mods int
 	var bytes int64
+	// 路由缓存先失效（W-9）：下架/冻结/删除/切换版本之后的下一个请求必须重新查库。
+	s.routes.invalidate(appID)
 	if s.modules != nil {
 		mods, bytes = s.modules.evictApp(appID)
 	}

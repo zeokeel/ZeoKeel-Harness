@@ -142,6 +142,18 @@ const SHELL_COPY: Readonly<Record<HostLocale, BrowserShellCopy>> = {
   },
 }
 
+/**
+ * SSE 心跳间隔（AUDIT-2026-12-08 B-2）。服务端按这个间隔推一条**具名** `ping`
+ * 事件：旧心跳是注释帧 `': ping'`，EventSource 收到注释不触发任何事件，于是两张
+ * 页面在 {@link SSE_STALE_MS} 之后永远判定"流已静默"，每 1.5s 拉一次 /state + /ops。
+ */
+export const SSE_HEARTBEAT_MS = 2_500
+/**
+ * 页面判定"流已静默、启用兜底轮询"的阈值：必须大于心跳间隔（留 2 倍以上余量，后台
+ * 页面的计时器会被 Chromium 节流到 1s 粒度），否则健康的流也会触发轮询。
+ */
+export const SSE_STALE_MS = 6_000
+
 /** Escape copy for HTML text/attribute positions (copy is data, never markup). */
 function escapeHtml(value: string): string {
   return value
@@ -299,7 +311,7 @@ export function browserShellHtml(locale: HostLocale): string {
   // EventSource 自己会重连，"连接开着但服务端不再推事件"时它恒为 true ⇒ 1.5s 兜底
   // 轮询永远不启动 ⇒ tab 条/前进后退按钮冻结（现场表现为"浏览器界面卡住"）。
   // 改判"最后一次收到事件的时间"，超过阈值即轮询。
-  const SSE_STALE_MS = 4000
+  const SSE_STALE_MS = ${String(SSE_STALE_MS)}
   let lastSseAt = 0
 
   const esc = (s) => String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
@@ -348,7 +360,24 @@ export function browserShellHtml(locale: HostLocale): string {
   /** post + refresh；失败文案由 post 统一 toast。 */
   const postErr = (action, body) => post(action, body).then(refresh)
 
-  async function refresh() {
+  // AUDIT-2026-12-08 B-8：SSE 事件、兜底轮询与按钮回调会同时调 refresh；并发的
+  // 读面请求先发后到时，旧响应会覆盖新状态。这里串行化 + 合并：同一时刻最多一轮在飞，
+  // 期间再来的请求合并成**一轮**排在它之后（它一定读到最新状态），调用方拿到的 promise
+  // 在包含自己那次变更的那一轮完成后才 resolve。
+  let refreshRunning = null
+  let refreshPending = null
+  function refresh() {
+    if (refreshRunning === null) {
+      refreshRunning = refreshOnce().finally(() => { refreshRunning = null })
+      return refreshRunning
+    }
+    if (refreshPending === null) {
+      refreshPending = refreshRunning.then(() => { refreshPending = null; return refresh() })
+    }
+    return refreshPending
+  }
+
+  async function refreshOnce() {
     try {
       const res = await fetch('/api/zeokeel/browser/state')
       // 读面失败（403/代理 HTML）保持上一次状态：原来的 r.json() 抛错虽然被 catch，
@@ -515,6 +544,14 @@ export function browserShellHtml(locale: HostLocale): string {
       for (const ev of ['tab', 'tab-meta', 'busy', 'takeover', 'release', 'ops', 'state']) {
         es.addEventListener(ev, () => { lastSseAt = Date.now(); refresh() })
       }
+      // 心跳只证明流还活着：记时间，不拉状态（B-2）。
+      es.addEventListener('ping', () => { lastSseAt = Date.now() })
+      // B-2 修复（重连补拉）：SSE 没有 id:/Last-Event-ID（服务端不写 id 字段），断流窗口内服务端推的
+      // 具名事件不会重放；而重连后的 ping 会一直把流判成健康，短于 SSE_STALE_MS 的
+      // 断流里丢失的事件因此永远补不回来（页面停在旧状态，直到下一次事件或用户点击）。
+      // open 在**建立/重连成功**时触发：重置静默计时并主动拉一次状态。refresh 自带
+      // 串行合并，与首屏/事件刷新并发安全；读面失败时 refreshOnce 保留旧状态。
+      es.addEventListener('open', () => { lastSseAt = Date.now(); refresh() })
       // 2026-09-21（壳层缺陷 #4）：Ctrl+L 是在**蒙版视图**里被消费掉的（那一刻键盘
       // 焦点在 overlay 页），宿主把键盘交回本页后只调 focusPage() —— 原生焦点落在
       // 本页文档上，activeElement 仍是 body，地址栏拿不到焦点，用户必须再按一次
@@ -983,7 +1020,7 @@ export function browserOverlayHtml(locale: HostLocale): string {
   // 2026-09-15 审计（P2）：原来是一个单向布尔 sseOk（onopen=true / onerror=false）。
   // EventSource 自己会重连，"连接开着但服务端不再推事件"时它恒为 true ⇒ 1.5s 兜底
   // 轮询永不启动 ⇒ 胶囊/面板状态冻结。改判"最后一次收到事件的时间"，超时即轮询。
-  const SSE_STALE_MS = 4000
+  const SSE_STALE_MS = ${String(SSE_STALE_MS)}
   let lastSseAt = 0
 
   const TOOL_LABELS = COPY.toolLabels
@@ -1108,7 +1145,24 @@ export function browserOverlayHtml(locale: HostLocale): string {
     take.title = state.busy ? COPY.pauseHint : COPY.takeOverHint
   }
 
-  async function refresh() {
+  // AUDIT-2026-12-08 B-8：SSE 事件、兜底轮询与按钮回调会同时调 refresh；并发的
+  // 读面请求先发后到时，旧响应会覆盖新状态。这里串行化 + 合并：同一时刻最多一轮在飞，
+  // 期间再来的请求合并成**一轮**排在它之后（它一定读到最新状态），调用方拿到的 promise
+  // 在包含自己那次变更的那一轮完成后才 resolve。
+  let refreshRunning = null
+  let refreshPending = null
+  function refresh() {
+    if (refreshRunning === null) {
+      refreshRunning = refreshOnce().finally(() => { refreshRunning = null })
+      return refreshRunning
+    }
+    if (refreshPending === null) {
+      refreshPending = refreshRunning.then(() => { refreshPending = null; return refresh() })
+    }
+    return refreshPending
+  }
+
+  async function refreshOnce() {
     try {
       const next = await getJson('state')
       state.controlled = next.controlled === true
@@ -1421,6 +1475,14 @@ export function browserOverlayHtml(locale: HostLocale): string {
       for (const ev of ['tab', 'tab-meta', 'busy', 'takeover', 'release', 'ops', 'state']) {
         es.addEventListener(ev, () => { lastSseAt = Date.now(); refresh() })
       }
+      // 心跳只证明流还活着：记时间，不拉状态（B-2）。
+      es.addEventListener('ping', () => { lastSseAt = Date.now() })
+      // B-2 修复（重连补拉）：SSE 没有 id:/Last-Event-ID（服务端不写 id 字段），断流窗口内服务端推的
+      // 具名事件不会重放；而重连后的 ping 会一直把流判成健康，短于 SSE_STALE_MS 的
+      // 断流里丢失的事件因此永远补不回来（页面停在旧状态，直到下一次事件或用户点击）。
+      // open 在**建立/重连成功**时触发：重置静默计时并主动拉一次状态。refresh 自带
+      // 串行合并，与首屏/事件刷新并发安全；读面失败时 refreshOnce 保留旧状态。
+      es.addEventListener('open', () => { lastSseAt = Date.now(); refresh() })
     } catch { /* 连不上就纯靠兜底轮询 */ }
   }
   connectStream()

@@ -56,7 +56,7 @@ func loadErrorReportingDSNCorpus(t *testing.T) []dsnCorpusEntry {
 // 对拍的意义:webadmin 侧 src/lib/dsn.corpus.test.ts 读**同一份** JSON。任一侧
 // 规则漂移(例如有人为 loopback 放行、或改了中文文案)都会让对侧变红 —— 这正是
 // P0-2 与 P0-1 必须"逐字一致"的机械化保证(范式同
-// serverstore/audit_r4_url_parity_test.go 的 TestConnectorBlockedNetworksMatchClientOutbound)。
+// serverstore/audit_r4_url_parity_test.go 的 TestConnectorURLParityWithClientSource)。
 func TestDSNCorpus(t *testing.T) {
 	cases := loadErrorReportingDSNCorpus(t)
 	counts := map[ErrorReportingDSNVerdict]int{}

@@ -5,7 +5,8 @@
  * 下面的"http 但主机不是回环"把 `http://localhost:PORT/mcp` 判掉——管理员能在
  * webadmin 保存这条连接器(Go 侧把 localhost 当回环),客户端却静默丢弃。
  * 同一轮还归一了 FQDN 根点(`host.` 与 `host` 解析到同一目标)。
- * 这里同时确认:名字型元数据主机(含带根点写法)仍被拦、非回环 http 仍被拦。
+ * 2026-12-08 起地址类别不再拦截(所有者决定),这里改为确认:非回环 http、
+ * 名字型元数据主机都放行,只有非 http(s) 协议仍被拒。
  */
 import { describe, expect, it } from 'vitest'
 import { assertOutboundUrlAllowed, OutboundUrlBlockedError } from '../src/outbound.ts'
@@ -24,22 +25,20 @@ describe('出站主机分类:回环名单与 Go 侧同口径', () => {
     }
   })
 
-  it('非回环主机的 http 仍被拒(策略未放宽)', () => {
-    for (const url of ['http://example.com/mcp', 'http://10.0.0.5:3000/mcp', 'http://192.168.1.9/mcp']) {
-      expect(() => assertOutboundUrlAllowed(url, 'MCP 端点'), url).toThrow(OutboundUrlBlockedError)
+  it('非回环主机的 http 同样放行(2026-12-08 所有者决定:员工能到的网络 agent 都能到)', () => {
+    for (const url of ['http://example.com/mcp', 'http://10.0.0.5:3000/mcp', 'http://192.168.1.9/mcp', 'http://intranet-wiki/mcp']) {
+      expect(assertOutboundUrlAllowed(url, 'MCP 端点').host, url).toBeTruthy()
     }
   })
 
-  it('名字型元数据主机被拦,带根点写法同样被拦', () => {
+  it('名字型元数据主机不再特判(含带根点写法),非 http(s) 协议仍被拒', () => {
     for (const url of [
       'https://metadata.google.internal/computeMetadata/v1/',
       'https://metadata.google.internal./computeMetadata/v1/',
-      'https://instance-data/latest/meta-data/',
-      'https://metadata.goog/',
+      'http://instance-data/latest/meta-data/',
     ]) {
-      expect(() => assertOutboundUrlAllowed(url, 'MCP 端点'), url).toThrow(OutboundUrlBlockedError)
+      expect(assertOutboundUrlAllowed(url, 'MCP 端点').host, url).toBeTruthy()
     }
-    // `localhost` 不是元数据主机名 —— 防止分支顺序被改成"先回环判定后名单"。
-    expect(assertOutboundUrlAllowed('https://localhost:8443/mcp', 'MCP 端点').host).toBe('localhost:8443')
+    expect(() => assertOutboundUrlAllowed('ftp://localhost/mcp', 'MCP 端点')).toThrow(OutboundUrlBlockedError)
   })
 })

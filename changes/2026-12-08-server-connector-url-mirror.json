@@ -1,0 +1,43 @@
+{
+  "id": "2026-12-08-server-connector-url-mirror",
+  "status": "verified",
+  "intent": {
+    "zh": "服务端保存连接器定义时用 connectorURLAllowed 镜像客户端出站口径（服务端只许更严、不许更宽）。客户端按所有者 2026-12-08 决定放开内网/回环/元数据等地址后，服务端镜像同步放开，否则管理员无法保存指向内网 MCP 的连接器。仍拒绝客户端无法表达的 URL（WHATWG 归一差异、zone-id、非法 IPv4 形态等）与 userinfo、非 http(s)。服务端自身不连接这些 URL；月报 webhook 等服务端出站的 SSRF 防护不变。",
+    "en": "The server validates saved connector definitions with connectorURLAllowed, a mirror of the client outbound policy (server may be stricter, never wider). After the owner's 2026-12-08 decision opened the client to private/loopback/metadata hosts, the mirror is opened accordingly so admins can save intranet MCP connectors. URLs the client cannot represent, userinfo and non-http(s) stay rejected. The server never connects to these URLs; server-originated egress (report webhooks) keeps its SSRF policy."
+  },
+  "modules": [
+    "server/internal/serverstore/connectors.go",
+    "server/internal/serverstore/audit_r4_url_parity_test.go",
+    "server/internal/serverstore/audit_r5_host_parity_test.go",
+    "server/internal/serverstore/connectors_test.go",
+    "server/internal/reports/hook_cidr_policy_test.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "对拍语料与真客户端 outbound.ts 实跑判定逐条一致（差异只在服务端更严方向且已登记）；http://10.0.0.5/mcp、http://127.0.0.1:8080/、https://192.168.1.10/、http://intranet-wiki/mcp、https://metadata.google.internal/x 两侧都放行；ftp://example.com/、http://user:pass@10.0.0.5/mcp 两侧都拒绝。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/serverstore/ -run 'Connector|R4|R5|URL' -count=1"
+    },
+    {
+      "criterion": "月报 webhook 的 SSRF 名单不放宽：仍覆盖删除前的连接器保留段基线。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/reports/ -count=1"
+    }
+  ],
+  "risk": "管理端可保存指向任意 http(s) 地址的连接器定义，客户端会照此连接（与客户端口径一致，属所有者已接受的后果）。",
+  "rollback": "git revert 两个提交（语料与镜像）即可恢复旧的地址段拦截；无数据迁移。",
+  "verification": [
+    {
+      "command": "cd server && go test ./internal/serverstore/ -run 'Connector|R4|R5|URL' -count=1",
+      "result": "ok 3.672s（PG_DSN_TEST 指向本地 PostgreSQL；node 实跑对拍未跳过）"
+    },
+    {
+      "command": "cd server && go test ./internal/reports/ -count=1",
+      "result": "ok"
+    },
+    {
+      "command": "cd server && go test ./internal/serverstore/ -count=1 -timeout 30m",
+      "result": "ok 369.230s（本地 PostgreSQL）"
+    }
+  ]
+}

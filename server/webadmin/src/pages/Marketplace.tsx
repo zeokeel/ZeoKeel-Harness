@@ -139,6 +139,8 @@ export default function Marketplace() {
 
   const [skillsLoading, setSkillsLoading] = useState(true)
   const [skillsError, setSkillsError] = useState('')
+  /** F-3:组织行(审批归并)读取失败 —— 市场行照常显示,但列表不完整必须明说。 */
+  const [orgSkillsError, setOrgSkillsError] = useState('')
   // 操作失败(下架/上架等)独立错误态:不与「技能加载失败」混淆(UX 改进)
   const [opError, setOpError] = useState('')
 
@@ -190,11 +192,17 @@ export default function Marketplace() {
     try {
       // 市场列表按行 channel 选命名空间(市场命名空间;组织行的动作见 action 分支)。
       const listReq = skillRequest('list', { channel: 'market', name: '' })!
+      let orgFailure = ''
       // F-48:角色只有其中一种读权限时,不要白打另一发必然 403 的请求。
       const [s, approvals] = await Promise.all([
         canMarketRead ? request(listReq.url) : Promise.resolve({ skills: [] }),
         canCapRead
-          ? request(`${ADMIN_API}/capabilities/approvals?status=approved&type=skill`).catch(() => ({ approvals: [] }))
+          ? request(`${ADMIN_API}/capabilities/approvals?status=approved&type=skill`).catch((err: unknown) => {
+            // F-3（AUDIT-2026-12-08）：组织行读取失败此前被吞成空数组，组织条目静默消失，
+            // 管理员会读成"组织里没有"。市场行照常展示，但页面明示列表不完整。
+            orgFailure = err instanceof Error && err.message ? err.message : '读取失败'
+            return { approvals: [] }
+          })
           : Promise.resolve({ approvals: [] }),
       ])
       const merged: Skill[] = (s.skills ?? []).map(toMarketSkill)
@@ -225,7 +233,9 @@ export default function Marketplace() {
         return displayNameOf(a).localeCompare(displayNameOf(b), 'zh-CN') || a.name.localeCompare(b.name)
       })
       setSkills(merged)
+      setOrgSkillsError(orgFailure)
     } catch (err: any) {
+      setOrgSkillsError('')
       setSkillsError(err.message)
     } finally {
       setSkillsLoading(false)
@@ -492,6 +502,13 @@ export default function Marketplace() {
               {[0, 1, 2].map((i) => <Skeleton key={i} className="h-40 w-full" />)}
             </div>
           ) : (
+            <>
+            {orgSkillsError && (
+              <div className="mb-3 flex items-center justify-between rounded-md border border-destructive/40 p-3 text-sm text-destructive">
+                <span>组织技能读取失败:{orgSkillsError}(下方只有市场技能,列表不完整)</span>
+                <Button size="sm" variant="outline" onClick={loadSkills}>重新读取组织技能</Button>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
               {visibleSkills.length === 0 && (
                 <div className="col-span-full">
@@ -627,6 +644,7 @@ export default function Marketplace() {
                 </div>
               )}
             </div>
+            </>
           )}
         </CardContent>
       </Card>

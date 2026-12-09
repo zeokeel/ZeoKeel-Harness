@@ -26,6 +26,7 @@ package serverstore
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -132,10 +133,26 @@ func TestAuditR14KBalanceSummaryAggregatesReadPublic(t *testing.T) {
 	// ⇒ 恒假断言、永不触发。现在两条断言都直接锚在**可观测的裸池读数**上，且都能失败：
 	//   - 诱饵值被改错/没播上 ⇒ 观测值 ≠ 常量；
 	//   - 诱饵被改成与 public 同值 ⇒ "不可区分"断言红（主判据会退化成恒真）。
+	//
+	// 裸读必须走**不经生产连接器的裸 pgx 连接**：AUDIT-2026-12-08 §6.2 O-1 起生产连接器
+	// 在连接建立时钉 search_path = public，敌对池上的裸语句同样读 public（那正是被测
+	// 保障），只有绕过连接器才能观测到敌对 DSN 真正解析到的 shadow 诱饵。
+	u, err := url.Parse(r10f4DSNFor(r10gCurDB(t, db)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("options", "-csearch_path="+r14kShadowSchema+",public")
+	u.RawQuery = q.Encode()
+	raw, err := sql.Open("pgx", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
 	var bareUsers int64
 	var bareTotal float64
-	if err := side.QueryRow(`SELECT COUNT(*), COALESCE(SUM(balance_money),0) FROM users
-WHERE status = 1 AND role = ?`, RoleUser).Scan(&bareUsers, &bareTotal); err != nil {
+	if err := raw.QueryRow(`SELECT COUNT(*), COALESCE(SUM(balance_money),0) FROM users
+WHERE status = 1 AND role = $1`, RoleUser).Scan(&bareUsers, &bareTotal); err != nil {
 		t.Fatalf("裸池读 shadow（反向自证）: %v", err)
 	}
 	if bareUsers != r14kShadowDecoyUsers || bareTotal != r14kShadowDecoyTotal {

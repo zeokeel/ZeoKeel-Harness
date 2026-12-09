@@ -3,8 +3,8 @@
  *
  * The script runs in an isolated ptc runtime process and sees ONLY the frozen
  * `browser` object built here: every helper is a thin call to the same runtime
- * method the corresponding TOOL uses, so budgets, the user gate, the credential
- * window, redaction and the op log stay on one code path. Nothing here touches
+ * method the corresponding TOOL uses, so budgets, the user gate and the op log
+ * stay on one code path. Nothing here touches
  * CDP, cookies, the file system or `process`.
  * @module @zeokeel/dsh-browser
  */
@@ -121,20 +121,19 @@ export function truncateProgramResult(value: unknown, maxBytes = 256 * 1024): { 
 }
 
 /**
- * Redact program console output line by line with a cumulative byte cap
+ * Cap program console output line by line with a cumulative byte budget
  * (audit P2-2: the console used to be flattened into "[object Object]").
+ * Lines are kept verbatim (2026-12-08 owner decision: no text redaction).
  * @param consoleText - raw console text from the runtime.
- * @param redact - text redactor.
  * @param maxBytes - cumulative cap.
  */
-export function redactProgramConsole(consoleText: string, redact: (text: string) => string, maxBytes = 64 * 1024): string {
+export function capProgramConsole(consoleText: string, maxBytes = 64 * 1024): string {
   const lines: string[] = []
   let used = 0
   for (const line of consoleText.split('\n')) {
-    const redacted = redact(line)
-    const bytes = Buffer.byteLength(redacted, 'utf8') + 1
+    const bytes = Buffer.byteLength(line, 'utf8') + 1
     if (used + bytes > maxBytes) { lines.push('… (console output truncated)'); break }
-    lines.push(redacted)
+    lines.push(line)
     used += bytes
   }
   return lines.join('\n')

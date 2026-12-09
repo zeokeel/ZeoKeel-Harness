@@ -221,9 +221,9 @@ func (p *appDBPool) handleBookkeepingBytes() int64 {
 
 // sweepIdle 回收空闲超过 appDBIdleTimeout 的句柄，返回 (句柄数, 记账字节数)。
 //
-// 与 acquire 里的"顺手回收"是同一判据的**时间驱动**版本：acquire 只在有请求时才
-// 扫描，几百个应用里"没人再访问"的那些句柄会一直留到下一次同应用请求（可能永远
-// 不来）。后台 sweep 让它们按时归还（连接 + 页缓存 + driver 实例）。
+// 别的应用的空闲句柄**只**由这里回收（W-11：acquire 只处理本应用那一条，不再在请求
+// 路径上替无关应用付回收成本）。几百个应用里"没人再访问"的那些句柄由后台 sweep
+// 按时归还（连接 + 页缓存 + driver 实例）。
 func (p *appDBPool) sweepIdle() (int, int64) {
 	if p == nil {
 		return 0, 0
@@ -360,36 +360,34 @@ func (p *appDBPool) finishOpen(appID string, f *appDBOpenFlight, h *appDBHandle,
 // 正常不会发生），退化为"临时句柄、用完即关"而不是报错 —— 不因为缓存策略失败
 // 就让用户的请求失败。
 func (p *appDBPool) acquire(ctx context.Context, dataRoot, appID string) (*appDBHandle, *apperr.Error) {
-	// retiring 是本路径**淘汰**掉的句柄（已从 p.handles 摘除）：生命周期终点 ⇒ 走 Retire
+	// retiring 是本应用自己被淘汰的旧句柄（已从 p.handles 摘除）：生命周期终点 ⇒ 走 Retire
 	// 而不是 Close。Close 之后"按需重连"会让被放弃的宿主调用 goroutine 在回收之后把库
 	// 复活，那一代 1+N 条连接永久无人回收（R1-rt-5）。
 	var retiring []*appdb.DB
 
-	// 空闲阈值先算出来：**本次请求的应用**如果也空闲超时了，同样要回收重建
+	// 空闲阈值：**本次请求的应用**如果也空闲超时了，同样要回收重建
 	//（"空闲"的判据是"距上次使用超过阈值"，与"是不是这次要用的应用"无关）。
 	cutoff := p.now().Add(-p.idle)
 
+	// 只看本应用的那一条（AUDIT-2026-12-08 W-11）：修前这里在全局锁下 range 整个池，
+	// 并把**别的应用**的空闲句柄就地同步 Retire（关 1+N 条连接）—— 请求路径替无关应用
+	// 付回收成本，且池越大越慢。别的应用的空闲回收交给后台 sweepIdle（sweepLoop 周期跑）。
 	p.mu.Lock()
-	for key, h := range p.handles {
+	if h, ok := p.handles[appID]; ok {
 		// inflight == 0 才能淘汰：在用句柄的关库会把并发请求的连接抽走。
 		//
-		// h.dirty 的同步依据是 atomic.Bool 本身（不是"整请求互斥量"提供 happens-before
-		// —— 那个互斥量 2026-09-19 已删除）：标脏发生在持有者的宿主调用 goroutine 里，
+		// h.dirty 的同步依据是 atomic.Bool 本身：标脏发生在持有者的宿主调用 goroutine 里，
 		// 读它的是这里的请求 goroutine，原子读写保证可见性；而"谁负责关库"由
 		// p.mu 下的 inflight 判定（最后一个 release 的人关）。
-		wanted := key == appID
-		if h.inflight == 0 && (wanted && h.dirty.Load() || h.lastUsed.Before(cutoff)) {
+		if h.inflight == 0 && (h.dirty.Load() || h.lastUsed.Before(cutoff)) {
 			// 标脏（连接污染 / 请求被杀）或空闲过久 ⇒ **淘汰**（摘除 + 终态关闭）后重建，
-			// 绝不复用。为什么是终态而不是 Close：见 retiring 的注释（R1-rt-5）。
-			delete(p.handles, key)
+			// 绝不复用。
+			delete(p.handles, appID)
 			retiring = append(retiring, h.db)
-			continue
-		}
-		if wanted {
+		} else {
 			h.inflight++
 			h.lastUsed = p.now()
 			p.mu.Unlock()
-			p.retireAllDBs(retiring)
 			return h, nil
 		}
 	}
@@ -401,10 +399,11 @@ func (p *appDBPool) acquire(ctx context.Context, dataRoot, appID string) (*appDB
 		return p.awaitOpen(ctx, f)
 	}
 	uncached := false
+	var victims []*appdb.DB
 	if len(p.handles) >= p.max {
 		if victim := p.oldestIdleLocked(); victim != nil {
 			delete(p.handles, victim.appID)
-			retiring = append(retiring, victim.db)
+			victims = append(victims, victim.db)
 		} else {
 			// 池满且全在用：降级为临时句柄（不进池），绝不报错。
 			uncached = true
@@ -417,6 +416,11 @@ func (p *appDBPool) acquire(ctx context.Context, dataRoot, appID string) (*appDB
 	p.opening[appID] = flight
 	p.mu.Unlock()
 	p.retireAllDBs(retiring)
+	if len(victims) > 0 {
+		// 容量淘汰的是**别的应用**的句柄（已摘除、无人在用）：终态关闭放到后台，
+		// 不让本请求替它等连接关闭（W-11）。
+		go func() { _ = p.retireAllDBs(victims) }()
+	}
 
 	db, err := appdb.Open(ctx, appdb.Options{DataRoot: dataRoot, AppID: appID, Readers: readers})
 	if err != nil {
@@ -625,9 +629,45 @@ func verifyAppDBHandle(ctx context.Context, dataRoot, appID string, db *appdb.DB
 //   - **自愈**：事务被 appdb 的硬超时看门狗回滚、或持有者请求异常结束之后，
 //     `InTx()` 转假 ⇒ 后续请求自动恢复，不需要重启或人工干预（marker 只影响"谁是
 //     持有者"，安全判定始终看 InTx）。
+//
+// # 请求级视图（AUDIT-2026-12-08 W-1 / W-2）
+//
+// 句柄被同应用的并发请求共享，所以凡是"这个请求"的状态都不能透传句柄：
+//   - InTx 只对事务持有者为真：hostcap 的事务闸门据此拒绝非 DB 宿主调用，
+//     透传句柄状态会让 B 请求的 log / assets.read 因 A 的事务被误拒；
+//   - Stats 的 Rows/Bytes 在本结构上按请求累计（读计返回行与字节，写计影响行数），
+//     句柄级累计值从不清零、混入并发请求，不能当"本请求"的诊断字段。
 type appDBConn struct {
 	*appdb.DB
 	handle *appDBHandle
+	// rows / bytes 是本请求的计量。guest 的宿主调用在单个实例里是串行的，
+	// 用原子量只是为了让收尾读取与（被杀后仍在返回的）调用之间没有数据竞争。
+	rows  atomic.Int64
+	bytes atomic.Int64
+}
+
+// InTx 报告**本请求**是否持有事务（W-1）：底层有事务且持有者是自己。
+// 安全判定不依赖它 —— 外来请求的 DB 调用仍由 foreignTxError 按句柄权威状态拒绝。
+func (c *appDBConn) InTx() bool {
+	if c == nil || c.DB == nil {
+		return false
+	}
+	if c.handle == nil {
+		return c.DB.InTx()
+	}
+	return c.DB.InTx() && c.handle.txOwner.Load() == c
+}
+
+// requestStats 返回本请求的行数/字节计量，不碰文件系统（serveWasm 收尾用）。
+func (c *appDBConn) requestStats() (rows, bytes int64) {
+	return c.rows.Load(), c.bytes.Load()
+}
+
+// Stats 以本请求的计量覆盖句柄级累计值（W-2）；结构信息仍取句柄。
+func (c *appDBConn) Stats() capapi.DBStats {
+	st := c.DB.Stats()
+	st.Rows, st.Bytes = c.requestStats()
+	return st
 }
 
 // foreignTxError 判断"底层正处在**别的请求**的事务里"。
@@ -691,12 +731,14 @@ func (c *appDBConn) Query(ctx context.Context, p abi.SQLParams) (abi.QueryResult
 	if err := c.foreignTxError(); err != nil {
 		return abi.QueryResult{}, err
 	}
-	res, err := c.DB.Query(ctx, p)
+	res, n, err := c.DB.QueryMetered(ctx, p)
 	c.notePoison(err)
 	if err == nil {
 		if ferr := c.foreignTxError(); ferr != nil {
 			return abi.QueryResult{}, ferr
 		}
+		c.rows.Add(int64(len(res.Rows)))
+		c.bytes.Add(n)
 	}
 	return res, err
 }
@@ -708,6 +750,9 @@ func (c *appDBConn) Exec(ctx context.Context, p abi.SQLParams) (abi.ExecResult, 
 	defer c.unlockTxGate()
 	res, err := c.DB.Exec(ctx, p)
 	c.notePoison(err)
+	if err == nil {
+		c.rows.Add(res.RowsAffected)
+	}
 	return res, err
 }
 

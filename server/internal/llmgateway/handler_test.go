@@ -131,6 +131,33 @@ func doPost(t *testing.T, r http.Handler, path, body, token string, ctx context.
 	return w
 }
 
+// 单步编辑的测试包装：生产路径经 prepareCandidateBody 一次往返完成（S-10），
+// 这里逐步验证每个 mutate* 的语义。
+func (a *API) applyChannelOverrides(raw []byte, overrides map[string]any, removeKeys []string) ([]byte, error) {
+	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
+		mutateChannelOverrides(body, overrides, removeKeys)
+		return nil
+	})
+}
+
+func (a *API) applyMaxTokensDefault(raw []byte, defaultParams string) ([]byte, error) {
+	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
+		if !mutateMaxTokensDefault(body, defaultParams) {
+			return errBodyNoChange
+		}
+		return nil
+	})
+}
+
+func (a *API) applyStreamUsageRequest(raw []byte) ([]byte, error) {
+	return rewriteJSONObjectBody(a.db(), raw, func(body map[string]any) error {
+		if !mutateStreamUsageRequest(body) {
+			return errBodyNoChange
+		}
+		return nil
+	})
+}
+
 func TestApplyChannelOverrides(t *testing.T) {
 	body := []byte(`{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"temperature":0.7}`)
 	overrides := map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "max"}

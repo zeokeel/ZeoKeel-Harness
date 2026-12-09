@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { hideProductChrome, installProductChromeHiding } from '../src/client/index.ts'
 
 beforeEach(() => {
   document.body.innerHTML = ''
 })
+
+const nextFrame = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 40) })
 
 const visible = (element: Element): boolean => (element as HTMLElement).style.display !== 'none'
 
@@ -108,12 +110,36 @@ describe('hideProductChrome', () => {
       if (feedbackVisible) expect(visible(document.querySelectorAll('[role="menuitem"]')[1]!)).toBe(true)
     }
     render(false)
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await nextFrame()
     expect(visible(document.querySelectorAll('[role="menuitem"]')[1]!)).toBe(false)
     dispose()
     render(true)
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await nextFrame()
     expect(visible(document.querySelectorAll('[role="menuitem"]')[1]!)).toBe(true)
+  })
+
+  it('coalesces a burst of DOM commits into one scan per frame (AUDIT-2026-12-08 C-3)', async () => {
+    // 流式输出时 React 每次提交都会触发观察器；每次都两遍 querySelectorAll('button')
+    // 在大页面上约 33 ms/次。这里用 querySelectorAll 调用次数作计数断言。
+    const dispose = installProductChromeHiding(document)
+    const spy = vi.spyOn(document, 'querySelectorAll')
+    for (let index = 0; index < 20; index += 1) {
+      document.body.appendChild(document.createElement('div'))
+      // 每次提交落在独立微任务里，MutationObserver 会逐次回调。
+      await Promise.resolve()
+    }
+    await nextFrame()
+    const perScan = 4 // hidePanelRows×2 + hideSettingsNav + hideAccountItems
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(perScan)
+    expect(spy.mock.calls.length).toBeGreaterThan(0)
+    spy.mockClear()
+    // 只有删除节点的变化不可能带来新的官方入口，不应触发扫描。
+    document.body.lastElementChild?.remove()
+    await Promise.resolve()
+    await nextFrame()
+    expect(spy.mock.calls.length).toBe(0)
+    spy.mockRestore()
+    dispose()
   })
 
   it('is idempotent', () => {

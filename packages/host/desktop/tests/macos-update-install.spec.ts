@@ -27,6 +27,7 @@ import {
   MACOS_UPDATE_FAILURE_LIMIT,
   MACOS_UPDATE_HELPER_SOURCE,
   MacosCommandFailure,
+  MacosCommandTimeout,
   assertSameApplication,
   canInstallMacosInPlace,
   clearAllMacosUpdateFailures,
@@ -60,10 +61,10 @@ import { desktopUpdateDialogCopy } from '../src/tray-locale.ts'
 
 /**
  * 子进程边界替身：本文件里的 `spawnMacosUpdateHelper` 判据只看"什么时候 resolve /
- * reject / unref"。缺省的命令执行边界（`runMacosCommand`）也是 `spawnSync`，一并给上，
+ * reject / unref"。缺省的命令执行边界（`runMacosCommand`）用的是 `execFile`，一并给上，
  * 免得模块导入期就拿到 undefined。
  */
-const childProcess = vi.hoisted(() => ({ spawn: vi.fn(), spawnSync: vi.fn() }))
+const childProcess = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }))
 vi.mock('node:child_process', () => childProcess)
 
 const temporary: string[] = []
@@ -159,7 +160,7 @@ function fakeCommands(): FakeCommands {
     teamsFor: () => 'TEAM123456',
     kilobytes: 1024,
     inUse: false,
-    run: (command, args) => {
+    run: async (command, args) => {
       state.calls.push({ command, args })
       if (state.failing.has(command)) throw new Error(`${command} failed (injected)`)
       if (command === 'pgrep') {
@@ -282,11 +283,11 @@ describe('canInstallMacosInPlace', () => {
 })
 
 describe('readMacAppIdentity', () => {
-  it('reads identifier, version, executable and the signing team', () => {
+  it('reads identifier, version, executable and the signing team', async () => {
     const root = makeTempDirectory()
     const bundle = join(root, 'X.app')
     writeInfoPlist(bundle, 'ai.test.app', '3.2.1')
-    expect(readMacAppIdentity(fakeCommands().run, bundle)).toEqual({
+    expect(await readMacAppIdentity(fakeCommands().run, bundle)).toEqual({
       identifier: 'ai.test.app',
       version: '3.2.1',
       executable: 'App',
@@ -294,25 +295,25 @@ describe('readMacAppIdentity', () => {
     })
   })
 
-  it('treats an unsigned or ad-hoc bundle as having no team instead of failing', () => {
+  it('treats an unsigned or ad-hoc bundle as having no team instead of failing', async () => {
     const root = makeTempDirectory()
     const bundle = join(root, 'X.app')
     writeInfoPlist(bundle, 'ai.test.app', '3.2.1')
     const unsigned = fakeCommands()
     unsigned.failing.add('codesign')
-    expect(readTeamIdentifier(unsigned.run, bundle)).toBeUndefined()
+    expect(await readTeamIdentifier(unsigned.run, bundle)).toBeUndefined()
     const adHoc = fakeCommands()
     adHoc.teamsFor = () => undefined
-    expect(readTeamIdentifier(adHoc.run, bundle)).toBeUndefined()
-    expect(readMacAppIdentity(unsigned.run, bundle).teamIdentifier).toBeUndefined()
+    expect(await readTeamIdentifier(adHoc.run, bundle)).toBeUndefined()
+    expect((await readMacAppIdentity(unsigned.run, bundle)).teamIdentifier).toBeUndefined()
   })
 
-  it('rejects something that is not an application bundle', () => {
+  it('rejects something that is not an application bundle', async () => {
     const root = makeTempDirectory()
     const bundle = join(root, 'X.app')
     mkdirSync(join(bundle, 'Contents'), { recursive: true })
     writeFileSync(join(bundle, 'Contents', 'Info.plist'), '<plist version="1.0"><dict/></plist>', 'utf8')
-    expect(() => readMacAppIdentity(fakeCommands().run, bundle)).toThrow(/does not look like an application bundle/u)
+    await expect(readMacAppIdentity(fakeCommands().run, bundle)).rejects.toThrow(/does not look like an application bundle/u)
   })
 })
 
@@ -378,7 +379,7 @@ describe('updateSidecarPaths', () => {
 })
 
 describe('clearMacosUpdateLeftovers', () => {
-  it('removes only this application\'s staging/backup siblings and detaches the image', () => {
+  it('removes only this application\'s staging/backup siblings and detaches the image', async () => {
     const root = makeTempDirectory()
     const bundle = join(root, 'X.app')
     writeInfoPlist(bundle, 'ai.test.app', '1.0.0')
@@ -392,7 +393,7 @@ describe('clearMacosUpdateLeftovers', () => {
     mkdirSync(mountPoint)
     const commands = fakeCommands()
 
-    clearMacosUpdateLeftovers(bundle, mountPoint, commands.run)
+    await clearMacosUpdateLeftovers(bundle, mountPoint, commands.run)
 
     expect(existsSync(join(root, '.X.app.update-9.9.9.app'))).toBe(false)
     expect(existsSync(join(root, '.X.app.backup-9.9.9.app'))).toBe(false)
@@ -403,7 +404,7 @@ describe('clearMacosUpdateLeftovers', () => {
 
     // 反向对照：没有挂载点就不该有任何命令。
     const quiet = fakeCommands()
-    clearMacosUpdateLeftovers(bundle, join(root, 'never-mounted'), quiet.run)
+    await clearMacosUpdateLeftovers(bundle, join(root, 'never-mounted'), quiet.run)
     expect(quiet.calls).toEqual([])
   })
 })
@@ -527,21 +528,21 @@ describe('prepareMacosInPlaceUpdate', () => {
 })
 
 describe('hasSpaceForUpdate', () => {
-  it('requires room for a full second copy', () => {
+  it('requires room for a full second copy', async () => {
     const root = makeTempDirectory()
     const huge = fakeCommands()
     huge.kilobytes = Number.MAX_SAFE_INTEGER
-    expect(hasSpaceForUpdate(huge.run, root, root)).toBe(false)
+    expect(await hasSpaceForUpdate(huge.run, root, root)).toBe(false)
     const tiny = fakeCommands()
     tiny.kilobytes = 1
-    expect(hasSpaceForUpdate(tiny.run, root, root)).toBe(true)
+    expect(await hasSpaceForUpdate(tiny.run, root, root)).toBe(true)
   })
 
-  it('lets the copy fail on its own when the size cannot be read', () => {
+  it('lets the copy fail on its own when the size cannot be read', async () => {
     const root = makeTempDirectory()
     const broken = fakeCommands()
     broken.kilobytes = Number.NaN
-    expect(hasSpaceForUpdate(broken.run, root, root)).toBe(true)
+    expect(await hasSpaceForUpdate(broken.run, root, root)).toBe(true)
   })
 })
 
@@ -819,16 +820,16 @@ describe('update bookkeeping', () => {
     expect(readMacosUpdateRecord(userDataPath)).toBeUndefined()
   })
 
-  it('removes the backup and tolerates a missing one', () => {
+  it('removes the backup and tolerates a missing one', async () => {
     const root = makeTempDirectory()
     const backup = join(root, '.X.app.backup-2.0.0.app')
     mkdirSync(backup)
     // 显式给"无匹配"（`pgrep` 退出码 1）：占用判据是 fail-closed，缺省替身回答不了它。
-    const idle: MacosCommandRunner = () => { throw new MacosCommandFailure('pgrep: no match', 1) }
-    removeMacosUpdateBackup(backup, () => {}, idle)
+    const idle: MacosCommandRunner = async () => { throw new MacosCommandFailure('pgrep: no match', 1) }
+    await removeMacosUpdateBackup(backup, () => {}, idle)
     expect(existsSync(backup)).toBe(false)
-    expect(() => removeMacosUpdateBackup(join(root, 'gone'), () => {}, idle)).not.toThrow()
-    expect(() => removeMacosUpdateBackup('')).not.toThrow()
+    await expect(removeMacosUpdateBackup(join(root, 'gone'), () => {}, idle)).resolves.toBeUndefined()
+    await expect(removeMacosUpdateBackup('')).resolves.toBeUndefined()
   })
 })
 
@@ -950,6 +951,29 @@ describe('macOS in-place update audit fixes (2026-10-12)', () => {
     expect(preparation).toEqual({ kind: 'fallback', reason: 'image-busy' })
   })
 
+  it.each(['plutil', 'codesign', 'du'])('D-3: a %s timeout after mounting falls back and detaches the image', async (slow) => {
+    const { root, current, commands } = stageFixture()
+    const { mountPoint } = macosUpdatePaths(join(root, 'userData'))
+    const run: MacosCommandRunner = async (command, args) => {
+      // 只让**影像里那一份**超时：当前应用的身份读取照常（挂载之后才是这条路径）。
+      if (command === slow && args.some(arg => arg.startsWith(mountPoint))) {
+        commands.calls.push({ command, args })
+        throw new MacosCommandTimeout(`${command} timed out (injected)`)
+      }
+      return await commands.run(command, args)
+    }
+    const preparation = await prepareMacosInPlaceUpdate({
+      ...prepareBase,
+      executablePath: join(current, 'Contents', 'MacOS', 'App'),
+      installerPath: join(root, 'update.dmg'),
+      version: 'v1.1.0',
+      userDataPath: join(root, 'userData'),
+      run,
+    })
+    expect(preparation).toEqual({ kind: 'fallback', reason: 'command-timeout' })
+    expect(commands.calls.some(call => call.command === 'hdiutil' && call.args[0] === 'detach')).toBe(true)
+  })
+
   it('A15: stops retrying a version that already failed the allowed number of times', async () => {
     const { root, current, commands } = stageFixture()
     const paths = macosUpdatePaths(join(root, 'userData'))
@@ -982,18 +1006,18 @@ describe('macOS in-place update audit fixes (2026-10-12)', () => {
     expect(readMacosUpdateFailureCount(userDataPath, '1.2.0')).toBe(0)
   })
 
-  it('A4: sweeps the .broken leftover the old shape never matched', () => {
+  it('A4: sweeps the .broken leftover the old shape never matched', async () => {
     const root = makeTempDirectory()
     const applications = join(root, 'Applications')
     const bundle = join(applications, 'X.app')
     mkdirSync(bundle, { recursive: true })
     const broken = join(applications, '.X.app.update-2.0.0.app.broken')
     mkdirSync(broken, { recursive: true })
-    clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), () => '')
+    await clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), async () => '')
     expect(existsSync(broken)).toBe(false)
   })
 
-  it('A2: keeps the backup the failure report names', () => {
+  it('A2: keeps the backup the failure report names', async () => {
     const root = makeTempDirectory()
     const applications = join(root, 'Applications')
     const bundle = join(applications, 'X.app')
@@ -1002,14 +1026,14 @@ describe('macOS in-place update audit fixes (2026-10-12)', () => {
     mkdirSync(backup, { recursive: true })
     // 审计复核 P1：占用判据搬进了清理函数（原来只有 removeMacosUpdateBackup 有，
     // 而清理发生在它之前 ⇒ 保护等于没有）。
-    const busy: MacosCommandRunner = () => '4242\n'
-    clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), busy, () => {}, {})
+    const busy: MacosCommandRunner = async () => '4242\n'
+    await clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), busy, () => {}, {})
     expect(existsSync(backup)).toBe(true)
     // `keep` 仍然管用（失败要通报的那一份）；无人占用时照旧清掉。
-    const idle: MacosCommandRunner = () => { throw new MacosCommandFailure('pgrep: no match', 1) }
-    clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), idle, () => {}, { keep: backup })
+    const idle: MacosCommandRunner = async () => { throw new MacosCommandFailure('pgrep: no match', 1) }
+    await clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), idle, () => {}, { keep: backup })
     expect(existsSync(backup)).toBe(true)
-    clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), idle)
+    await clearMacosUpdateLeftovers(bundle, join(root, 'missing-mount'), idle)
     expect(existsSync(backup)).toBe(false)
   })
 
@@ -1026,23 +1050,23 @@ describe('macOS in-place update audit fixes (2026-10-12)', () => {
     expect(existsSync(join(scripts, 'unrelated.sh'))).toBe(true)
   })
 
-  it('A10: keeps a backup that a process is still running from', () => {
+  it('A10: keeps a backup that a process is still running from', async () => {
     const root = makeTempDirectory()
     const backup = join(root, '.X.app.backup-2.0.0.app')
     mkdirSync(backup, { recursive: true })
-    const inUse: MacosCommandRunner = () => ''
+    const inUse: MacosCommandRunner = async () => ''
     const messages: string[] = []
-    removeMacosUpdateBackup(backup, message => messages.push(message), inUse)
+    await removeMacosUpdateBackup(backup, message => messages.push(message), inUse)
     expect(existsSync(backup)).toBe(true)
     expect(messages.join('\n')).toContain('kept the backup')
     // `pgrep` 的真实"无匹配"是**退出码 1**：只有这一种答案才算没人占用（fail-closed）。
-    const idle: MacosCommandRunner = () => { throw new MacosCommandFailure('pgrep: no match', 1) }
-    removeMacosUpdateBackup(backup, message => messages.push(message), idle)
+    const idle: MacosCommandRunner = async () => { throw new MacosCommandFailure('pgrep: no match', 1) }
+    await removeMacosUpdateBackup(backup, message => messages.push(message), idle)
     expect(existsSync(backup)).toBe(false)
     // 其它失败（`pgrep` 不存在、被信号打断）一律按**占用**处理 —— 方向不能朝删除。
-    const broken: MacosCommandRunner = () => { throw new Error('spawnSync pgrep ENOENT') }
+    const broken: MacosCommandRunner = async () => { throw new Error('spawn pgrep ENOENT') }
     mkdirSync(backup, { recursive: true })
-    removeMacosUpdateBackup(backup, message => messages.push(message), broken)
+    await removeMacosUpdateBackup(backup, message => messages.push(message), broken)
     expect(existsSync(backup)).toBe(true)
   })
 

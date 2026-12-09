@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyPinnedFingerprintsFromEnv, installCertificateVerification, sha256Fingerprint } from '../src/server-connector/tls.ts'
+import { applyPinnedFingerprintsFromEnv, checkFingerprint, installCertificateVerification, saveFingerprint, sha256Fingerprint } from '../src/server-connector/tls.ts'
 
 /** Minimal Electron-session-like shim with a controllable verify proc. */
 function mockSession() {
@@ -40,12 +40,12 @@ describe('installCertificateVerification (TOFU hardening, P1-3)', () => {
       onUnknownFingerprint: (host, fp) => { unknown.push(`${host}:${fp.slice(0, 8)}`) },
     })
     let result: number | null = null
-    session.invoke({ hostname: 'zeokeel.example.com', port: 443, certificate: fakeCert() }, (r) => { result = r })
+    session.invoke({ hostname: 'zeokeel.example.com', certificate: fakeCert() }, (r) => { result = r })
     expect(result).toBe(-2) // rejected
     expect(unknown.length).toBe(1) // surfaced for human approval
     // nothing persisted: a second connect is still unknown → still rejected
     let second: number | null = null
-    session.invoke({ hostname: 'zeokeel.example.com', port: 443, certificate: fakeCert() }, (r) => { second = r })
+    session.invoke({ hostname: 'zeokeel.example.com', certificate: fakeCert() }, (r) => { second = r })
     expect(second).toBe(-2)
   })
 
@@ -58,7 +58,7 @@ describe('installCertificateVerification (TOFU hardening, P1-3)', () => {
     const session = mockSession()
     await installCertificateVerification(store, { getSession: () => session })
     let result: number | null = null
-    session.invoke({ hostname: 'zeokeel.example.com', port: 443, certificate: cert }, (r) => { result = r })
+    session.invoke({ hostname: 'zeokeel.example.com', certificate: cert }, (r) => { result = r })
     expect(result).toBe(0)
   })
 
@@ -74,7 +74,7 @@ describe('installCertificateVerification (TOFU hardening, P1-3)', () => {
     })
     let result: number | null = null
     // A different certificate than the pinned one.
-    session.invoke({ hostname: 'zeokeel.example.com', port: 443, certificate: fakeCert([9, 9, 9]) }, (r) => { result = r })
+    session.invoke({ hostname: 'zeokeel.example.com', certificate: fakeCert([9, 9, 9]) }, (r) => { result = r })
     expect(result).toBe(-2)
     expect(mismatches.length).toBe(1)
   })
@@ -85,7 +85,7 @@ describe('installCertificateVerification (TOFU hardening, P1-3)', () => {
     const session = mockSession()
     await installCertificateVerification(store, { getSession: () => session })
     let result: number | null = null
-    session.invoke({ hostname: '', port: 443, certificate: fakeCert() }, (r) => { result = r })
+    session.invoke({ hostname: '', certificate: fakeCert() }, (r) => { result = r })
     expect(result).toBe(-2)
   })
 })
@@ -98,7 +98,7 @@ describe('无 pin 时不干预 TLS（2026-09-11 定案：默认校验优先）',
     const store = tmpStore() // 空库
     const session = mockSession()
     await installCertificateVerification(store, { getSession: () => session })
-    expect(() => session.invoke({ hostname: 'x.example.com', port: 443, certificate: fakeCert() }, () => {}))
+    expect(() => session.invoke({ hostname: 'x.example.com', certificate: fakeCert() }, () => {}))
       .toThrow(/verify proc not installed/u)
   })
 
@@ -109,7 +109,7 @@ describe('无 pin 时不干预 TLS（2026-09-11 定案：默认校验优先）',
     await installCertificateVerification(store, { getSession: () => session })
     let result: number | null = null
     session.invoke(
-      { hostname: 'harness.example.com', port: 443, certificate: fakeCert(), verificationResult: 'net::OK' },
+      { hostname: 'harness.example.com', certificate: fakeCert(), verificationResult: 'net::OK' },
       (r) => { result = r },
     )
     expect(result).toBe(0)
@@ -132,7 +132,7 @@ describe('TLS 接线复核 (F13)', () => {
     for (const verdict of ['net::OK', 'OK', 0]) {
       let result: number | null = null
       session.invoke(
-        { hostname: 'harness.example.com', port: 443, certificate: fakeCert(), verificationResult: verdict, isIssuedByKnownRoot: true },
+        { hostname: 'harness.example.com', certificate: fakeCert(), verificationResult: verdict, isIssuedByKnownRoot: true },
         (r) => { result = r },
       )
       expect(result, `verificationResult=${JSON.stringify(verdict)} 应直接放行`).toBe(0)
@@ -141,7 +141,7 @@ describe('TLS 接线复核 (F13)', () => {
     // 平台不信任(net::CERT_*)时不得放行,且不写库
     let untrusted: number | null = null
     session.invoke(
-      { hostname: 'harness.example.com', port: 443, certificate: fakeCert([7, 7]), verificationResult: 'net::CERT_AUTHORITY_INVALID' },
+      { hostname: 'harness.example.com', certificate: fakeCert([7, 7]), verificationResult: 'net::CERT_AUTHORITY_INVALID' },
       (r) => { untrusted = r },
     )
     expect(untrusted).toBe(-2)
@@ -158,7 +158,7 @@ describe('TLS 接线复核 (F13)', () => {
     })
     let result: number | null = null
     session.invoke(
-      { hostname: 'official.example.com', port: 443, certificate: fakeCert(), verificationResult: 0 },
+      { hostname: 'official.example.com', certificate: fakeCert(), verificationResult: 0 },
       (r) => { result = r },
     )
     expect(result).toBe(0)
@@ -176,7 +176,7 @@ describe('TLS 接线复核 (F13)', () => {
     const session = mockSession()
     await installCertificateVerification(store, { getSession: () => session })
     let result: number | null = null
-    session.invoke({ hostname: 'self.example.com', port: 8443, certificate: cert }, (r) => { result = r })
+    session.invoke({ hostname: 'self.example.com', certificate: cert }, (r) => { result = r })
     expect(result).toBe(0)
   })
 
@@ -186,5 +186,55 @@ describe('TLS 接线复核 (F13)', () => {
       ZEOKEEL_TLS_PINS: 'host-only, bad=xyz, =nofp',
     } as NodeJS.ProcessEnv)
     expect(applied).toBe(0)
+  })
+})
+
+// AUDIT-2026-12-08 D-4：Electron `setCertificateVerifyProc` 的 Request 只有 hostname /
+// certificate / validatedCertificate / isIssuedByKnownRoot / verificationResult / errorCode，
+// **没有 port**。旧实现按 `host:port` 查库，按文档配置的 pin 永远匹配不上；旧用例手动塞
+// `port: 443` 是假绿。下面一律按真实形状（无 port）构造请求。
+describe('pin 键统一为 hostname（D-4）', () => {
+  function realRequest(hostname: string, cert: { data: string }) {
+    return { hostname, certificate: cert, validatedCertificate: cert, isIssuedByKnownRoot: false, verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID', errorCode: -202 }
+  }
+
+  it('按文档写的 host:port 形态 ZEOKEEL_TLS_PINS 对真实请求生效', async () => {
+    const store = tmpStore()
+    const cert = fakeCert()
+    const fp = sha256Fingerprint(Buffer.from(cert.data, 'base64'))
+    applyPinnedFingerprintsFromEnv(store, { ZEOKEEL_TLS_PINS: `Self.Example.com:8443=${fp}` } as NodeJS.ProcessEnv)
+    const session = mockSession()
+    await installCertificateVerification(store, { getSession: () => session })
+    let result: number | null = null
+    session.invoke(realRequest('self.example.com', cert), (r) => { result = r })
+    expect(result).toBe(0)
+  })
+
+  it('兼容存量指纹库里的 host:port 旧键（含 IPv6 方括号形态）', async () => {
+    const store = tmpStore()
+    const cert = fakeCert()
+    const fp = sha256Fingerprint(Buffer.from(cert.data, 'base64'))
+    writeFileSync(store, JSON.stringify({ fingerprints: { 'legacy.example.com:443': fp, '[2001:db8::1]:8443': fp } }), { mode: 0o600 })
+    const session = mockSession()
+    await installCertificateVerification(store, { getSession: () => session })
+    const results: number[] = []
+    session.invoke(realRequest('legacy.example.com', cert), (r) => { results.push(r) })
+    session.invoke(realRequest('[2001:db8::1]', cert), (r) => { results.push(r) })
+    expect(results).toEqual([0, 0])
+  })
+
+  it('saveFingerprint 写入后立即生效，且握手路径不再每次读盘', async () => {
+    const store = tmpStore()
+    const cert = fakeCert()
+    const fp = sha256Fingerprint(Buffer.from(cert.data, 'base64'))
+    saveFingerprint(store, 'cache.example.com:443', fp)
+    expect(checkFingerprint(store, 'cache.example.com', fp)).toBe('trusted')
+    // 绕过 API 直接改盘：握手判定走内存缓存，不受影响（= 不是每次握手都同步读+解析）。
+    writeFileSync(store, JSON.stringify({ fingerprints: {} }), { mode: 0o600 })
+    expect(checkFingerprint(store, 'cache.example.com', fp)).toBe('trusted')
+    // 经 API 写入会让缓存失效并重读。
+    saveFingerprint(store, 'other.example.com', fp)
+    expect(checkFingerprint(store, 'cache.example.com', fp)).toBe('unknown')
+    expect(checkFingerprint(store, 'other.example.com', fp)).toBe('trusted')
   })
 })

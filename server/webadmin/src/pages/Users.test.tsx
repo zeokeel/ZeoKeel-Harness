@@ -481,3 +481,43 @@ describe('写权限正向夹具(FIX-47 子泳道 B)', () => {
     expect(screen.queryByText(/只读视图/)).toBeNull()
   })
 })
+
+// AUDIT-2026-12-08 F-8：翻页此前用输入框里**未提交**的搜索词；读取失败时上一份成功的
+// 行仍留在表里且可操作（禁用/删除会打到与当前条件不符的人）。
+describe('Users 搜索词与失败态（F-8）', () => {
+  const pageOf = (users: { id: number; username: string }[], total: number) => ({
+    users: users.map((u) => ({ ...u, is_admin: false, status: 1, groups: [] })), total, page: 1, size: 20,
+  })
+
+  it('翻页沿用已应用的搜索词，不读输入框里未提交的值', async () => {
+    mockRequest.mockImplementation(async (path: string) => {
+      if (path.startsWith('/api/server/admin/users?page=')) return pageOf([{ id: 1, username: 'alice' }], 60)
+      return {}
+    })
+    render(<MemoryRouter future={ROUTER_FUTURE}><Users /></MemoryRouter>)
+    await screen.findByText('alice')
+    fireEvent.change(screen.getByPlaceholderText(/搜索/), { target: { value: 'zed' } })
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(mockRequest.mock.calls.some(([p]) => String(p).includes('page=2'))).toBe(true))
+    const page2 = mockRequest.mock.calls.map(([p]) => String(p)).filter((p) => p.includes('page=2'))
+    expect(page2[0]).not.toContain('q=zed')
+  })
+
+  it('读取失败时清空旧行（不留可操作的旧数据）', async () => {
+    let fail = false
+    mockRequest.mockImplementation(async (path: string) => {
+      if (path.startsWith('/api/server/admin/users?page=')) {
+        if (fail) throw new Error('用户列表读取失败')
+        return pageOf([{ id: 1, username: 'alice' }], 1)
+      }
+      return {}
+    })
+    render(<MemoryRouter future={ROUTER_FUTURE}><Users /></MemoryRouter>)
+    await screen.findByText('alice')
+    fail = true
+    fireEvent.change(screen.getByPlaceholderText(/搜索/), { target: { value: 'bob' } })
+    fireEvent.click(screen.getByRole('button', { name: '搜索' }))
+    expect(await screen.findByText(/用户列表读取失败/)).toBeInTheDocument()
+    expect(screen.queryByText('alice')).toBeNull()
+  })
+})

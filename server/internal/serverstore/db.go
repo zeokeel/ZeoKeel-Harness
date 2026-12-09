@@ -132,6 +132,9 @@ func openPG(dsn string) (*sql.DB, error) {
 		return nil, err
 	}
 	db := sql.OpenDB(&rewriteConnector{raw: connector})
+	// O-1：这个池的每条连接都在建立时钉了 search_path（pinConnSearchPath）⇒ 族内读写
+	// 不再需要逐事务 SET LOCAL，纯读不开事务（见 usage_ledger.go 的 poolPinsSearchPath）。
+	markSearchPathPinned(db)
 	// 启动竞态容忍:PG 与 server 并行拉起时(compose/CI 验证),连接可能撞上
 	// "database system is starting up"(SQLSTATE 57P03)。重试 30 次 × 1s,
 	// 逾期返回最后一次错误(服务端配合 CI docker.yml 的 Verify 步骤双保险)。

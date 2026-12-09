@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-09-wa-w12-diag-partial-index",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P3（W-12 防御性收口）：0092 的部分索引谓词是字面量 outcome <> 'ok'，而 diag 查询绑定 outcome <> $2；plan_cache_mode=auto 下 custom plan 仍能命中，但 force_generic_plan 部署会静默退化为非部分索引，失败稀少时又回到沿成功行扫描。",
+    "en": "AUDIT-2026-12-09 P3 (defensive W-12 follow-up): migration 0092's partial-index predicate is the literal outcome <> 'ok', while the diag query binds outcome <> $2; plan_cache_mode=auto still keeps a custom plan, but a force_generic_plan deployment silently loses the partial index and scans successful rows when failures are rare."
+  },
+  "modules": [
+    "server/internal/wasmapp/diag/diag.go",
+    "server/internal/wasmapp/diag/diag_test.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "RecentFailures 的 SQL 直接写字面量 'ok'（不再把 outcome 作为绑定参数），结果集/排序/limit 与修前逐行一致；PG18 上 EXPLAIN (GENERIC_PLAN) 选择 idx_wasm_call_events_app_failed，EXPLAIN EXECUTE 仍走该索引。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 -run 'TestRecentFailuresQueryUsesLiteralOutcomePredicate|TestRecentFailuresQueryHitsFailedPartialIndex' -v"
+    },
+    {
+      "criterion": "diag 包既有用例与迁移区间判据不回退（0092 文件不变）。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 && cd .. && node scripts/check-migration-range.mjs"
+    }
+  ],
+  "risk": "只影响“最近失败”查询的 SQL 文本；把常量写进 SQL 是安全的（不是用户输入）。0092 索引与迁移校验和不变，避免触发迁移修改纪律。",
+  "rollback": "git revert diag.go 的查询改动；无数据库迁移。",
+  "verification": [
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 -run 'TestRecentFailuresQueryUsesLiteralOutcomePredicate|TestRecentFailuresQueryHitsFailedPartialIndex' -v",
+      "result": "2 个用例 PASS（真 PG）：静态判据确认 SQL 含字面量 `outcome <> 'ok'`、无 `outcome <> $n`、占位符 2 个；计划级判据在 SET plan_cache_mode = force_generic_plan 下 EXPLAIN EXECUTE 命中 idx_wasm_call_events_app_failed。`ok … 0.520s`，EXIT=0。"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 && cd .. && node scripts/check-migration-range.mjs",
+      "result": "diag 全包 `ok … 0.849s`；check-migration-range.mjs 通过（0001–0092、84 个迁移与 migrations-checksums.json 逐条 sha256 一致）。EXIT=0。"
+    }
+  ]
+}

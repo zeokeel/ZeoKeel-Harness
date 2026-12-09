@@ -460,6 +460,21 @@ patch 持锁拒且内容一字未改、`approvePendingSkill` 持锁拒且待确�
 与 FIX-47 登记表两条新判据照跑。本轮实测：死代码 13 项全为 0、`dynamics.js` 不存在、锁接线 13 行
 （1 定义 + 4 import + 7 调用 + 1 注释引用）、`hostTrustFence` 9 处（与合并前一致）。
 
+### K. 2026-12-08 全量审计性能/正确性批（AUDIT-2026-12-08 C-5 / C-6 / C-8 / C-9；**合并上游后必须逐项复核**）
+
+- C-5 `src/client/advisor/advisor-store.ts`：`patch` 判等后才换快照、通知订阅者；`document.hidden`
+  时不排下一轮 `/events` 轮询，`visibilitychange` 恢复。回归 `tests/advisor-store-poll-idle.test.js`。
+- C-6 `src/client/context-meter-warn.ts`、`src/client/session-filter.ts`：body 观察器回调 rAF 合并。
+  回归 `tests/enhance-observer-coalesce.test.js`。
+- C-8 `lib/coi/skills-sync.js`：`skillContentChecksum` 遍历顺序改为码点序（不再用依赖区域设置的
+  `localeCompare`），与企业侧 `computeSkillContentHash` 同步；`pluginContentDirty` 对修复前写下的
+  基准按旧顺序再认一次。回归 `tests/skill-checksum-order.test.js`（两侧对拍仍是 enterprise 的
+  `skill-channel-parity.spec.ts`）。
+- C-9 `lib/store.js` / `lib/review.js`：`SuggestionQueue.append` 未到上限时原位追加一行
+  （`appendFileSafeAt`），队列上限 `SUGGESTIONS_MAX = 500`（`enqueueSuggestion` 同样裁剪，淘汰最旧）。
+  回归 `tests/suggestion-queue-append-cap.test.js`。
+- client 侧改动已按上文流程重建 `lib/client.js`（esbuild 0.28.2，重建前对未改源码逐字节复现入库产物）。
+
 ## 验证
 
 - 插件自带测试：**1263 例（1262 pass / 0 fail / 1 skipped）**（2026-10-25 合并上游 `v26092802`

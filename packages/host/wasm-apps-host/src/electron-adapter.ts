@@ -171,6 +171,17 @@ export function registerAppScheme(scheme: string = DEFAULT_APP_SCHEME): void {
 export const PLATFORM_FETCH_MAX_REDIRECTS = 5
 
 /**
+ * 平台出站的**本地**响应上限（AUDIT-2026-12-08 H-6）。
+ *
+ * 修前整体缓冲、没有上限：服务端的上限只约束守规矩的平台，一个异常/被劫持的上游
+ * 可以把任意多字节灌进主进程内存。取 8 MiB：应用响应体单帧上限 1 MiB（base64 后
+ * ~1.4 MiB 信封）与打开校验/proof 签发的小 JSON 都远在其下，留足余量给目录类响应。
+ * 超限是**拒绝**而不是截断：三个调用点都要解析完整 JSON，截断的信封只会变成一条
+ * 更难懂的"无法识别的响应"。
+ */
+export const PLATFORM_FETCH_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+/**
  * 平台出站（**唯一实现**）：`net.request`（主进程原始 HTTP 客户端），**不是**
  * `session.fetch`。
  *
@@ -290,7 +301,23 @@ export function createPlatformFetch(target: ElectronSession = session.defaultSes
       })
       request.on('response', (response) => {
         const chunks: Buffer[] = []
-        response.on('data', (chunk: Buffer) => { chunks.push(Buffer.from(chunk)) })
+        let received = 0
+        response.on('data', (chunk: Buffer) => {
+          if (settled) return
+          received += chunk.byteLength
+          if (received > PLATFORM_FETCH_MAX_RESPONSE_BYTES) {
+            fail(new Error(`createPlatformFetch: response exceeds ${String(PLATFORM_FETCH_MAX_RESPONSE_BYTES)} bytes (${url})`))
+            chunks.length = 0
+            try {
+              request.abort()
+            } catch {
+              // abort 的异常不影响已给出的结论。
+            }
+            return
+          }
+          // H-5：Electron 每次交来的都是独立的 Buffer，不再逐块复制（拼接时 concat 已复制一次）。
+          chunks.push(chunk)
+        })
         response.on('error', fail)
         response.on('end', () => {
           if (settled) return
@@ -380,7 +407,8 @@ function buildResponse(status: number, statusMessage: string, raw: Record<string
   }
   // 204/304 与空体在 `Response` 构造上语义不同：带 body 会直接抛。
   const empty = body.length === 0 || status === 204 || status === 304
-  return new Response(empty ? null : new Uint8Array(body), {
+  // H-5：直接用 concat 结果的视图，不再整体再复制一遍。
+  return new Response(empty ? null : new Uint8Array(body.buffer as ArrayBuffer, body.byteOffset, body.byteLength), {
     status,
     ...(statusMessage === '' ? {} : { statusText: statusMessage }),
     headers,

@@ -271,6 +271,12 @@ describe('automatic silent connect', () => {
     expect(typeof row?.error).toBe('string')
     expect(row?.request).toBeNull()
     // Diagnostics: one fixed-shape line, and no assertion/token material leaks.
+    // The automatic attempt runs after restore has written `unauthorized`, so
+    // its report can land a tick later on a loaded runner: wait for it rather
+    // than racing it (observed flaking under a parallel gate, 2026-12-08).
+    await vi.waitFor(() => {
+      expect(harness.warns.some(line => line.includes('silent-auth unavailable'))).toBe(true)
+    }, { timeout: 10_000 })
     const report = harness.warns.find(line => line.includes('silent-auth unavailable'))
     expect(report).toContain(`id=${CONNECTOR_ID}`)
     expect(harness.warns.join('\n')).not.toContain(ASSERTION)

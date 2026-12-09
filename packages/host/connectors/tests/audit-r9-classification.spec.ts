@@ -106,7 +106,7 @@ async function rowAfterConnect(
   return row
 }
 
-it('a policy-blocked authorize/token endpoint published by discovery stays `unauthorized`', async () => {
+it('a policy-blocked (non-http(s)) authorize/token endpoint published by discovery stays `unauthorized`', async () => {
   globalThis.fetch = (async (input: unknown) => {
     const url = String(input)
     if (url === 'https://mcp.example/mcp') {
@@ -124,8 +124,9 @@ it('a policy-blocked authorize/token endpoint published by discovery stays `unau
     if (url.startsWith('https://as.example/.well-known/oauth-authorization-server')) {
       return new Response(JSON.stringify({
         issuer: 'https://as.example',
-        authorization_endpoint: 'https://169.254.169.254/authorize',
-        token_endpoint: 'https://169.254.169.254/token',
+        // Since 2026-12-08 no address class is refused; a non-http(s) scheme is.
+        authorization_endpoint: 'ftp://as.example/authorize',
+        token_endpoint: 'ftp://as.example/token',
       }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
     throw new Error(`unexpected fetch ${url}`)
@@ -156,7 +157,7 @@ it('a policy-blocked authorize/token endpoint published by discovery stays `unau
 
   expect(row.status).toBe('unauthorized')
   expect(row.errorCode).toBe('auth-required')
-  expect(String(row.error)).toMatch(/169\.254\.169\.254|内网|链路本地|元数据/u)
+  expect(String(row.error)).toMatch(/ftp:\/\/as\.example/u)
   expectResolverConsulted()
 }, 20_000)
 

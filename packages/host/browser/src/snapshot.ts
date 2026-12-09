@@ -48,19 +48,12 @@ const SNAPSHOT_ELEMENT_COUNT_EXTRA = 1_000
  * roots (a hostile page must not turn a snapshot into an O(page) walk). */
 const SNAPSHOT_SHADOW_SCAN_CAP = 20_000
 /** Model-facing cap on one snapshot element's text (the probe's documented
- * "200 chars", 2026-10-23). Applied by {@link extractSnapshot} AFTER the caller's value
- * projection, never inside the page (R7). */
+ * "200 chars", 2026-10-23). Applied host-side by {@link extractSnapshot}. */
 export const SNAPSHOT_TEXT_LIMIT = 200
 /**
- * Page-side cap on one element's text (R7, 2026-09-13).
- *
- * Deliberately far above {@link SNAPSHOT_TEXT_LIMIT}: the model-facing 80-char
- * window used to be applied INSIDE the probe, i.e. before the host could redact
- * the tab's injected values — a credential straddling the window came back as a
- * plaintext tail fragment (`Audit note: …S3cr3tPass`) that no value rule could
- * recognize. The probe still needs a bound (a hostile page could otherwise ship
- * a megabyte of `innerText` per element over CDP); the real cap now runs
- * host-side, after redaction.
+ * Page-side cap on one element's text (R7, 2026-09-13): a hostile page could
+ * otherwise ship a megabyte of `innerText` per element over CDP. The
+ * model-facing {@link SNAPSHOT_TEXT_LIMIT} cut runs host-side.
  */
 const ELEMENT_TEXT_CAP = 4_096
 
@@ -343,8 +336,7 @@ export interface SnapshotExtrasOptions {
  *   (`#outer >>> #inner >>> a`). `>>>` means SHADOW boundary only.
  * - frames: entries carry `frame: N` and a selector **local to that frame**
  *   (never `#iframe >>> …`, which would be a shadow token).
- * - text is cut only loosely here (2048) so the HOST can redact before the
- *   model-facing 200-char slice (R7: redact first, cut second).
+ * - text is cut only loosely here; the model-facing 200-char slice is host-side.
  * - `visible` / `disabled` are computed, never hard-coded.
  * @param includeShadow - walk open shadow roots.
  * @param includeFrames - walk same-origin iframes.
@@ -541,12 +533,6 @@ function normalizeProbeValue(raw: unknown, limit: number): { entries: unknown[],
  * given CDP session. Bounded to `snapshotLimit` entries; each entry carries a
  * stable `index` (1-based) that click/type/select target.
  *
- * `projectText` (R7, 2026-09-13) is the caller's model-facing value projection
- * (the runtime passes the tab's secret redactor). It runs on the FULL element
- * text and the {@link SNAPSHOT_TEXT_LIMIT} cap is applied afterwards, so a
- * credential that straddles the cap is masked whole instead of being clipped
- * into a plaintext fragment.
- *
  * 2026-09-15 审计 P2：另有 {@link extractSnapshotWithMeta} 返回命中总数与
  * 截断/盲区统计（数出"另有 N 个元素未列出、M 个子帧与 shadow root 未包含"）。
  * 本函数保持原返回类型（`BrowserSnapshotElement[]`），是它的薄封装。
@@ -554,33 +540,14 @@ function normalizeProbeValue(raw: unknown, limit: number): { entries: unknown[],
 export async function extractSnapshot(
   send: <T>(method: string, params?: Record<string, unknown>) => Promise<T>,
   snapshotLimit = SNAPSHOT_LIMIT,
-  projectText: (text: string, context: SnapshotTextContext) => string = (text) => text,
 ): Promise<BrowserSnapshotElement[]> {
-  return (await extractSnapshotWithMeta(send, snapshotLimit, projectText)).elements
-}
-
-/**
- * What the host knows about one element text when it redacts it
- * (2026-09-15 审计 P1「>1024 的长凭据只剩头部」).
- *
- * The probe cuts every element's text at {@link ELEMENT_TEXT_CAP} **page-side**,
- * i.e. before the host can redact it. For a credential longer than that cap which
- * sits inside a longer text, the head therefore survives as a fragment no value
- * rule can recognize (`out.includes(secret)` is false, the text is not itself a
- * prefix of the secret). The redactor is told when the cut may have happened so
- * it can mask the tail instead of guessing (R-4/F-2 refused to guess from the
- * text alone, and that refusal stands: without this flag nothing changes).
- */
-export interface SnapshotTextContext {
-  /** The probe's cap was hit, so the text may end in the head of a value. */
-  truncated: boolean
+  return (await extractSnapshotWithMeta(send, snapshotLimit)).elements
 }
 
 /** {@link extractSnapshot} plus the counts/blind-spot metadata. */
 export async function extractSnapshotWithMeta(
   send: <T>(method: string, params?: Record<string, unknown>) => Promise<T>,
   snapshotLimit = SNAPSHOT_LIMIT,
-  projectText: (text: string, context: SnapshotTextContext) => string = (text) => text,
 ): Promise<SnapshotExtraction> {
   const limit = Math.max(1, Math.min(snapshotLimit, SNAPSHOT_MAX_LIMIT))
   const result = await send<{ result?: { value?: unknown }, exceptionDetails?: unknown }>('Runtime.evaluate', {
@@ -601,13 +568,10 @@ export async function extractSnapshotWithMeta(
     if (typeof entry !== 'object' || entry === null) continue
     const { kind, text, selector, visible, disabled } = entry as Record<string, unknown>
     if (typeof kind !== 'string' || typeof selector !== 'string') continue
-    const rawText = typeof text === 'string' ? text.slice(0, ELEMENT_TEXT_CAP) : ''
     out.push({
       index: out.length + 1,
       kind: ['link', 'button', 'input', 'select', 'textarea', 'other'].includes(kind) ? kind as BrowserSnapshotElement['kind'] : 'other',
-      // Redact first, cut second (R7): the model-facing cap must not slice a
-      // credential into a fragment no value rule can recognize.
-      text: projectText(rawText, { truncated: rawText.length >= ELEMENT_TEXT_CAP }).slice(0, SNAPSHOT_TEXT_LIMIT),
+      text: typeof text === 'string' ? text.slice(0, SNAPSHOT_TEXT_LIMIT) : '',
       selector,
       visible: visible === true,
       disabled: disabled === true,
@@ -622,23 +586,19 @@ export async function extractSnapshotWithMeta(
   }
 }
 
-/** One text extraction: the (projected, capped) text plus whether the cap cut
- * it — measured here, never guessed by the caller (2026-09-15 审计 P2). */
+/** One text extraction: the capped text plus whether the cap cut it —
+ * measured here, never guessed by the caller (2026-09-15 审计 P2). */
 export interface TextExtraction {
   text: string
-  /** The page text was longer than the effective cap (or the projected text
-   * still is): characters of the document did not come back. */
+  /** The page text was longer than the effective cap: characters of the
+   * document did not come back. */
   truncated: boolean
-  /** Length of the PAGE text, before projection and before the cap. */
+  /** Length of the PAGE text, before the cap. */
   total: number
 }
 
 /**
  * Extract visible text of the page (or of `selector` when given).
- *
- * `projectText` (R7, 2026-09-13) runs on the WHOLE extracted text and the cap is
- * applied afterwards: the previous order (slice at the cap, then redact) left the
- * first characters of a credential that straddled the cap in cleartext.
  *
  * 2026-09-15 审计 P2：截断标记由这里（唯一知道投影前长度与生效上限的地方）
  * 算出来，工具不再用 `Math.min(textLimit, 硬顶)` 自己推算。
@@ -647,7 +607,6 @@ export async function extractTextWithMeta(
   send: <T>(method: string, params?: Record<string, unknown>) => Promise<T>,
   selector: string | undefined,
   textLimit = TEXT_LIMIT,
-  projectText: (text: string) => string = (text) => text,
 ): Promise<TextExtraction> {
   const expression = selector === undefined || selector.trim() === ''
     ? `(document.body ? document.body.innerText : '')`
@@ -665,14 +624,10 @@ export async function extractTextWithMeta(
   }
   const text = typeof result.result?.value === 'string' ? result.result.value : ''
   const limit = effectiveTextLimit(textLimit)
-  const projected = projectText(text)
-  // 2026-09-15 审计 P2（真实 truncated）：两条路径都要算。
-  //  · `text.length > limit`：页面文本本身就超过生效上限 ⇒ 无论擦除与否都有
-  //    字符留在页面上（`textLimit=65536` + 40000 字符的实测形状走这条）。
-  //  · `projected.length > limit`：擦除**之后**仍然超长 ⇒ 这次返回被切了尾巴。
-  // 旧实现把判定放在工具里用 `text.length >= runtime.options.textLimit` 推算，
-  // 上限取错（配置值 vs 生效的硬顶）且 `>=` 在"恰好等于上限、其实没截断"时误报。
-  return { text: projected.slice(0, limit), truncated: text.length > limit || projected.length > limit, total: text.length }
+  // 2026-09-15 审计 P2（真实 truncated）：按**生效**上限判定，且严格大于——
+  // 旧实现在工具里用 `text.length >= runtime.options.textLimit` 推算，上限取错
+  // （配置值 vs 生效的硬顶）且"恰好等于上限、其实没截断"时误报。
+  return { text: text.slice(0, limit), truncated: text.length > limit, total: text.length }
 }
 
 /** {@link extractTextWithMeta}'s text half (unchanged string contract). */
@@ -680,7 +635,6 @@ export async function extractText(
   send: <T>(method: string, params?: Record<string, unknown>) => Promise<T>,
   selector: string | undefined,
   textLimit = TEXT_LIMIT,
-  projectText: (text: string) => string = (text) => text,
 ): Promise<string> {
-  return (await extractTextWithMeta(send, selector, textLimit, projectText)).text
+  return (await extractTextWithMeta(send, selector, textLimit)).text
 }

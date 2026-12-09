@@ -202,22 +202,6 @@ describe('P1-20 browser_eval awaits promise results', () => {
 
 // ---------------------------------------------------------------- P1-18
 
-describe('P1-18 cookie-shaped eval results are masked', () => {
-  it('masks `k=v; k2=v2` cookie strings whole', () => {
-    expect(serializeEvalResult('sid=abc123; theme=dark')).toBe('"****"')
-    expect(serializeEvalResult({ cookie: 'a=1; b=2; c=3' })).toBe('{"cookie":"****"}')
-    expect(serializeEvalResult(['session=xyz; Path=/; HttpOnly'])).toBe('["****"]')
-  })
-
-  it('masks a single session/CSRF cookie pair but keeps ordinary text', () => {
-    expect(serializeEvalResult('jsessionid=ABC123')).toBe('"****"')
-    expect(serializeEvalResult('csrftoken=abcdef')).toBe('"****"')
-    expect(serializeEvalResult('theme=dark')).toBe('"theme=dark"')
-    expect(serializeEvalResult('page 3 of 10; results')).toBe('"page 3 of 10; results"')
-    expect(serializeEvalResult('k=1')).toBe('"k=1"')
-  })
-})
-
 // ---------------------------------------------------------------- P1-19
 
 describe('P1-19 op log is per-account', () => {

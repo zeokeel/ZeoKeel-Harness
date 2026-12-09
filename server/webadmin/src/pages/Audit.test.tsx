@@ -144,6 +144,44 @@ describe('按应用查审计（WASM 平台审计的 app 维度）', () => {
   })
 })
 
+// AUDIT-2026-12-08 F-5：应用筛选此前同时走 applyFilter 的直接 load 与 effect 两路（一次
+// 筛选两发请求）；每次翻页还会顺带重拉一次保留策略。
+describe('审计请求次数（F-5）', () => {
+  const auditCalls = () => mockRequest.mock.calls.map(([p]) => String(p)).filter((p) => p.includes('/audit?'))
+  const settingsCalls = () => mockRequest.mock.calls.filter(([p]) => String(p) === AUDIT_SETTINGS_PATH).length
+
+  it('应用一次筛选只发一次审计查询；同条件再点一次也照常重查（一次）', async () => {
+    render(<Audit />)
+    await waitForAuditRows(LOGS.length)
+    const before = auditCalls().length
+    fireEvent.change(screen.getByLabelText('按应用 ID 过滤'), { target: { value: 'app-a' } })
+    fireEvent.click(screen.getByRole('button', { name: '筛选' }))
+    await waitFor(() => expect(auditCalls().length).toBe(before + 1))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(auditCalls().length).toBe(before + 1)
+
+    fireEvent.click(screen.getByRole('button', { name: '筛选' }))
+    await waitFor(() => expect(auditCalls().length).toBe(before + 2))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(auditCalls().length).toBe(before + 2)
+  })
+
+  it('保留策略只在挂载时读一次，翻页不重拉', async () => {
+    mockRequest.mockImplementation(async (path: string) => {
+      if (String(path).startsWith('/api/server/admin/audit?')) return { logs: LOGS, total: 200 }
+      if (String(path).startsWith('/api/server/admin/audit/settings')) return { retention_days: 180 }
+      return {}
+    })
+    render(<Audit />)
+    await waitForAuditRows(LOGS.length)
+    expect(settingsCalls()).toBe(1)
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(auditCalls().some((p) => p.includes('page=2'))).toBe(true))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(settingsCalls()).toBe(1)
+  })
+})
+
 describe('审计日志 CSV 导出(公式注入 + BOM)', () => {
   it("以 = + - @ Tab CR 开头的单元格加 ' 前缀,正常值不动", async () => {
     const csv = await exportCsv()
@@ -520,6 +558,7 @@ const AUDIT_FORWARDING_SINKS: ReadonlyArray<{ name: string; actionArg: number; r
   { name: 'Audit', actionArg: 1, reason: 'func(username, ACTION, detail) 型注入字段（handlers.Options / appseed.Options）' },
   { name: 'Audit', actionArg: 2, reason: 'func(appID, username, ACTION, detail) 型注入字段（retirement.Scheduler，2026-10-22 生命周期重设计）' },
   { name: 'AuditApp', actionArg: 2, reason: 'func(appID, username, ACTION, detail) 型注入字段（appseed.Options：播种改走部署事务，审计要带 app_id）' },
+  { name: 'writeAudit', actionArg: 2, reason: 'func(db, username, ACTION, detail) 型注入字段（serverauth.throttledAuditor：限流/容量拒绝的节流审计，缺省接 AuditLog；AUDIT-2026-12-08 A-1）' },
 ]
 
 /** 闭包种子 = 全部登记的审计出口。 */

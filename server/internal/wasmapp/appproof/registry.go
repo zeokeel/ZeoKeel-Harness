@@ -156,9 +156,8 @@ func keyOf(userID int64) string {
 // 有界性的两个量**都必须有界**（审计 2026-09-23 R5-A-28：修前只有 seen 有界，
 // order 在低于 capacity/TTL 的速率下无界）：
 //
-//	len(seen)  <= capacity + 1     —— 表满时按 order 的 FIFO 丢最旧；
-//	len(order) <= 2 * capacity     —— 超过上界即按 seen 的存活情况重建（见 evictLocked）；
-//	len(order)-head <= 2*capacity  —— 同一条不变量的另一种写法（head 只前移，不缩短切片）。
+//	len(seen)  <= capacity         —— 表满时按 order 的 FIFO 丢最旧；
+//	len(order) <= 2 * capacity     —— 过期前缀从 head 弹出，已弹出过半即压缩（见 compactLocked）。
 //
 // 为什么是"丢最旧"而不是"满了拒绝"：这是**防重放**而不是配额。丢最旧意味着
 // 一个被驱逐的旧键理论上可再次使用（LRU 的固有代价），而它的窗口只有 TTL 之内；
@@ -171,8 +170,17 @@ type ReplayGuard struct {
 
 	mu    sync.Mutex
 	seen  map[string]int64 // key -> 过期 unix 秒
-	order []string         // FIFO（插入序）
+	order []replayEntry    // FIFO（插入序；过期时间随插入序单调不减）
 	head  int              // order 的有效起点
+}
+
+// replayEntry 是 order 里的一条记录。带上过期时间有两个用途（AUDIT-2026-12-08 P1-6）：
+//   - 从 head 弹出过期前缀时不必回查 seen；
+//   - 同一键过期后被重新消费会留下旧条目，弹出/挤出时用 `seen[key] == exp` 判定
+//     "这条是不是该键的当前世代"，旧条目只丢弃、不删 seen（否则会误删新世代 ⇒ TTL 内可重放）。
+type replayEntry struct {
+	key string
+	exp int64
 }
 
 // NewReplayGuard 构造一个有界一次性键表。
@@ -199,73 +207,88 @@ func (g *ReplayGuard) Consume(key string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now().UTC().Unix()
+	g.popExpiredLocked(now)
 	if exp, ok := g.seen[key]; ok && exp > now {
 		return false
 	}
-	g.seen[key] = now + int64(g.ttl/time.Second)
-	g.order = append(g.order, key)
+	exp := now + int64(g.ttl/time.Second)
+	g.seen[key] = exp
+	g.order = append(g.order, replayEntry{key: key, exp: exp})
 	g.evictLocked(now)
 	return true
 }
 
-// evictLocked 维护容量与内存上界：先按 FIFO 挤到容量内，再重建 order（丢掉死条目）。
+// popHeadLocked 丢弃 head 处的一条记录；只有它仍是该键的当前世代时才删 seen。
+// 返回值 = 是否真的删掉了一个在册键。
+func (g *ReplayGuard) popHeadLocked() bool {
+	e := g.order[g.head]
+	g.order[g.head] = replayEntry{}
+	g.head++
+	if exp, ok := g.seen[e.key]; ok && exp == e.exp {
+		delete(g.seen, e.key)
+		return true
+	}
+	return false
+}
+
+// popExpiredLocked 从 head 弹出已过期的前缀（AUDIT-2026-12-08 P1-6）。
+//
+// 修前是"存量过 capacity/2 就在锁下 range 整个 seen"：TTL 内的条目一条也删不掉，
+// 存量 5–10 万时每次 Consume 0.8–1.5ms，全服非幂等写请求被这把锁串行化。
+// order 按插入序排列，而 exp = 插入时刻 + 固定 TTL，所以 exp 沿 order 单调不减：
+// 过期条目必然集中在 head 一侧，遇到第一条未过期的就可以停。每条记录只被弹出一次
+// ⇒ 均摊 O(1)。墙钟回拨会让单调性暂时失效，代价只是回拨窗口内的过期键晚一点
+// 被弹出（仍受容量 FIFO 约束），不影响正确性。
+func (g *ReplayGuard) popExpiredLocked(now int64) {
+	for g.head < len(g.order) && g.order[g.head].exp <= now {
+		g.popHeadLocked()
+	}
+	g.compactLocked()
+}
+
+// evictLocked 维护容量与内存上界。
 //
 // ⚠️ 不变量（审计 2026-09-23 R5-A-28，改这里之前先读）：
 //
-//	len(g.order) <= 2*capacity  在**每次 Consume 返回前**恒成立（追加至多 +1，随后立即检查）
+//	len(seen)  <= capacity            —— 表满时按 order 的 FIFO 丢最旧的在册键；
+//	len(order) <= 2*capacity          —— 在**每次 Consume 返回前**恒成立（见 compactLocked）。
 //
-// 修前的压缩判据是 `g.head > g.capacity`，而**推进 head 的唯一路径**是上面那个
-// 截断循环，它的前置条件是 `len(g.seen) > g.capacity`；可 seen 的过期清扫阈值是
-// capacity/2 —— 两者合起来就是：只要不同键的到达速率低于 capacity/TTL
-// （默认 100k/15min ≈ 111 键/秒），seen 就被清扫压在容量之下 ⇒ 截断永不触发 ⇒
-// head 恒为 0 ⇒ **order 按请求速率永久增长**（1 键/秒 ≈ 15MB/天，纯内存 OOM 面；
-// 而且 nonce 在验签之前被消费，任何持员工 bearer 的请求都能驱动）。
-//
-// 现在的判据只看 order 的**总长度**，不依赖 seen：len(order) 只增不减
-// （append 增长；head 前移并不缩短切片），所以"超过 2*capacity 就重建"是
-// **必然触发**的条件，与流量档位无关。摊销仍是 O(1)：重建后 len(order)
-// ≤ len(seen) ≤ capacity+1，要再次超限至少还需要 ≈capacity 次追加。
-//
-// 为什么重建必须**按 seen 过滤**而不是简单丢掉已消费前缀：低速率档位下 head
-// 恒为 0（没有任何键被 FIFO 挤出），前缀里全是"已过 TTL、已被扫出 seen"的死键。
-// 只丢前缀等于什么都没做（len 不变 ⇒ 每次都重建 ⇒ O(n) 且仍然无界），
-// 必须真的把死键筛掉。同时按 seen 过滤还有一个好处：重复条目（同一键过期后
-// 被重新消费会再追加一条）会在重建时折叠，`len(order) ≤ 2*capacity` 因此
-// 严格成立，而不是"大致成立"。
+// R5-A-28 的原始缺陷是 order 在低速率档位下无界增长（head 永不前移、死键永不出列）。
+// 现在过期条目每次 Consume 都从 head 弹出，死键不会再在前缀里堆积；
+// compactLocked 负责把已弹出的前缀从切片里真正释放掉。
 func (g *ReplayGuard) evictLocked(now int64) {
 	for len(g.seen) > g.capacity && g.head < len(g.order) {
-		delete(g.seen, g.order[g.head])
-		g.order[g.head] = ""
-		g.head++
+		g.popHeadLocked()
 	}
-	// 重建：order 总长度超过 2*capacity 时按 seen 的存活情况筛一遍。
-	if len(g.order) > 2*g.capacity {
-		tail := g.order[g.head:]
-		// 同一键可能有多条（过期后被重新消费）；保留**最后**一条，FIFO 序才与
-		// 真实插入时间一致。
-		lastIdx := make(map[string]int, g.capacity)
-		for i, k := range tail {
-			if exp, ok := g.seen[k]; ok && exp > now {
-				lastIdx[k] = i
-			}
-		}
-		live := make([]string, 0, len(lastIdx))
-		for i, k := range tail {
-			if j, ok := lastIdx[k]; ok && j == i {
-				live = append(live, k)
+	// 墙钟回拨时 exp 不单调，order 中段可能夹着已过期/旧世代的条目；
+	// 总长度超过上界时按 seen 的世代筛一遍兜底（正常时钟下不会触发：
+	// 弹出后每条剩余记录都是一个在册键的当前世代 ⇒ len(order)-head <= len(seen)）。
+	if len(g.order)-g.head > 2*g.capacity {
+		live := make([]replayEntry, 0, len(g.seen))
+		for _, e := range g.order[g.head:] {
+			if exp, ok := g.seen[e.key]; ok && exp == e.exp && exp > now {
+				live = append(live, e)
+			} else if ok && exp == e.exp {
+				delete(g.seen, e.key)
 			}
 		}
 		g.order = live
 		g.head = 0
 	}
-	// 过期条目也顺手清一遍（避免"低频部署"下 seen 长期只增不减）。
-	if len(g.seen) > g.capacity/2 {
-		for k, exp := range g.seen {
-			if exp <= now {
-				delete(g.seen, k)
-			}
-		}
+	g.compactLocked()
+}
+
+// compactLocked 在已弹出前缀超过一半时把剩余记录搬到新切片：
+// 每条记录至多被搬一次（搬完后要再弹出同样多的条数才会再触发）⇒ 均摊 O(1)，
+// 同时保证 len(order) <= 2*(len(order)-head) <= 2*capacity（R5-A-28）。
+func (g *ReplayGuard) compactLocked() {
+	if g.head == 0 || g.head*2 < len(g.order) {
+		return
 	}
+	rest := make([]replayEntry, len(g.order)-g.head)
+	copy(rest, g.order[g.head:])
+	g.order = rest
+	g.head = 0
 }
 
 // Len 返回当前在册键数（用例与诊断用）。

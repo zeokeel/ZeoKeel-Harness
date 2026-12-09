@@ -113,7 +113,7 @@ func (e *Embedder) EmbedWithProvider(ctx context.Context, model string, texts []
 	var lastErr error
 	for i := range ups {
 		lastErr = nil // a fresh provider must not inherit a previous failure
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURLFor(ups[i].BaseURL, "/embeddings"), bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, openAIEndpointURL(ups[i].BaseURL, "/embeddings"), bytes.NewReader(body))
 		if err != nil {
 			lastErr = err
 			continue

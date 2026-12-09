@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,9 +29,20 @@ const maxMessagesBody = 64 << 20
 // 兼容两种 usage 位置(Anthropic 流式):message_start 事件把 usage 嵌在
 // message.usage,message_delta 事件放在顶层 usage。
 func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
+	pt, ct, cache, _, ok, err = anthropicUsageDetail(raw)
+	return pt, ct, cache, ok, err
+}
+
+// anthropicUsageDetail 同 anthropicUsage,另返回 fromStart = usage 取自 message_start
+// 形态(嵌在 message.usage)。
+//
+// AUDIT-2026-12-08 P1-1:官方 message_start 的 usage.output_tokens 恒为占位的 1
+// (输出侧的真值只在 message_delta 里)。流式泵据 fromStart 丢弃该占位值,否则
+// ct=1 让兜底条件不成立 ⇒ message_delta 之前截断/断开时已交付的正文免单。
+func anthropicUsageDetail(raw []byte) (pt, ct, cache int64, fromStart, ok bool, err error) {
 	data := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("data:")))
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
-		return 0, 0, 0, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	var chunk struct {
 		Usage *struct {
@@ -51,7 +61,7 @@ func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(data, &chunk); err != nil {
-		return 0, 0, 0, false, err
+		return 0, 0, 0, false, false, err
 	}
 	var u *struct {
 		InputTokens              int64 `json:"input_tokens"`
@@ -63,9 +73,10 @@ func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
 		u = chunk.Usage
 	} else if chunk.Message != nil {
 		u = chunk.Message.Usage
+		fromStart = u != nil
 	}
 	if u == nil {
-		return 0, 0, 0, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	// Anthropic 计费口径(P1-9):input_tokens 本身不含缓存部分,故总输入 =
 	// input + cache_read + cache_creation;cache_read 按缓存价计费,其余
@@ -79,7 +90,7 @@ func anthropicUsage(raw []byte) (pt, ct, cache int64, ok bool, err error) {
 	cache = clampTokensNonNeg(u.CacheReadInputTokens)
 	total := satAddTokensNonNeg(clampTokensNonNeg(u.InputTokens), cache)
 	total = satAddTokensNonNeg(total, clampTokensNonNeg(u.CacheCreationInputTokens))
-	return total, clampTokensNonNeg(u.OutputTokens), cache, true, nil
+	return total, clampTokensNonNeg(u.OutputTokens), cache, fromStart, true, nil
 }
 
 // serveAnthropicJSON passes a non-stream Anthropic Messages response through
@@ -196,7 +207,10 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 	c.Writer.WriteHeader(resp.StatusCode)
 	fl, _ := c.Writer.(http.Flusher)
 	br := bufio.NewReader(resp.Body)
-	clientGone := false
+	// 客户端断开状态（P1-2）：drain 期间不再把已关闭的 ctx.Done() 留在 select 里，
+	// 截止由一次性 timer 精确唤醒。两条泵共用同一实现，见 stream_drain.go。
+	drain := newClientDrain(c.Request.Context())
+	defer drain.stop()
 	// stopReason 只用于收尾结算的日志(上游 EOF / 空闲超时 / 客户端断开)。
 	stopReason := "upstream_eof"
 	// sawTerminal = 是否见过 Anthropic 的**收尾标记** `event: message_stop`
@@ -216,91 +230,148 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 	// 解析。旧实现逐行解析 data: 行,`event:` 行携带的类型信息被丢掉,正文形态
 	// 一变就被判成"0 正文字节" ⇒ 整条流免单。
 	var contentTracker streamContentTracker
-	var pt, ct, cache int64
-	// searches 统计本条流里成功的 web_search 次数（0085，按次计费）。
-	// settledSearch 记录最近一次成功回填进去的次数，用于收尾时判断
-	// "最后一条 usage 行之后是否又到了新的搜索结果"。
+	// usage 合并上游回报的用量(按侧取最大值)并节流回填(S-8,见 streamUsageSettler);
+	// web_search 次数(0085,按次计费)随同一次回填落地,收尾 flush 兜住"最后一条
+	// usage 行之后才到的搜索结果"。
+	usage := newStreamUsageSettler(a.DB, usageID)
 	var searches searchMeter
-	var settledSearch int64
 	// ptSeen/ctSeen = 收到过**可用**的输入/输出侧计量(>0 才算;r7 r7f1-4)。
 	var ptSeen, ctSeen bool
-	for {
-		// 5#9/5#10: stop pumping once the client context is gone
-		if c.Request.Context().Err() != nil {
-			clientGone = true
-			stopReason = "client_gone"
-			break
+
+	// 常驻读行 goroutine + 空闲节拍(S-5:不再每行新建 goroutine + timer)。
+	rd := startStreamLineReader(br, resp.Body)
+	readerStopped := false
+	stopReader := func() {
+		if !readerStopped {
+			readerStopped = true
+			rd.shutdown()
 		}
-		line, err := readLineWithIdle(br, streamIdleTimeout)
+	}
+	defer stopReader()
+	idleTick := time.NewTicker(streamIdleTick())
+	defer idleTick.Stop()
+	lastLineAt := time.Now()
+	// P1-1(AUDIT-2026-12-08):客户端断开后与 chat 路径(F4)一样继续 drain 上游,
+	// 直到拿到 message_delta 的真实 output_tokens 或 drain 截止;此前直接 break,
+	// 只能按已交付字节估算(且被 message_start 的占位 output_tokens:1 挡掉)。
+	// forwardAnthropic 的流式 context 已与客户端断开解耦,上游会继续发送。
+	//
+	// P1-2(AUDIT-2026-12-08):drain 的 done/截止 channel 统一由 clientDrain 提供 ——
+	// 断开后不再把已关闭的 ctx.Done() 放进 select(否则每轮立即就绪 = 忙等),截止由
+	// time.Timer 精确唤醒(不再依赖 idleTick / 循环顶部轮询)。
+	markClientGone := func(reason string) {
+		if drain.mark() {
+			stopReason = reason
+		}
+	}
+pump:
+	for {
+		if streamPumpIterationProbe != nil {
+			streamPumpIterationProbe()
+		}
+		if !drain.gone && c.Request.Context().Err() != nil {
+			markClientGone("client_gone")
+		}
+		var r streamLine
+		select {
+		case r = <-rd.lines:
+			lastLineAt = time.Now()
+		case <-idleTick.C:
+			usage.observeSearch(searches.count())
+			if uerr := usage.maybeSettle(time.Now()); uerr != nil {
+				if !drain.gone {
+					abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
+				} else {
+					log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
+				}
+				return
+			}
+			if time.Since(lastLineAt) > streamIdleTimeout {
+				stopReason = "idle_timeout"
+				log.Printf("gateway: anthropic stream idle timeout after %v, terminating", streamIdleTimeout)
+				if !drain.gone {
+					fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应空闲超时"}}`)
+					if fl != nil {
+						touchSSEWriteDeadline(c)
+						fl.Flush()
+					}
+				}
+				break pump
+			}
+			continue
+		case <-drain.Deadline():
+			// drain 截止：timer 精确唤醒（P1-2），到点即醒，不依赖下一次上游数据行
+			// 或 idleTick。到这里说明上游在 drain 窗口内没有给出 message_delta。
+			stopReason = "client_gone_drain_timeout"
+			break pump
+		case <-drain.Done():
+			markClientGone("client_gone")
+			continue
+		}
+		line, err := r.line, r.err
 		if len(line) > 0 {
 			line = string(redactSecrets([]byte(line), secrets))
-			if s := strings.TrimSpace(line); strings.HasPrefix(s, "data:") {
+			forwardedBytes += int64(len(line))
+			if n, isContent := contentTracker.observe(line); isContent {
+				deliveredContentChunks++
+				deliveredContentBytes += n
+			}
+			// S-5:快路径形态(正文增量)上 usage 为空、没有搜索结果块、不是收尾事件,
+			// 三次解析(usage / 搜索计数 / 收尾)都可以跳过。
+			fast := contentTracker.lineFast
+			if s := strings.TrimSpace(line); fast == nil && strings.HasPrefix(s, "data:") {
 				// 0085：搜索结果块通常在 message_delta（最后一条 usage）之前到达；
 				// 每行都喂给计数器，保证回填时带上的次数是最新的。
 				searches.observe([]byte(s))
-				if lpt, lct, lcache, ok, perr := anthropicUsage([]byte(s)); perr != nil {
+				if lpt, lct, lcache, fromStart, ok, perr := anthropicUsageDetail([]byte(s)); perr != nil {
 					log.Printf("gateway: parse anthropic usage line: %v", perr)
 				} else if ok {
+					if fromStart {
+						lct = 0 // P1-1:message_start 的 output_tokens 是占位值,输出侧只认 message_delta
+					}
 					if lpt > 0 {
-						pt = lpt
 						ptSeen = true
 					}
 					if lct > 0 {
-						ct = lct
 						ctSeen = true
 					}
 					if lcache > 0 {
-						cache = lcache
 						ptSeen = true // 缓存命中属于输入侧计量
 					}
 					if usageID > 0 {
-						searchNow := searches.count()
-						if uerr := updateUsageTokensSettledWithSearch(a.DB, usageID, pt, ct, cache, searchNow, false); uerr != nil {
+						usage.observe(lpt, lct, lcache)
+						usage.observeSearch(searches.count())
+						if uerr := usage.maybeSettle(time.Now()); uerr != nil {
 							// FIX-05 + G5b:流式回填结算失败 —— SSE 头已发,状态码
 							// 改不了;写一条 error 事件后**终止泵送**。
-							if !clientGone {
+							if !drain.gone {
 								abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
 							} else {
 								log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
 							}
 							return
 						}
-						settledSearch = searchNow
 					}
 				}
 			}
-			forwardedBytes += int64(len(line))
-			if n, isContent := contentTracker.observe(line); isContent {
-				deliveredContentChunks++
-				deliveredContentBytes += n
-			}
 			// R15C-R-02：Anthropic 的收尾标记是 `event: message_stop`
 			// （**不能**用 `[DONE]` 判 —— 那会把每一条正常 anthropic 流打成异常）。
-			if !sawTerminal && streamTerminalMarkerSeen(line) {
+			if !sawTerminal && (fast != nil && fast.terminal || fast == nil && streamTerminalMarkerSeen(line)) {
 				sawTerminal = true
 			}
-			if _, werr := c.Writer.WriteString(line); werr != nil {
-				clientGone = true
-				stopReason = "client_write_failed"
-				break
-			}
-			if fl != nil {
-				touchSSEWriteDeadline(c)
-				fl.Flush()
-			}
-		}
-		if err != nil {
-			if errors.Is(err, errStreamIdleTimeout) {
-				stopReason = "idle_timeout"
-				log.Printf("gateway: anthropic stream idle timeout after %v, terminating", streamIdleTimeout)
-				fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应空闲超时"}}`)
-				if fl != nil {
+			if !drain.gone {
+				if _, werr := c.Writer.WriteString(line); werr != nil {
+					markClientGone("client_write_failed")
+				} else if fl != nil {
 					touchSSEWriteDeadline(c)
 					fl.Flush()
 				}
-			} else if !sawTerminal && !clientGone {
-				// R15C-R-02：上游在 message_stop 之前断连 —— 与 idle / 单行过大
-				// 两条异常出口同形地显式收尾（in-band error 事件 + 可检索日志），
+			}
+		}
+		if err != nil {
+			if !sawTerminal && !drain.gone {
+				// R15C-R-02：上游在 message_stop 之前断连（或单行超过上限）—— 与 idle
+				// 异常出口同形地显式收尾（in-band error 事件 + 可检索日志），
 				// 否则调用方无法区分"答完了"与"上游挂了"。客户端已断开时不做
 				// （写不回响应，且那种"截断"是客户端自己造成的）。
 				stopReason = "upstream_truncated"
@@ -318,6 +389,7 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 			break
 		}
 	}
+	stopReader()
 	// 未以空行收尾的尾部事件也要落地(rc3-3)。
 	if n, isContent := contentTracker.flush(); isContent {
 		deliveredContentChunks++
@@ -335,6 +407,8 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 	// 删行(r7 r7f1-2:闸门是正文内容,不是"转发过任意一行")。结算失败一律
 	// fail-closed(G5b)。
 	finalSearch := searches.count()
+	usage.observeSearch(finalSearch)
+	pt, ct, cache := usage.pt, usage.ct, usage.cache
 	if usageID > 0 && (pt <= 0 || ct <= 0) {
 		settleIn := streamSettlement{
 			usageID:          usageID,
@@ -354,20 +428,17 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 		log.Printf("gateway: anthropic stream with missing/zero usage side, fallback settlement: usage=%d stop=%s forwarded=%d content=%d pt=%d ct=%d search=%d settled=%v err=%v",
 			usageID, stopReason, forwardedBytes, deliveredContentBytes, pt, ct, finalSearch, settled, serr)
 		if serr != nil {
-			if !clientGone {
+			if !drain.gone {
 				abortSettlementFailureStream(c, fl, serr, "anthropic stream fallback")
 			}
 		}
-	} else if usageID > 0 && finalSearch > settledSearch {
-		// 0085：搜索结果在最后一条 usage 行之后才到（或上游压根没报 usage 但搜索
-		// 成功）—— 补一次回填把按次费用落进去。回填按 usage_id 做差额结算，
-		// 重复执行不会重复扣款。
-		if uerr := updateUsageTokensSettledWithSearch(a.DB, usageID, pt, ct, cache, finalSearch, false); uerr != nil {
-			if !clientGone {
-				abortSettlementFailureStream(c, fl, uerr, "anthropic stream search backfill")
-			} else {
-				log.Printf("gateway: search backfill failed after client gone: usage=%d err=%v", usageID, uerr)
-			}
+	} else if uerr := usage.flush(time.Now()); uerr != nil {
+		// S-8:节流期间未落地的上报值在这里结算;0085 的"搜索结果在最后一条 usage 行
+		// 之后才到"也由这次 flush 落进去(回填按 usage_id 做差额结算,重复执行不重复扣款)。
+		if !drain.gone {
+			abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
+		} else {
+			log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
 		}
 	}
 }
@@ -479,23 +550,6 @@ func (a *API) handleMessages(c *gin.Context) {
 	a.serveAnthropicJSON(c, resp, user.ID, chosenProviderID, req.Model, respSecrets, raw)
 }
 
-// anthropicBaseURL 推导 Anthropic 兼容端点基址:
-//   - both(0044):provider 的 BaseURL 是 OpenAI 端点(如 https://api.deepseek.com),
-//     Anthropic 端点 = {BaseURL}/anthropic/v1(DeepSeek 官方布局);
-//     若 BaseURL 已含 /anthropic(显式填了 Anthropic 端点),尊重原样。
-//   - anthropic(0043):BaseURL 即管理员填写的 Anthropic 端点,原样返回
-//     (不推导——单 anthropic 协议的上游 base_url 就应是实际端点)。
-func anthropicBaseURL(base, protocol string) string {
-	base = strings.TrimSuffix(base, "/")
-	if protocol != "both" {
-		return base
-	}
-	if strings.Contains(base, "/anthropic") {
-		return base
-	}
-	return base + "/anthropic/v1"
-}
-
 // forwardAnthropic sends the raw body to an Anthropic-compatible upstream,
 // replacing every credential header with the upstream key. The client's
 // `x-api-key` / `authorization` / `anthropic-version` are dropped: only the
@@ -510,7 +564,7 @@ func (a *API) forwardAnthropic(c *gin.Context, up *Upstream, body outboundBody, 
 		return nil, err
 	}
 	clean = a.addSearchProviderMarker(clean, up)
-	url := upstreamURLFor(anthropicBaseURL(up.BaseURL, up.Protocol), "/messages")
+	url := anthropicEndpointURL(anthropicBaseURL(up.BaseURL, up.Protocol), "/messages")
 	client := a.client
 	if stream {
 		client = a.sse

@@ -49,7 +49,7 @@ beforeEach(() => {
       }
     }
     if (path === '/api/server/admin/providers') return { providers: [{ id: 1, name: 'DeepSeek', base_url: 'https://api.deepseek.com', enabled: true }] }
-    if (path === '/api/server/admin/providers/1/balance') {
+    if (path.startsWith('/api/server/admin/providers/1/balance')) {
       return { supported: true, is_available: true, fetched_at: '2026-09-02T10:00:00Z', infos: [{ currency: 'CNY', total_balance: '110.00', granted_balance: '10.00', topped_up_balance: '100.00' }] }
     }
     if (path === '/api/server/admin/departments') return { departments: DEPTS }
@@ -156,6 +156,48 @@ describe('用量中心 · 总览', () => {
   })
 })
 
+// AUDIT-2026-12-08 F-6：上游余额是逐个上游的实时外呼（服务端有 60s 缓存），此前每次改
+// 日期区间都对每个上游查一次；余额与日期区间无关。
+describe('用量中心 · 总览余额（F-6）', () => {
+  const balancePaths = () => mockRequest.mock.calls
+    .map((c) => String(c[0]))
+    .filter((p) => p.startsWith('/api/server/admin/providers/1/balance'))
+  const balanceCalls = () => balancePaths().length
+
+  it('只在挂载时查一次余额；改区间查询不再外呼，手动「刷新」才重查', async () => {
+    renderAt('/usage', <Overview />)
+    expect(await screen.findByText('110.00')).toBeInTheDocument()
+    expect(balanceCalls()).toBe(1)
+
+    fireEvent.click(screen.getByRole('button', { name: '近30天' }))
+    fireEvent.change(screen.getByLabelText('起始日期'), { target: { value: '2026-01-05' } })
+    fireEvent.click(screen.getByRole('button', { name: '查询' }))
+    await waitFor(() => {
+      const calls = mockRequest.mock.calls.map((c) => String(c[0])).filter((p) => p.includes('/usage/overview'))
+      expect(calls[calls.length - 1]).toContain('from=2026-01-05')
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(balanceCalls()).toBe(1)
+    expect(screen.getByText('110.00')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /刷新/ }))
+    await waitFor(() => expect(balanceCalls()).toBe(2))
+  })
+
+  // F-6 收尾：服务端 balance.go 对同一上游有 60s 缓存，只有 ?refresh=1 才回源。
+  // 首屏/普通加载继续走缓存（不带参数）；手动「刷新」必须带 refresh=1，
+  // 否则按钮只是把 60s 内的缓存旧值再渲染一遍。
+  it('「刷新」按钮的余额请求带 refresh=1 绕过服务端缓存；首屏加载不带', async () => {
+    renderAt('/usage', <Overview />)
+    expect(await screen.findByText('110.00')).toBeInTheDocument()
+    expect(balancePaths()[0]).toBe('/api/server/admin/providers/1/balance')
+
+    fireEvent.click(screen.getByRole('button', { name: /刷新/ }))
+    await waitFor(() => expect(balanceCalls()).toBe(2))
+    expect(balancePaths()[1]).toBe('/api/server/admin/providers/1/balance?refresh=1')
+  })
+})
+
 describe('用量中心 · 部门用量', () => {
   it('持有 dept:read 时必须请求组织树并渲染成员列(正向夹具)', async () => {
     // 第三十二轮 FIX-47 子泳道 B：本用例是 auditor-access.test.tsx 那条负例
@@ -244,6 +286,95 @@ describe('用量中心 · 请求日志', () => {
     // 过滤条件存在
     expect(screen.getByText('过滤条件')).toBeInTheDocument()
     expect(screen.getByText('导出 CSV')).toBeInTheDocument()
+  })
+})
+
+// AUDIT-2026-12-08 F-7：导出没有错误处理与 busy 锁、用的是**未提交**的筛选值、超过
+// 5000 行静默截断；翻页还串行重拉一次与页码无关的日聚合。
+describe('用量中心 · 请求日志（F-7）', () => {
+  const reqRow = (id: number) => ({ id, time: '2026-09-02T10:00:00Z', user_id: 1, username: 'alice', model: 'deepseek-chat', kind: 'chat', prompt_tokens: 1, completion_tokens: 1, cache_tokens: 0, cost: 0.01 })
+  const calls = () => mockRequest.mock.calls.map((c) => String(c[0]))
+  let restore: (() => void) | null = null
+  beforeEach(() => {
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    ;(URL as any).createObjectURL = () => 'blob:test'
+    ;(URL as any).revokeObjectURL = () => {}
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    restore = () => { (URL as any).createObjectURL = origCreate; (URL as any).revokeObjectURL = origRevoke; click.mockRestore() }
+  })
+  afterEach(() => { restore?.(); restore = null })
+
+  it('导出用已应用查询的快照（输入框里未点「查询」的值不进导出）', async () => {
+    renderAt('/usage', <Logs />)
+    expect(await screen.findByText(/共 1 条/)).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'bob' } })
+    fireEvent.click(screen.getByRole('button', { name: '导出 CSV' }))
+    await waitFor(() => expect(calls().some((p) => p.includes('/usage/requests') && p.includes('size=100'))).toBe(true))
+    const exportCalls = calls().filter((p) => p.includes('/usage/requests') && p.includes('size=100'))
+    for (const p of exportCalls) expect(p).not.toContain('username=bob')
+  })
+
+  it('导出失败给出错误提示（不是未处理的 Promise 拒绝）', async () => {
+    const base = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (String(path).includes('/usage/requests') && String(path).includes('size=100')) throw new Error('导出接口超时')
+      return base(path, init)
+    })
+    renderAt('/usage', <Logs />)
+    expect(await screen.findByText(/共 1 条/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '导出 CSV' }))
+    expect(await screen.findByText(/导出失败.*导出接口超时/)).toBeInTheDocument()
+  })
+
+  it('导出进行中按钮锁定，重复点击不重复导出', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => { release = r })
+    const base = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (String(path).includes('/usage/requests') && String(path).includes('size=100')) { await gate; return { rows: [reqRow(1)], total: 1 } }
+      return base(path, init)
+    })
+    renderAt('/usage', <Logs />)
+    expect(await screen.findByText(/共 1 条/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '导出 CSV' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /导出中/ })).toBeDisabled())
+    fireEvent.click(screen.getByRole('button', { name: /导出中/ }))
+    release()
+    await waitFor(() => expect(screen.getByRole('button', { name: '导出 CSV' })).not.toBeDisabled())
+    expect(calls().filter((p) => p.includes('/usage/requests') && p.includes('size=100')).length).toBe(1)
+  })
+
+  it('超过 5000 行时明示截断', async () => {
+    const full = Array.from({ length: 100 }, (_, i) => reqRow(i))
+    const base = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (String(path).includes('/usage/requests')) return { rows: String(path).includes('size=100') ? full : full.slice(0, 20), total: 6000 }
+      return base(path, init)
+    })
+    renderAt('/usage', <Logs />)
+    expect(await screen.findByText(/共 6000 条/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '导出 CSV' }))
+    expect(await screen.findByText(/仅导出前 5000 行.*共 6000 条/)).toBeInTheDocument()
+  })
+
+  it('翻页只拉明细，不重拉日聚合；翻页沿用已应用的筛选值', async () => {
+    const base = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (String(path).includes('/usage/requests')) return { rows: [reqRow(1)], total: 40 }
+      return base(path, init)
+    })
+    renderAt('/usage', <Logs />)
+    expect(await screen.findByText(/共 40 条/)).toBeInTheDocument()
+    const aggBefore = calls().filter((p) => p.includes('/usage?group=day')).length
+    expect(aggBefore).toBe(1)
+    fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'bob' } })
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(calls().some((p) => p.includes('/usage/requests') && p.includes('page=2'))).toBe(true))
+    const page2 = calls().filter((p) => p.includes('/usage/requests') && p.includes('page=2'))
+    expect(page2[0]).not.toContain('username=bob')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calls().filter((p) => p.includes('/usage?group=day')).length).toBe(aggBefore)
   })
 })
 

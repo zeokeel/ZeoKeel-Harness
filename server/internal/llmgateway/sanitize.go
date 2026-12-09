@@ -3,6 +3,7 @@ package llmgateway
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log"
 	"sort"
@@ -85,7 +86,14 @@ func removeUpstreamExtensions(body map[string]any) []string {
 // 转发"，那是一个 fail-open 闸门。
 func sanitizeOutboundBody(db *sql.DB, raw []byte) ([]byte, error) {
 	// 绝大多数请求体不含该前缀：零重编码直接透传（不占闸门、不解析）。
-	if !bytes.Contains(raw, []byte(upstreamExtensionPrefix)) {
+	// `\u` 也要看：键名可以写成 JSON 转义（`"dsh_…"`），字面上不含前缀。
+	if !bytes.Contains(raw, []byte(upstreamExtensionPrefix)) && !bytes.Contains(raw, []byte(`\u`)) {
+		return raw, nil
+	}
+	// AUDIT-2026-12-08 S-10 / O-5：前缀只出现在**值**里（正文提到 dsh_、或已被
+	// prepareCandidateBody 剔除过）时不必整体往返 —— 只扫顶层键（零分配）。扫描器拿不准
+	// （结构异常）时走下面的慢路径，由它 fail-closed。
+	if found, ok := topLevelKeyHasPrefix(raw, upstreamExtensionPrefix); ok && !found {
 		return raw, nil
 	}
 	var removed []string
@@ -103,9 +111,131 @@ func sanitizeOutboundBody(db *sql.DB, raw []byte) ([]byte, error) {
 		log.Printf("gateway: outbound body rejected (not a JSON object): %v", err)
 		return nil, errOutboundBodyNotJSON
 	}
+	logStrippedExtensions(removed)
+	return out, nil
+}
+
+// logStrippedExtensions：剔除是**安全事件**，留一条可检索的日志（键名不是秘密，
+// 值才是，值不落日志）。
+func logStrippedExtensions(removed []string) {
 	if len(removed) > 0 {
-		// 剔除是**安全事件**：留一条可检索的日志（键名不是秘密，值才是，值不落日志）。
 		log.Printf("gateway: stripped %d upstream request extension field(s) from outbound body: %v", len(removed), removed)
 	}
-	return out, nil
+}
+
+// topLevelKeyHasPrefix 扫描一个 JSON 对象的**顶层键**，判断是否有键以 prefix 开头。
+// 只做结构扫描（字符串/嵌套按字节跳过，不分配），ok=false 表示结构不是可扫描的 JSON
+// 对象（调用方回落完整解析）。键名含转义时按 JSON 规则解码后再比较。
+func topLevelKeyHasPrefix(raw []byte, prefix string) (found, ok bool) {
+	i := skipJSONSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return false, false
+	}
+	i = skipJSONSpace(raw, i+1)
+	if i < len(raw) && raw[i] == '}' {
+		return false, true
+	}
+	for {
+		if i >= len(raw) || raw[i] != '"' {
+			return false, false
+		}
+		end, sok := skipJSONString(raw, i)
+		if !sok {
+			return false, false
+		}
+		key := raw[i+1 : end-1]
+		if bytes.IndexByte(key, '\\') >= 0 {
+			var decoded string
+			if err := json.Unmarshal(raw[i:end], &decoded); err != nil {
+				return false, false
+			}
+			if strings.HasPrefix(decoded, prefix) {
+				return true, true
+			}
+		} else if bytes.HasPrefix(key, []byte(prefix)) {
+			return true, true
+		}
+		i = skipJSONSpace(raw, end)
+		if i >= len(raw) || raw[i] != ':' {
+			return false, false
+		}
+		var vok bool
+		i, vok = skipJSONValue(raw, skipJSONSpace(raw, i+1))
+		if !vok {
+			return false, false
+		}
+		i = skipJSONSpace(raw, i)
+		if i >= len(raw) {
+			return false, false
+		}
+		switch raw[i] {
+		case ',':
+			i = skipJSONSpace(raw, i+1)
+		case '}':
+			return false, true
+		default:
+			return false, false
+		}
+	}
+}
+
+func isJSONSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+func skipJSONSpace(raw []byte, i int) int {
+	for i < len(raw) && isJSONSpace(raw[i]) {
+		i++
+	}
+	return i
+}
+
+// skipJSONString：raw[i] == '"'，返回收尾引号之后的位置。
+func skipJSONString(raw []byte, i int) (int, bool) {
+	for j := i + 1; j < len(raw); j++ {
+		switch raw[j] {
+		case '\\':
+			j++
+		case '"':
+			return j + 1, true
+		}
+	}
+	return 0, false
+}
+
+// skipJSONValue 跳过一个 JSON 值（字符串 / 对象 / 数组按配对跳过，字面量与数字跳到分隔符）。
+func skipJSONValue(raw []byte, i int) (int, bool) {
+	if i >= len(raw) {
+		return 0, false
+	}
+	switch raw[i] {
+	case '"':
+		return skipJSONString(raw, i)
+	case '{', '[':
+		depth := 0
+		for j := i; j < len(raw); j++ {
+			switch raw[j] {
+			case '"':
+				end, ok := skipJSONString(raw, j)
+				if !ok {
+					return 0, false
+				}
+				j = end - 1
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return j + 1, true
+				}
+			}
+		}
+		return 0, false
+	}
+	j := i
+	for j < len(raw) && raw[j] != ',' && raw[j] != '}' && raw[j] != ']' && !isJSONSpace(raw[j]) {
+		j++
+	}
+	if j == i {
+		return 0, false
+	}
+	return j, true
 }

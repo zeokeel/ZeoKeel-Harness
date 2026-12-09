@@ -568,9 +568,9 @@ func New(opt Options) *Checker {
 
 // Snapshot 采集一次水位并给出是否达标与原因。
 //
-// ⚠️ **本方法永远做真活（不读缓存）**：发布闸门（AllowPublish）与控制台的内存账预览
-// 要的是"此刻"的水位，缓存一份 ≤TTL 前的读数会让"磁盘刚满"在窗口内被放行。
-// 需要缓存的调用点是 HTTP 处理（Handler，见 snapshotCached）。
+// ⚠️ **本方法永远做真活（不读缓存）**：控制台的内存账预览要的是"此刻"的水位。
+// 需要缓存的调用点是 HTTP 处理（Handler，见 snapshotCached）与发布闸门
+// （AllowPublish，见 publishSnapshot：贵的部分缓存、磁盘与编译可用性现采，W-10）。
 func (c *Checker) Snapshot() Snapshot {
 	s := c.collect()
 	s.SnapshotCached = false
@@ -602,40 +602,94 @@ func (c *Checker) snapshotCached() Snapshot {
 	return s
 }
 
+// collectDisk 采磁盘余量（一次 statfs）。
+func (c *Checker) collectDisk(s *Snapshot) {
+	if c.opt.DataRoot == "" || c.opt.DiskFree == nil {
+		return
+	}
+	free, err := c.opt.DiskFree(c.opt.DataRoot)
+	if err != nil {
+		s.OK = false
+		s.addReason(reasonDiskUnreadable, ": "+err.Error())
+		return
+	}
+	s.DiskFreeByte = free
+	c.mu.Lock()
+	c.lastFree = free
+	c.mu.Unlock()
+	if free < MinDiskFreeBytes {
+		s.OK = false
+		s.addReason(reasonDiskLow, fmt.Sprintf("：%d 字节 < %d", free, int64(MinDiskFreeBytes)))
+	}
+}
+
+// collectCompileAvailability 采编译子系统可用性（内存里的一个是非判断）。
+func (c *Checker) collectCompileAvailability(s *Snapshot) {
+	if c.opt.CompileAvailability == nil {
+		return
+	}
+	ca := c.opt.CompileAvailability()
+	s.CompileAvailable = ca.Available
+	if !ca.Available {
+		// 非阻塞说明项（对齐"执行槽已满"的先例）：ok 说的是执行面，编译可用性是
+		// 发布面。但这条必须出现在 reasons 里，让"发布已禁用"在探针上**可读**，
+		// 而不只是靠一个 bool 字段（审计 P2-2）。
+		extra := ""
+		if strings.TrimSpace(ca.Detail) != "" {
+			extra = "：" + ca.Detail
+		}
+		s.addReason(reasonCompileUnavailable, extra)
+	}
+}
+
+// publishSnapshot 是发布闸门用的读数（W-10）：贵的部分（编译缓存目录全量 walk、
+// db.Ping）取带 TTL 的缓存快照，便宜的部分（磁盘 statfs、编译可用性）每次现采并
+// 替换缓存里的同类理由 —— "磁盘刚满 / 编译器刚掉线"仍然在下一次发布立即生效，只有
+// 缓存水位与编译队列深度最多滞后一个 TTL。返回值：缓存快照（取水位读数用）、合并后的
+// 理由清单、现采的编译可用性。
+func (c *Checker) publishSnapshot() (Snapshot, []string, bool) {
+	cached := c.snapshotCached()
+	// 缓存只用来省"放行"路径的开销：缓存快照里一旦有阻塞项，就作废它按此刻重采。
+	// 否则闸门之外的自愈（周期回收 startWasmCompileReclaimLoop、运维清盘）在 TTL
+	// 窗口内仍会被旧读数拒绝发布（cmd/server TestSelfLockPeriodicReclaimHeals）。
+	if cached.SnapshotCached && hasBlockingReason(cached.Reasons) {
+		c.dropCachedSnapshot()
+		cached = c.snapshotCached()
+	}
+	reasons := cached.Reasons
+	for _, prefix := range []string{reasonDiskLow, reasonDiskUnreadable, reasonCompileUnavailable} {
+		reasons = dropReasonPrefix(reasons, prefix)
+	}
+	fresh := Snapshot{OK: true, CompileAvailable: true}
+	c.collectDisk(&fresh)
+	c.collectCompileAvailability(&fresh)
+	return cached, append(fresh.Reasons, reasons...), fresh.CompileAvailable
+}
+
+// hasBlockingReason 报告理由清单里是否有阻塞发布的项（判据同 AllowPublish）。
+func hasBlockingReason(reasons []string) bool {
+	for _, r := range reasons {
+		if blocksPublish(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropCachedSnapshot 作废缓存的快照（下一次 snapshotCached 重新采集）。
+func (c *Checker) dropCachedSnapshot() {
+	c.cacheMu.Lock()
+	c.hasCached = false
+	c.cacheMu.Unlock()
+}
+
 // collect 采一次水位（不缓存、不加缓存锁）。
 func (c *Checker) collect() Snapshot {
 	// CompileAvailable 的缺省是 true：没有可用性提供者时"不判"（与既有装配兼容），
 	// 生产装配由 cmd/server 显式注入（见 Options.CompileAvailability）。
 	s := Snapshot{OK: true, CompileAvailable: true, CheckedAt: c.opt.Now().UTC().Format(time.RFC3339)}
-	if c.opt.DataRoot != "" && c.opt.DiskFree != nil {
-		if free, err := c.opt.DiskFree(c.opt.DataRoot); err == nil {
-			s.DiskFreeByte = free
-			c.mu.Lock()
-			c.lastFree = free
-			c.mu.Unlock()
-			if free < MinDiskFreeBytes {
-				s.OK = false
-				s.addReason(reasonDiskLow, fmt.Sprintf("：%d 字节 < %d", free, int64(MinDiskFreeBytes)))
-			}
-		} else {
-			s.OK = false
-			s.addReason(reasonDiskUnreadable, ": "+err.Error())
-		}
-	}
-	if c.opt.CompileAvailability != nil {
-		ca := c.opt.CompileAvailability()
-		s.CompileAvailable = ca.Available
-		if !ca.Available {
-			// 非阻塞说明项（对齐"执行槽已满"的先例）：ok 说的是执行面，编译可用性是
-			// 发布面。但这条必须出现在 reasons 里，让"发布已禁用"在探针上**可读**，
-			// 而不只是靠一个 bool 字段（审计 P2-2）。
-			extra := ""
-			if strings.TrimSpace(ca.Detail) != "" {
-				extra = "：" + ca.Detail
-			}
-			s.addReason(reasonCompileUnavailable, extra)
-		}
-	}
+	c.collectDisk(&s)
+	c.collectCompileAvailability(&s)
 	if c.opt.CompileCacheMode != nil {
 		// 取值来自编译侧自己（见 Options.CompileCacheMode 的"不许重算"纪律）。
 		s.CompileCacheMode = c.opt.CompileCacheMode()
@@ -846,6 +900,17 @@ func (c *Checker) Handler() http.HandlerFunc {
 
 // AllowPublish 是**发布前的 fail-closed 闸门**（§4.9：低于阈值拒绝发布）。
 //
+// 读的是 publishSnapshot（AUDIT-2026-12-08 W-10）：修前每次调用都做真活（编译缓存目录
+// 全量 walk ≈4096 次 Lstat + statfs + db.Ping），而闸门排在身份与限流之前，任意登录
+// 用户的发布/预检请求都能放大这笔开销。现在贵的部分走带 TTL 的缓存，
+// **但缓存只省"放行"路径**（回归修复 c18ac07a08）：快照里一旦有阻塞项就作废并按此刻
+// 重采，因此"闸门之外的自愈"（周期回收 startWasmCompileReclaimLoop、运维清盘）在
+// 下一次判定立即可见，不必等 TTL。磁盘余量与编译可用性本来就每次现采；同步自愈成功后
+// 也会立即作废缓存（见下）。
+// 残留取舍（如实登记）：缓存里是**放行**快照时，一个**新出现**的阻塞项最多晚
+// limits.ReadyzSnapshotTTL（5 s）才被看见 —— 这是 W-10 用 5 s 窗口换掉"每次发布都
+// 全量 walk"的代价；别把它误当成"拒绝结论也可以缓存"。
+//
 // 与 Snapshot 的区别：这里只关心"能不能安全地接一次编译 + 落盘"，
 // 因此三类**非阻塞说明项**不阻止发布（判据来自 publishBlockers 登记表，不再自己写
 // HasPrefix —— 见该表的注释）：
@@ -868,10 +933,10 @@ func (c *Checker) Handler() http.HandlerFunc {
 // 这是"平台暂时不可用"而非"你的请求有问题"：500 会被当成服务端 bug、429 会被当成
 // 客户端限流（并诱导客户端按 Retry-After 立刻重试，而磁盘低水位需要运维介入）。
 func (c *Checker) AllowPublish() *apperr.Error {
-	s := c.Snapshot()
-	blocking := make([]string, 0, len(s.Reasons))
+	s, reasons, compileAvailable := c.publishSnapshot()
+	blocking := make([]string, 0, len(reasons))
 	cacheOver := false
-	for _, reason := range s.Reasons {
+	for _, reason := range reasons {
 		if !blocksPublish(reason) {
 			continue
 		}
@@ -886,6 +951,8 @@ func (c *Checker) AllowPublish() *apperr.Error {
 		healHint = hint
 		if healed {
 			blocking = dropReasonPrefix(blocking, reasonCompileCacheOver)
+			// 缓存里那份快照还写着"超限"：作废它，下一次判定按回收后的事实重采。
+			c.dropCachedSnapshot()
 		} else {
 			blocking = replaceReasonPrefix(blocking, reasonCompileCacheOver, replacement)
 		}
@@ -895,7 +962,7 @@ func (c *Checker) AllowPublish() *apperr.Error {
 	}
 	e := apperr.New(apperr.CodeInternal, "平台当前不可用，已拒绝新的发布").
 		WithDetail("reasons", blocking).
-		WithDetail("compile_available", s.CompileAvailable).
+		WithDetail("compile_available", compileAvailable).
 		WithDetail("compile_cache_bytes", s.CacheBytes).
 		WithDetail("compile_cache_limit_bytes", s.CacheLimitBytes).
 		WithHint("这是 fail-closed 保护：磁盘/缓存/编译队列水位不足时接受发布会把平台推向不可恢复状态").

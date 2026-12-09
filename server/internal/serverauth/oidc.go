@@ -40,8 +40,9 @@ type oidcFlow struct {
 	// 浏览器跳转完成后,桌面客户端深链需要知道 token 属于哪个服务端;
 	// 为空 = 未指定(默认深链只带 token,由客户端用登录页 server 填充)。
 	returnServer string
-	// ip 是发起本次流程的来源 IP(按信任边界解析的真实客户端 IP)。
-	// 只用于在途流程配额 oidcMaxFlowsPerIP;空串 = 调用方未提供(配额不生效)。
+	// ip 是发起本次流程的来源的**配额键**(sourceKey 归一后的形态:IPv6 按 /64
+	// 聚合、IPv4 逐地址;空串 = 调用方未提供,归到同一"未知来源"桶)。
+	// 只用于在途流程配额 oidcMaxFlowsPerIP。
 	ip string
 }
 
@@ -51,7 +52,8 @@ type oidcFlow struct {
 const (
 	oidcFlowTTL  = 10 * time.Minute
 	oidcMaxFlows = 1000
-	// oidcMaxFlowsPerIP 是**单个来源 IP** 允许同时占用的在途流程数。
+	// oidcMaxFlowsPerIP 是**单个来源**允许同时占用的在途流程数;来源按 sourceKey
+	// 归一(A-9):IPv4 逐地址、IPv6 按 /64 聚合。
 	//
 	// 为什么需要它(审计 2026-09-23 R5-A-18 的"保留防滥用"部分):流程启动桶
 	// 改成"只对失败计数"之后,这条攻击就失去了拦阻点 —— 一个 IP 用 1000 次
@@ -61,8 +63,8 @@ const (
 	//
 	// 配额与**速率**无关,所以不会误伤合法流量:真人流程在数秒内被回调消费
 	// (HandleCallback 立刻 delete,p.flows 里随即让位),只有"只建不消费"的
-	// 灌表模式才会累积到上限。取表容量的 1/10 ⇒ 单个 IP 最多占 10%,
-	// 填满全表至少需要 10 个来源 IP。
+	// 灌表模式才会累积到上限。取表容量的 1/10 ⇒ 单个来源最多占 10%,
+	// 填满全表至少需要 10 个来源(IPv4 地址或 IPv6 /64)。
 	oidcMaxFlowsPerIP = oidcMaxFlows / 10
 )
 
@@ -71,7 +73,7 @@ const (
 // 正在登录的真人流程挤掉,回调时只得到"state 无效或已过期"(审计 2026-09-13 P2-4)。
 var errOIDCFlowTableFull = errors.New("oidc: too many in-flight login flows")
 
-// errOIDCFlowQuotaPerIP 表示**该来源 IP** 占用的在途流程已达 oidcMaxFlowsPerIP。
+// errOIDCFlowQuotaPerIP 表示**该来源**(IPv4 地址 / IPv6 /64)占用的在途流程已达 oidcMaxFlowsPerIP。
 //
 // 与 errOIDCFlowTableFull 分开成两个哨兵的原因是可诊断性:表满 = 全平台在途流程
 // 被灌满(需要运维介入/等待 TTL),单 IP 配额满 = 一个来源在建而不消费(通常是
@@ -161,6 +163,12 @@ func (p *OIDCProvider) AuthURL(state, returnServer, clientIP string) (string, er
 	if state == "" {
 		return "", errors.New("oidc: empty state")
 	}
+	// AUDIT-2026-12-08 A-9 回归修复：配额键必须先归一（IPv6 按 /64 聚合）。
+	// 修前这里用的是裸地址 ⇒ 攻击者在自己的 /64 里换地址即可让每个地址各占一份
+	// oidcMaxFlowsPerIP，10 个地址就能灌满 1000 格流程表，全组织 SSO 最长 10 分钟
+	// 起不了新流程（与 QR 侧同一个缺陷，A-9 第一版只修了 QR）。归一放在入口而不是
+	// flowsForIPLocked 里，是为了让"表里存的 ip"与"比较用的 key"永远是同一个形态。
+	clientIP = sourceKey(clientIP)
 	nonce, err := randomHex(16)
 	if err != nil {
 		return "", err
@@ -316,7 +324,7 @@ func (a *API) handleOIDCLoginWith(p BrowserProvider) gin.HandlerFunc {
 		// (loginIPBudgetKey 的注释),所以不留第二个构造点。
 		flowKey := oidcFlowBudgetKey(c)
 		if a.oidcFlowLimiter.blocked(flowKey) {
-			_ = serverstore.AuditLog(a.DB, "oidc-login", "login_fail", "rate_limited ip="+c.ClientIP())
+			rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), "oidc-login", "login_fail", "rate_limited")
 			writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "登录请求过于频繁,请稍后再试")
 			return
 		}
@@ -349,10 +357,8 @@ func (a *API) handleOIDCLoginWith(p BrowserProvider) gin.HandlerFunc {
 		//     不落在客户端可见面。
 		recordFlowCapacityRejection := func(reason string) {
 			oidcFlowCapacityRejections.Add(1)
-			if a.DB != nil {
-				_ = serverstore.AuditLog(a.DB, "oidc-login", "oidc_flow_capacity",
-					"capacity_rejected reason="+reason+" ip="+c.ClientIP())
-			}
+			rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), "oidc-login", "oidc_flow_capacity",
+				"capacity_rejected reason="+reason)
 		}
 		state, err := randomHex(16)
 		if err != nil {
@@ -470,7 +476,7 @@ func (a *API) handleOIDCCallbackWith(p BrowserProvider) gin.HandlerFunc {
 		// 2026-09-23 E-01:allow 判定即记账(成功回调由 oidcCallbackSucceeded 清空)
 		// —— 旧"只对失败回调计数"由调用方 record,并发回调同样能穿透。
 		if !a.oidcCallbackAllowed(c) {
-			_ = serverstore.AuditLog(a.DB, "oidc-callback", "login_fail", "rate_limited ip="+c.ClientIP())
+			rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), "oidc-callback", "login_fail", "rate_limited")
 			return
 		}
 		// 先取出 returnServer(HandleCallback 会删除 state,state 单次使用)

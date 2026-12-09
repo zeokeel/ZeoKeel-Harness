@@ -279,7 +279,7 @@ DeepSeek Files API 直通。**用途**:桌面客户端默认把会话里的图�
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/server/admin/capabilities/approvals?status=&type=` | 归并 shared-skills 与 agent-presets 的队列 `{approvals:[ApprovalRow]}`;`status` 缺省=`pending`,`all`=全量,或 `pending\|approved\|rejected`;`type=skill\|agent`(缺省全部);行含 `kind/name/version/display_name/description/author/status/reason/quality/downloads/calls(技能)/created_at/conflict/enabled`(上下架状态,两种 kind 都下发,2026-09-17 起) 与 `base_path`/`preview_path`/`grants_base`(原域端点,均为 `/api/server/admin/*` 前缀);`conflict=true` = 该共享技能与市场 skills 同名(approve 将被 409 阻断) |
+| GET | `/api/server/admin/capabilities/approvals?status=&type=` | 归并 shared-skills 与 agent-presets 的队列 `{approvals:[ApprovalRow]}`;`status` 缺省=`pending`,`all`=全量,或 `pending\|approved\|rejected`;`type=skill\|agent`(缺省全部);行含 `kind/name/version/display_name/description/author/status/reason/quality/downloads/calls(技能)/created_at/conflict/enabled`(上下架状态,两种 kind 都下发,2026-09-17 起) 与 `base_path`/`preview_path`/`grants_base`(原域端点,均为 `/api/server/admin/*` 前缀);`conflict=true` = 该共享技能与市场 skills 同名(approve 将被 409 阻断)。响应另带 `total`(本次过滤后的总行数)。**可选**(2026-12-08,不带时形态不变):`page`/`size`(size 缺省 50、上限 200)⇒ 只返回该页行并带 `total/page/size`;`counts_only=1`(忽略 status,按 type 过滤)⇒ 只返回 `{counts:{all,pending,approved,rejected}}`,供 tab 徽章使用 |
 
 ## 8d. 内置技能(客户端用,Bearer,随服务端镜像发布)
 
@@ -513,13 +513,14 @@ claims:`iss`(签发者)、`aud`(= `auth.tokenUrl`)、`sub`(RBAC 员工 uid,即 `
 | 未认证 | 401 `AUTH_REQUIRED` |
 | `connector.auto_auth.enabled=false`、连接器不存在/已停用 | 404 `NOT_FOUND` |
 | 连接器不在 `connector.auto_auth.connectors` 白名单 | 403 `FORBIDDEN` |
-| 登录身份无法映射到 RBAC uid(本地账号/其它 IdP/企微未绑定/解析失败) | 409 `CONFLICT` |
+| 登录身份无法映射到 RBAC uid(本地账号/其它 IdP/企微未绑定或已停用) | 409 `CONFLICT` |
+| 企微身份按需解析时解析服务故障/未配置(超时/5xx/坏响应;2026-12-08 起不再报 409) | 503 `UPSTREAM` |
 | 定义缺 `auth.tokenUrl`/`auth.scopes`/`mcp[0].url` | 501 `NOT_IMPLEMENTED` |
 | 缺签名密钥 / issuer(控制台键与对外地址都不可用)/ `client_id` | 503 `SERVER` |
 
 配置(`deployconfig` 热更新,控制台「系统配置 → 连接器」):
 `connector.auto_auth.{enabled,connectors,auto_connect}`、`connector.assertion.{issuer,ttl,client_id}`
-(TTL 10s~300s,缺省 60s);签名密钥 `ZEOKEEL_CONNECTOR_ASSERTION_SECRET` 是**秘密**,只从环境变量来
+(TTL 10s~300s,缺省 60s);企微身份的按需解析结果在进程内缓存 60s(解析服务故障只缓存 5s);签名密钥 `ZEOKEEL_CONNECTOR_ASSERTION_SECRET` 是**秘密**,只从环境变量来
 (不进库;留空 = 端点 503 拒绝签发)。issuer 解析顺序:`connector.assertion.issuer` →
 `ZEOKEEL_PUBLIC_BASE_URL` env → settings `server.base_url`(统一按"对外地址"规范化:拒绝
 query/fragment/userinfo,https 或回环 http)。

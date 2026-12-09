@@ -2,6 +2,7 @@ package serverstore
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -53,6 +54,9 @@ var UsageRequestKind = map[string]bool{
 // 长期留在 usage 表里被当成 0 token 的请求计数。
 var UsageKindPendingCleanup = []string{"chat", "completions", "responses", "search"}
 
+// usageRequestCountCache 缓存请求明细分页的总数（S-15），键 = 筛选条件 + 参数。
+var usageRequestCountCache = newTTLCache(time.Minute)
+
 // ListUsageRequests 分页返回请求级明细(按 id 倒序)。
 // from/to 为闭开区间 [from, to);username/model/kind 为空 = 不过滤。
 // 边界是北京日边界的**绝对瞬时**(显式 UTC 偏移),与 PG 会话时区/进程 TZ 无关
@@ -100,9 +104,19 @@ func ListUsageRequests(db *sql.DB, from, to time.Time, username, model, kind str
 	}
 	defer rd.Close() //nolint:errcheck // 只读事务回滚
 
+	// S-15（AUDIT-2026-12-08）：总数只在第 1 页重算，翻页（page > 1）复用同一筛选条件
+	// 在第 1 页算出的总数（TTL 内）。修前每翻一页都对筛选窗口内的全部分区 COUNT(*)，
+	// 而翻页期间总数的微小滞后对分页导航没有影响（第 1 页 / 改筛选条件即刷新）。
+	// 分页仍是 OFFSET：改成 keyset 需要改管理面 API 契约（page → cursor），不在本次范围。
+	countKey := fmt.Sprintf("%s|%v", cond, args)
 	var total int64
-	if err := rd.QueryRow(`SELECT COUNT(*) FROM usage u`+cond, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	if v := usageRequestCountCache.get(db, countKey); page > 1 && v != nil {
+		total = v.(int64)
+	} else {
+		if err := rd.QueryRow(`SELECT COUNT(*) FROM usage u`+cond, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		usageRequestCountCache.set(db, countKey, total)
 	}
 
 	qargs := make([]any, 0, len(args)+2)

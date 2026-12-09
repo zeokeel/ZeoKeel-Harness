@@ -288,6 +288,9 @@ const APPIMAGE_MAGIC = Buffer.from('AI\x02', 'ascii')
 const PARTIAL_STATE_VERSION = 1
 /** Bytes hashed per read while finishing a kept partial transfer. */
 const VERIFY_CHUNK_BYTES = 1024 * 1024
+/** 续传 sidecar 的落盘节流（AUDIT-2026-12-08 D-2）：两个阈值任一到达就写。 */
+const PARTIAL_STATE_FLUSH_BYTES = 4 * 1024 * 1024
+const PARTIAL_STATE_FLUSH_MS = 1_000
 
 interface DownloadPaths {
   readonly directory: string
@@ -900,6 +903,16 @@ async function writeTransfer(input: {
   )
   let received = input.offset
   let reported: PartialTransferState = input.partial
+  // AUDIT-2026-12-08 D-2：sidecar 按"≥4 MB 或 ≥1 s"节流落盘，结束/中止/出错时强制写一次；
+  // 此前每个网络块都原子重写（200 MB 包几千次 mkdir+rename，Windows 上每次还被 Defender 扫）。
+  let persistedBytes = input.offset
+  let persistedAt = Date.now()
+  const persist = async (): Promise<void> => {
+    if (reported.receivedBytes === persistedBytes) return
+    await writePartialState(input.stateFilename, reported)
+    persistedBytes = reported.receivedBytes
+    persistedAt = Date.now()
+  }
   try {
     if (input.offset === 0) await handle.truncate(0)
     await writePartialState(input.stateFilename, input.partial)
@@ -918,13 +931,18 @@ async function writeTransfer(input: {
       input.digestStream.update(chunk.value)
       received += chunk.value.byteLength
       reported = { ...reported, receivedBytes: received }
-      await writePartialState(input.stateFilename, reported)
+      if (received - persistedBytes >= PARTIAL_STATE_FLUSH_BYTES
+        || Date.now() - persistedAt >= PARTIAL_STATE_FLUSH_MS) {
+        await persist()
+      }
       input.onProgress?.({ receivedBytes: received, totalBytes: input.totalBytes })
     }
     await handle.sync()
+    await persist()
     return received
   } catch (cause) {
     await reader.cancel(cause).catch(() => undefined)
+    await persist()
     throw cause
   } finally {
     reader.releaseLock()

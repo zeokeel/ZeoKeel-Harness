@@ -409,33 +409,4 @@ describe('R15B-01 命中元素身份进返回值 + render + op log', () => {
     expect(typeof snapshot.snapshot).toBe('number')
     expect(h.render('browser_get_snapshot', snapshot)).toContain(`snapshot #${snapshot.snapshot}`)
   })
-
-  it('回传的 hit.selector 与快照同一套值级擦除口径（R7 P0：页面可控 id 可能逐字带口令）', async () => {
-    const secret = 'P@ssw0rd-verbatim'
-    const h = track(makeHarness(async () => ({ username: 'alice', password: secret })))
-    await h.runtime.open('https://login.example/form')
-    const view = h.adapter.lastView()
-    // 页面把口令当 id：selector 会逐字拼成 `#<口令>`（R7 P0 的真实形态）。
-    const page: PageElement[] = [{ kind: 'button', text: 'Sign in', selector: `#${secret}`, visible: true, disabled: false }]
-    view.transport.handler = (method, params) => {
-      if (method !== 'Runtime.evaluate') return {}
-      const expression = String(params?.['expression'] ?? '')
-      // 凭据注入的探测脚本（与 audit-r7-credential-scope 的替身同形）。
-      if (expression.includes('passField')) return { result: { value: { filled: 2, username: true, password: true } } }
-      if (expression.includes('kindOf')) return { result: { value: page } }
-      if (expression.includes('document.querySelector')) return { result: { value: { x: 12, y: 34 } } }
-      if (expression.includes('document.elementFromPoint')) return { result: { value: 'element' } }
-      return { result: { value: '' } }
-    }
-    await h.runtime.fillCredentials(1, 'connector-x')
-
-    const snapshot = await h.call('browser_get_snapshot', { tab: 1 }) as { elements: Array<{ selector: string }> }
-    expect(snapshot.elements[0]!.selector).toBe('#****')
-
-    const result = await h.call('browser_click', { tab: 1, target: 1 }) as { hit: { selector: string } }
-    expect(result.hit.selector).toBe('#****')
-    expect(h.render('browser_click', result)).not.toContain(secret)
-    // 定位用的仍是未擦除的选择器（擦过的选择器当 CSS 选择器会定位失败）。
-    expect(locatedSelectors(view)).toEqual([`#${secret}`])
-  })
 })

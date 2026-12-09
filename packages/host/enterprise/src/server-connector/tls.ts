@@ -17,7 +17,28 @@ function pemToDer(pem: string): Buffer {
   return Buffer.from(body, 'base64')
 }
 
-function readStore(storePath: string): Record<string, string> {
+/**
+ * 指纹库的键：**小写 hostname，不带端口**（AUDIT-2026-12-08 D-4）。
+ *
+ * Electron `setCertificateVerifyProc` 的 Request 只有 `hostname`，没有 `port`；旧实现按
+ * `host:port` 查库，按文档写的 pin 永远匹配不上。存量库与 `ZEOKEEL_TLS_PINS` 里的
+ * `host:port` / `[v6]:port` 形态在这里剥掉端口兼容导入。
+ * @param raw - 主机名，可带端口或 IPv6 方括号。
+ * @returns 规范化后的键；空串表示无效。
+ */
+export function tlsPinKey(raw: string): string {
+  let host = raw.trim().toLowerCase()
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/u.exec(host)
+  if (bracketed !== null) return bracketed[1] ?? ''
+  // 恰好一个冒号 = `host:port`；多个冒号是裸 IPv6，原样保留。
+  const colon = host.indexOf(':')
+  if (colon !== -1 && colon === host.lastIndexOf(':') && /^\d+$/u.test(host.slice(colon + 1))) {
+    host = host.slice(0, colon)
+  }
+  return host
+}
+
+function readRawStore(storePath: string): Record<string, string> {
   try {
     const parsed = JSON.parse(readFileSync(storePath, 'utf8')) as { fingerprints?: Record<string, string> }
     return parsed.fingerprints ?? {}
@@ -26,21 +47,49 @@ function readStore(storePath: string): Record<string, string> {
   }
 }
 
+/**
+ * 规范化后的指纹索引，按库路径缓存（D-4：此前**每次握手**都同步读盘 + 解析 JSON）。
+ * 只由本模块的写入失效；同一 hostname 的多个旧键（不同端口）各自的指纹都算可信。
+ */
+const storeCache = new Map<string, ReadonlyMap<string, ReadonlySet<string>>>()
+
+function readStore(storePath: string): ReadonlyMap<string, ReadonlySet<string>> {
+  const cached = storeCache.get(storePath)
+  if (cached !== undefined) return cached
+  const index = new Map<string, Set<string>>()
+  for (const [rawKey, fingerprint] of Object.entries(readRawStore(storePath))) {
+    const key = tlsPinKey(rawKey)
+    if (key === '' || typeof fingerprint !== 'string') continue
+    const bucket = index.get(key) ?? new Set<string>()
+    bucket.add(fingerprint.toLowerCase())
+    index.set(key, bucket)
+  }
+  storeCache.set(storePath, index)
+  return index
+}
+
 function writeStore(storePath: string, fingerprints: Record<string, string>): void {
+  storeCache.delete(storePath)
   mkdirSync(dirname(storePath), { recursive: true })
   writeFileSync(storePath, JSON.stringify({ fingerprints }, null, 2), { mode: 0o600 })
 }
 
 export function saveFingerprint(storePath: string, serverHost: string, fingerprint: string): void {
-  const map = readStore(storePath)
-  map[serverHost] = fingerprint
+  const key = tlsPinKey(serverHost)
+  if (key === '') return
+  const map = readRawStore(storePath)
+  // 同一 hostname 的旧 `host:port` 键一并收敛成新键，否则旧指纹会在新 pin 之外继续生效。
+  for (const existing of Object.keys(map)) {
+    if (tlsPinKey(existing) === key) delete map[existing]
+  }
+  map[key] = fingerprint.toLowerCase()
   writeStore(storePath, map)
 }
 
 export function checkFingerprint(storePath: string, serverHost: string, fingerprint: string): 'trusted' | 'unknown' | 'mismatch' {
-  const known = readStore(storePath)[serverHost]
+  const known = readStore(storePath).get(tlsPinKey(serverHost))
   if (known === undefined) return 'unknown'
-  return known === fingerprint ? 'trusted' : 'mismatch'
+  return known.has(fingerprint.toLowerCase()) ? 'trusted' : 'mismatch'
 }
 
 export interface InstallCertOptions {
@@ -56,7 +105,9 @@ export function defaultTlsStorePath(env: NodeJS.ProcessEnv = process.env): strin
 
 /**
  * 从 ZEOKEEL_TLS_PINS 环境变量导入预置指纹(F13):
- *   ZEOKEEL_TLS_PINS="host:443=hex,other.example=hex"
+ *   ZEOKEEL_TLS_PINS="host=hex,other.example:8443=hex"
+ * 键按 hostname 匹配(D-4):`:port` 可写可不写,写了也会被剥掉 —— Electron 的证书
+ * 校验回调拿不到端口,同一主机的不同端口共用一份 pin。
  * 适用于自签名/私有 CA 的内网服务端:在 Electron 无法走系统信任时,
  * 管理员用带外渠道分发指纹,启动时固定。
  */
@@ -82,7 +133,7 @@ export async function installCertificateVerification(storePath: string, opts: In
   // 证书校验,历史实现(按数字判断 verificationResult)因此把所有 HTTPS 判死;
   // 即便判定逻辑修对了,让应用在"没有任何 pin"的常规部署里保持 Electron 默认
   // 校验也是最稳的选择 —— 私人/自签名服务端才需要显式 pin。
-  if (Object.keys(readStore(storePath)).length === 0) return
+  if (readStore(storePath).size === 0) return
 
   let session: any = null
   try {
@@ -110,9 +161,9 @@ export async function installCertificateVerification(storePath: string, opts: In
       callback(0)
       return
     }
+    // Request 没有 port 字段（electron.d.ts 的 Request 接口），只按 hostname 查（D-4）。
     const host: string = request?.hostname ?? ''
-    const port: number | undefined = request?.port
-    const hostKey = port ? `${host}:${port}` : host
+    const hostKey = tlsPinKey(host)
     const cert = request?.certificate
     let fingerprint = ''
     try {
@@ -120,7 +171,7 @@ export async function installCertificateVerification(storePath: string, opts: In
     } catch {
       fingerprint = ''
     }
-    if (!host || !fingerprint) {
+    if (!hostKey || !fingerprint) {
       callback(-2)
       return
     }

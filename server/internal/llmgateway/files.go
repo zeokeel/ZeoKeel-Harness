@@ -97,20 +97,6 @@ func fileUpstream(db *sql.DB) (Upstream, bool) {
 	return Upstream{}, false
 }
 
-// filesURL 拼接官方 Files 路径。
-//
-// **不插 `/v1`**：官方文档四个 Files 端点（api/create-file、list-files、
-// retrieve-file、delete-file）给的路径都是 `<base>/files`（base =
-// https://api.deepseek.com），官方客户端（llm-deepseek/common/files-api.ts 的
-// `this.path = '/files'`）同样如此。而 base 里显式带 `/v1` 的配置（历史上为迁就
-// OpenAI SDK 的 chat 习惯而写）也要归一到同一个真实路径 —— 否则一旦上游只认
-// `/files`，上传会 404 并静默回落 base64（功能等于没生效）。
-func filesURL(base, suffix string) string {
-	base = strings.TrimSuffix(strings.TrimSpace(base), "/")
-	base = strings.TrimSuffix(base, "/v1")
-	return base + "/files" + suffix
-}
-
 // validGatewayFileID 限定 file_id 的形状：官方是 `file-api-<hex>`，这里保守放行
 // 字母数字与 `-`/`_`（不含 `.`、`/`、`%`）⇒ `..`、`%2e%2e`、`a/../b` 这类点段与
 // 编码穿越形态一律按"不存在"处理，不进上游 URL。

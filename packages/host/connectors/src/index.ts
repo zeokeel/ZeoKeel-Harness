@@ -217,7 +217,7 @@ export interface ServerConnectorItem {
  * the credential-field declarations (`tokenFields`/`settings`, whose keys end
  * up in the child environment) are all validated here, so a definition that
  * would hand `spawn` an unchecked executable, a protected env key, or a
- * non-public URL never enters the catalog at all.
+ * malformed / non-http(s) URL never enters the catalog at all.
  *
  * The silent-authorization opt-ins are read ONLY from the catalog row: the
  * server expresses them as its own flags (`auto_auth`/`auto_connect`), and a

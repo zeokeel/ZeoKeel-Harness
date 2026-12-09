@@ -88,6 +88,13 @@ export interface CronSnapshot {
 /** SSE event frame: revision/scheduler only, never the job list. */
 export interface CronEventPayload {
   revision: number
+  /**
+   * Bumped when the viewing account changes: the visible job list moves
+   * without a ledger revision, and since the tick stopped churning
+   * `lastTickAt` (AUDIT-2026-12-08 C-2) nothing else would make that frame
+   * differ from the previous one.
+   */
+  scope: number
   scheduler: CronSchedulerSnapshot
 }
 

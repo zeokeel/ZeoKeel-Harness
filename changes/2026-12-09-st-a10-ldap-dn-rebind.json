@@ -1,0 +1,37 @@
+{
+  "id": "2026-12-09-st-a10-ldap-dn-rebind",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P1-3：A-10 让目录同步建行时就把 LDAP DN 写进 external_id，但 DN 不是稳定标识（AD 转部门/改名会改 OU/RDN），而同步对已绑定行“绝不改写”且没有 rebind 入口；DN 一变，合法员工下次登录即 ErrIdentityConflict → 永久 401，重复同步也不自愈。",
+    "en": "AUDIT-2026-12-09 P1-3: A-10 pinned the LDAP DN into external_id when the directory sync created a row, but a DN is not stable (AD OU moves/renames change it) and the sync never rewrote bound rows, with no rebind entry point; after a DN change the legitimate employee hit ErrIdentityConflict and stayed 401 forever, even across repeated syncs."
+  },
+  "modules": [
+    "server/internal/serverauth/dirsync.go",
+    "server/internal/serverstore/users.go",
+    "server/internal/serverauth/dirsync_audit_20261208_test.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "LDAP 已绑定用户的 DN 变化后下一次同步把 external_id 改写为新 DN（WHERE external_source='ldap' AND external_id=旧 DN 的 CAS），写一条 dirsync_identity_rebind 审计，随后该员工 LDAP 登录 200；OIDC/其它 IdP 的绑定不动；DN 不变时幂等不写库；并发改写只跳过该行、不中止整轮。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'TestA10DirSyncBindsExternalIdentity|TestA10RebindOnLDAPDNChange' -v"
+    },
+    {
+      "criterion": "store 层 RebindLDAPExternalIdentity 的 CAS 语义：旧 DN 不匹配 / 来源不是 ldap / 行不存在都返回 ErrIdentityConflict 且不写；空 DN 返回 ErrValidation；同 DN 返回 nil。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ -count=1 -run 'TestRebindLDAPExternalIdentityCAS' -v"
+    }
+  ],
+  "risk": "目录成为 LDAP 绑定值的权威源：DN 变化会改写 external_id（保留旧值于审计 detail）。只对 external_source='ldap' 生效；手动绑定/其它 IdP 绑定不受影响。若未来引入多 LDAP provider，需在 CAS 条件里再加 provider 维度。",
+  "rollback": "git revert 本次改动（Dirsync 的重绑段 + serverstore.RebindLDAPExternalIdentity）；已重绑的行保持新 DN（仍可登录），无需数据迁移。",
+  "verification": [
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'TestA10DirSyncBindsExternalIdentity|TestA10RebindOnLDAPDNChange' -v",
+      "result": "2 个用例 PASS（真 PG）：新建行/存量未绑定行补绑、已绑 OIDC 行绝不改写、同名 OIDC 首登仍 ErrIdentityConflict；DN 变化后 external_id 改写为新 DN、写 1 条 dirsync_identity_rebind、OIDC 行不动、新 DN 登录 provisionUser 成功（修前为永久 401）。`ok … 0.425s`，EXIT=0。"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverstore/ -count=1 -run 'TestRebindLDAPExternalIdentityCAS' -v",
+      "result": "1 个用例 PASS（真 PG）：旧 DN 不匹配 / 非 ldap 来源 → ErrIdentityConflict 且不写；空 newDN → ErrValidation；相同 DN → nil 幂等；正常路径改写成功。`ok … 0.306s`，EXIT=0。"
+    }
+  ]
+}

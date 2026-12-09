@@ -11,6 +11,7 @@ import { ArchivePreviewDialog, ArchivePreviewData } from '../components/archive-
 import { Card } from '../components/ui/card'
 import { downloadCsv } from '../lib/csv'
 import { hasPermission, PERM_AUDIT_RETENTION_WRITE } from '../lib/rbac'
+import { isAbortError, useAbortScope } from '../lib/use-abort-scope'
 import { ScrollText, RefreshCw, Download } from 'lucide-react'
 
 // 审计保留策略的写权限点 `audit:retention:write`（与服务端 `serverauth.PermAuditRetention`
@@ -82,6 +83,9 @@ export const ACTION_LABEL: Record<string, string> = {
   // 且进不了筛选下拉（`Audit.test.tsx` 的双向对拍会直接报缺失）。
   directory_enable_skipped: '目录同步跳过启用（需管理员显式启用）',
   directory_user_disabled: '目录同步停用账号',
+  // A-10 回归修复（AUDIT-2026-12-08 审计 P1-3）：绑定 LDAP 主体随目录 DN 变化
+  // 重绑（转部门移 OU / 改名）。这是身份绑定变更，必须可筛可读。
+  dirsync_identity_rebind: '目录同步重绑身份（DN 变化）',
   dept_create: '新建部门',
   dept_update: '更新部门',
   dept_delete: '删除部门',
@@ -279,9 +283,11 @@ export default function Audit() {
   const [filterUser, setFilterUser] = useState('')
   // WASM 应用维度过滤（生产评审管理员视角 P2：审计按 app 不可查）。
   const [filterApp, setFilterApp] = useState('')
-  const [appliedAction, setAppliedAction] = useState('')
-  const [appliedUser, setAppliedUser] = useState('')
-  const [appliedApp, setAppliedApp] = useState('')
+  // F-5（AUDIT-2026-12-08）：已应用条件合成一个对象。每次「筛选」都换新对象 ⇒ 由下面
+  // 唯一的 effect 发**一次**请求（同条件再点也会重查）；此前 applyFilter 自己 load 一次、
+  // 改了 applied* 又触发 effect 再 load 一次。
+  const [applied, setApplied] = useState({ action: '', user: '', app: '' })
+  const { action: appliedAction, user: appliedUser, app: appliedApp } = applied
   // P1-8: 请求序号防乱序——快速翻页/切筛选时只有最新请求的响应能更新 state
   const loadSeq = useRef(0)
   // G13: 审计保留策略(仅 super_admin 可写; auditor 只读展示)
@@ -304,6 +310,8 @@ export default function Audit() {
   // 直接矛盾;这里改成只读展示 + 说明,导出 CSV / 筛选(audit:read)保持可用。
   const canWriteRetention = hasPermission(PERM_AUDIT_RETENTION_WRITE)
 
+  const aborts = useAbortScope()
+
   const load = useCallback(async (p: number, action: string, username: string, appID: string) => {
     const current = ++loadSeq.current
     try {
@@ -311,24 +319,14 @@ export default function Audit() {
       if (action) params.set('action', action)
       if (username) params.set('username', username)
       if (appID) params.set('app_id', appID)
-      const data = await request(`${ADMIN_API}/audit?${params.toString()}`)
+      const data = await request(`${ADMIN_API}/audit?${params.toString()}`, { signal: aborts.signal('list') })
       if (current !== loadSeq.current) return // P1-8: 过期响应丢弃
       setLogs(data.logs)
       setTotal(data.total)
       setPage(p)
       setLogsLoaded(true)
-      // G13: 保留策略(读仅 PermAuditRead; 写 403 由保存按钮语义兜底)
-      request(`${ADMIN_API}/audit/settings`).then((s) => {
-        if (s?.retention_days) setRetentionDays(s.retention_days)
-        setRetentionLoaded(true)
-      }).catch((err: any) => {
-        // 5-3（2026-09-17 第二轮独立验证）：此前这里静默吞掉失败，而本轮又给未加载状态
-        // 加了「保留策略加载中…」文案 ⇒ 请求失败会**永久**显示"加载中"，没有任何失败提示
-        // （与 R4"把失败说成还在加载"同族）。失败要明说，写面保持锁定。
-        setRetentionError(err?.message ?? '读取失败')
-      })
     } catch (err: any) {
-      if (current !== loadSeq.current) return // P1-8: 过期响应不写错误
+      if (current !== loadSeq.current || isAbortError(err)) return // P1-8: 过期响应不写错误
       // R15C-W-06（审计 2026-09-25，P2）：失败必须清空行与总数。此前只 setError，
       // 于是"上一次成功、与当前筛选条件不符"的那一页继续冒充本次筛选结果，而
       // `exportCSV()` 直接吃内存里的 logs ⇒ 错误被导出**固化**成留档文件。
@@ -337,16 +335,28 @@ export default function Audit() {
       setLogsLoaded(false)
       setError(err.message)
     }
-  }, [])
+  }, [aborts])
 
-  useEffect(() => { load(1, appliedAction, appliedUser, appliedApp) }, [load, appliedAction, appliedUser, appliedApp])
+  useEffect(() => { load(1, applied.action, applied.user, applied.app) }, [load, applied])
+
+  // G13: 保留策略(读仅 PermAuditRead; 写 403 由保存按钮语义兜底)。
+  // F-5：与日志分页无关，只在挂载时读一次（此前每次翻页/筛选都顺带重拉）。
+  useEffect(() => {
+    request(`${ADMIN_API}/audit/settings`, { signal: aborts.signal('settings') }).then((s) => {
+      if (s?.retention_days) setRetentionDays(s.retention_days)
+      setRetentionLoaded(true)
+    }).catch((err: any) => {
+      if (isAbortError(err)) return
+      // 5-3（2026-09-17 第二轮独立验证）：此前这里静默吞掉失败，而本轮又给未加载状态
+      // 加了「保留策略加载中…」文案 ⇒ 请求失败会**永久**显示"加载中"，没有任何失败提示
+      // （与 R4"把失败说成还在加载"同族）。失败要明说，写面保持锁定。
+      setRetentionError(err?.message ?? '读取失败')
+    })
+  }, [aborts])
 
   const applyFilter = () => {
-    setAppliedAction(filterAction)
-    setAppliedUser(filterUser.trim())
-    setAppliedApp(filterApp.trim())
+    setApplied({ action: filterAction, user: filterUser.trim(), app: filterApp.trim() })
     setPage(1)
-    load(1, filterAction, filterUser.trim(), filterApp.trim())
   }
 
   // 审批预览:上传类审计条目可当场查看归档内容(2026-09-01)
@@ -491,7 +501,7 @@ export default function Audit() {
         />
         <Button size="sm" variant="outline" onClick={applyFilter}>筛选</Button>
         {(appliedAction || appliedUser || appliedApp) && (
-          <Button size="sm" variant="ghost" onClick={() => { setFilterAction(''); setFilterUser(''); setFilterApp(''); setAppliedAction(''); setAppliedUser(''); setAppliedApp('') }}>清除筛选</Button>
+          <Button size="sm" variant="ghost" onClick={() => { setFilterAction(''); setFilterUser(''); setFilterApp(''); setApplied({ action: '', user: '', app: '' }) }}>清除筛选</Button>
         )}
       </div>
       <Card>

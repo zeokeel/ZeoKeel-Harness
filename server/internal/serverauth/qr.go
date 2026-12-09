@@ -180,6 +180,7 @@ func (t *qrFlowTable) create(provider, ip string) (*qrFlow, error) {
 	if len(t.flows) >= qrMaxFlows {
 		return nil, errQRFlowTableFull
 	}
+	ip = sourceKey(ip)
 	if t.flowsForIPLocked(ip) >= qrMaxFlowsPerIP {
 		return nil, errQRFlowQuotaPerIP
 	}
@@ -470,7 +471,7 @@ func authRedirectURLAllowed(raw string) bool {
 // 与 oidcFlowBudgetKey 同形，但用的是独立的 limiter 实例（每 API 一个，见
 // API.qrStartLimiter），所以键里没有 dbLimiterScope：实例本身已经按 API 隔离。
 func qrStartBudgetKey(c *gin.Context) string {
-	return "qr-start-ip:" + c.ClientIP()
+	return "qr-start-ip:" + sourceKey(c.ClientIP())
 }
 
 // ---------------------------------------------------------------------------
@@ -492,7 +493,7 @@ func (a *API) qrStartHandler(name string) gin.HandlerFunc {
 		// （理由见 qrStartMaxAttempts —— 启动成功是匿名可得的）。
 		startKey := qrStartBudgetKey(c)
 		if a.qrStartLimiter.blocked(startKey) {
-			_ = serverstore.AuditLog(a.DB, name, "login_fail", "rate_limited ip="+c.ClientIP())
+			rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), name, "login_fail", "rate_limited")
 			writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "登录请求过于频繁,请稍后再试")
 			return
 		}
@@ -501,10 +502,8 @@ func (a *API) qrStartHandler(name string) gin.HandlerFunc {
 		// （qr_flow_capacity，不是 login_fail），对外仍是同一个 429 文案。
 		recordCapacity := func(reason string) {
 			qrFlowCapacityRejections.Add(1)
-			if a.DB != nil {
-				_ = serverstore.AuditLog(a.DB, name, "qr_flow_capacity",
-					"capacity_rejected reason="+reason+" ip="+c.ClientIP())
-			}
+			rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), name, "qr_flow_capacity",
+				"capacity_rejected reason="+reason)
 		}
 		flow, err := a.qrFlows.create(name, c.ClientIP())
 		if err != nil {

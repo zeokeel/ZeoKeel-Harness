@@ -42,7 +42,7 @@
  * @module dsh-plugin-desktop/macos-update-install
  */
 
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import {
   accessSync,
   closeSync,
@@ -94,7 +94,7 @@ const PROCESS_ARCH_TO_MACHO: Readonly<Record<string, string>> = {
  * 而 `plutil -convert json -o -` 的结论写在 stdout 上。分成两条流会让"读签名里的
  * TeamIdentifier"这类调用拿不到东西。
  */
-export type MacosCommandRunner = (command: string, args: readonly string[]) => string
+export type MacosCommandRunner = (command: string, args: readonly string[]) => Promise<string>
 
 /**
  * 命令非零退出。
@@ -107,26 +107,82 @@ export class MacosCommandFailure extends Error {
   /** 进程退出码（`null` = 被信号打断 / 起不来）。 */
   readonly status: number | null
 
-  constructor(message: string, status: number | null) {
+  constructor(message: string, status: number | null = null) {
     super(message)
     this.name = 'MacosCommandFailure'
     this.status = status
   }
 }
 
-/** 生产用命令边界：`spawnSync` + 合并输出 + 非零即抛。 */
-export const runMacosCommand: MacosCommandRunner = (command, args) => {
-  const result = spawnSync(command, [...args], { encoding: 'utf8' })
-  if (result.error !== undefined) throw result.error
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
-  if (result.status !== 0) {
-    throw new MacosCommandFailure(
-      `${command} ${args.join(' ')} exited with ${String(result.status)}: ${output.trim()}`,
-      result.status,
-    )
+/**
+ * 命令超时（AUDIT-2026-12-08 D-3）。
+ *
+ * 继承 {@link MacosCommandFailure}（`status: null`）：`pgrep` 的 fail-closed 判据把它当
+ * "占用"，准备阶段把它当环境原因回落成"打开磁盘映像"（`command-timeout`）。
+ */
+export class MacosCommandTimeout extends MacosCommandFailure {
+  constructor(message: string) {
+    super(message)
+    this.name = 'MacosCommandTimeout'
   }
-  return output
 }
+
+/**
+ * 每条命令的超时（毫秒）。`hdiutil attach` 要读整份影像的分区表，慢盘/大包上可能要几十秒；
+ * 其余命令都是本地元数据读取，30 s 已经很宽。
+ */
+export const MACOS_COMMAND_TIMEOUTS_MS: Readonly<Record<string, number>> = {
+  hdiutil: 120_000,
+  du: 60_000,
+}
+/** 未列在 {@link MACOS_COMMAND_TIMEOUTS_MS} 里的命令的超时。 */
+export const DEFAULT_MACOS_COMMAND_TIMEOUT_MS = 30_000
+
+/**
+ * 造一个命令边界：异步 `execFile` + 每条命令超时 + 合并输出 + 非零即抛。
+ *
+ * AUDIT-2026-12-08 D-3：此前是主进程里的 `spawnSync` 且没有超时 —— 影像挂载卡死
+ * （坏扇区、网络卷、Spotlight 抢锁）时整个应用永久无响应。
+ * @param timeouts - 按命令名覆盖超时（测试用；生产恒取缺省表）。
+ * @param fallbackTimeoutMs - 未列出命令的超时。
+ * @returns 命令边界。
+ */
+export function createMacosCommandRunner(
+  timeouts: Readonly<Record<string, number>> = MACOS_COMMAND_TIMEOUTS_MS,
+  fallbackTimeoutMs = DEFAULT_MACOS_COMMAND_TIMEOUT_MS,
+): MacosCommandRunner {
+  return (command, args) => new Promise<string>((resolve, reject) => {
+    const timeout = timeouts[command] ?? fallbackTimeoutMs
+    execFile(command, [...args], {
+      encoding: 'utf8',
+      timeout,
+      killSignal: 'SIGKILL',
+      maxBuffer: 16 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      const output = `${stdout}${stderr}`
+      if (error === null) {
+        resolve(output)
+        return
+      }
+      if (error.killed === true && error.signal === 'SIGKILL') {
+        reject(new MacosCommandTimeout(`${command} ${args.join(' ')} timed out after ${String(timeout)} ms`))
+        return
+      }
+      // 起不来（ENOENT 等）：`code` 是字符串，原样抛出，与改造前 `spawnSync().error` 一致。
+      if (typeof error.code !== 'number') {
+        reject(error)
+        return
+      }
+      reject(new MacosCommandFailure(
+        `${command} ${args.join(' ')} exited with ${String(error.code)}: ${output.trim()}`,
+        error.code,
+      ))
+    })
+  })
+}
+
+/** 生产用命令边界。 */
+export const runMacosCommand: MacosCommandRunner = createMacosCommandRunner()
 
 /**
  * 「原地更新做不到」的原因。全部落在**回落**上（打开磁盘映像，用户自己拖），
@@ -149,6 +205,8 @@ export type MacosInPlaceFallbackReason =
   | 'image-unavailable'
   /** 该版本已经原地安装失败过 {@link MACOS_UPDATE_FAILURE_LIMIT} 次（审计 A15）。 */
   | 'too-many-failures'
+  /** 某条系统命令超时（AUDIT-2026-12-08 D-3）：环境原因，回落而不是报"载荷不合格"。 */
+  | 'command-timeout'
 
 /** 一次原地更新的执行计划：路径全部由宿主算好，帮手只按 argv 执行。 */
 export interface MacosInPlaceUpdatePlan {
@@ -189,7 +247,7 @@ export interface MacosInPlacePrepareOptions extends MacosInPlacePrecondition {
   readonly version: string
   /** 应用私有目录（挂载点、脚本、日志、结果文件都落在这里）。 */
   readonly userDataPath: string
-  /** 命令执行边界；缺省 = 真实 `spawnSync`。 */
+  /** 命令执行边界；缺省 = {@link runMacosCommand}（异步 + 超时）。 */
   readonly run?: MacosCommandRunner
   /** 追加一行诊断（默认丢弃）。 */
   readonly log?: (message: string) => void
@@ -367,7 +425,13 @@ export async function prepareMacosInPlaceUpdate(
   if (bundlePath === undefined) return { kind: 'fallback', reason: 'unrecognized-bundle' }
   const version = normalizeVersion(options.version)
   const paths = macosUpdatePaths(options.userDataPath)
-  const current = readMacAppIdentity(run, bundlePath)
+  let current: MacAppIdentity
+  try {
+    current = await readMacAppIdentity(run, bundlePath)
+  } catch (cause) {
+    if (cause instanceof MacosCommandTimeout) return timedOut(cause, log)
+    throw cause
+  }
   // 审计 A9：原先只判"相等"，于是**降级**也会被当成一次正常更新。客户端数据面是前向
   // only 的（会话格式跨代、迁移 0066 让存量会话失效），静默降级可能得到"旧 app + 新数据"。
   const order = compareSemVerVersions(version, current.version)
@@ -387,7 +451,7 @@ export async function prepareMacosInPlaceUpdate(
   }
 
   // 上一次留下的挂载点/暂存件先清干净：挂载点必须存在且为空，`hdiutil attach` 才肯用。
-  clearMacosUpdateLeftovers(bundlePath, paths.mountPoint, run, log)
+  await clearMacosUpdateLeftovers(bundlePath, paths.mountPoint, run, log)
   // **只用 `rmdir`（空目录才行），绝不在挂载点路径上做递归删除**：万一上一次的影像
   // 还挂着（且卸载失败），递归删除会去删**卷里的内容**。卷是只读挂载所以它只会失败，
   // 但让"删不干净就报错"比"依赖卷是只读的"更结实。
@@ -407,7 +471,7 @@ export async function prepareMacosInPlaceUpdate(
   let mounted = false
   try {
     try {
-      run('hdiutil', ['attach', '-nobrowse', '-readonly', '-noverify', '-mountpoint', paths.mountPoint, options.installerPath])
+      await run('hdiutil', ['attach', '-nobrowse', '-readonly', '-noverify', '-mountpoint', paths.mountPoint, options.installerPath])
     } catch (cause) {
       // 审计 A13：挂不上同样是环境原因（镜像已挂载、被别的进程占着…）。
       log(`could not attach ${options.installerPath}: ${cause instanceof Error ? cause.message : String(cause)}`)
@@ -417,12 +481,12 @@ export async function prepareMacosInPlaceUpdate(
     if (listApplicationsInImage(paths.mountPoint).length === 0 && readdirSync(paths.mountPoint).length === 0) {
       // 挂上了、但卷根是空的：这是挂载问题（例如影像已被挂在别处），不是载荷问题。
       log(`${paths.mountPoint} mounted empty; falling back to opening the disk image`)
-      detachImage(run, paths.mountPoint, log)
+      await detachImage(run, paths.mountPoint, log)
       mounted = false
       return { kind: 'fallback', reason: 'image-busy' }
     }
     const sourcePath = singleApplicationInImage(paths.mountPoint)
-    const source = readMacAppIdentity(run, sourcePath)
+    const source = await readMacAppIdentity(run, sourcePath)
     assertSameApplication(current, source, version)
     // 审计 A8：非本机架构的载荷装上去只会"换完起不来再回滚"，在这里就拒掉。
     assertImageSupportsCurrentArchitecture({
@@ -432,8 +496,8 @@ export async function prepareMacosInPlaceUpdate(
       log,
     })
     // 空间判据在**挂载之后**（要先看到新副本有多大），但仍在**动用户文件之前**。
-    if (!hasSpaceForUpdate(run, sourcePath, dirname(bundlePath))) {
-      detachImage(run, paths.mountPoint, log)
+    if (!await hasSpaceForUpdate(run, sourcePath, dirname(bundlePath))) {
+      await detachImage(run, paths.mountPoint, log)
       mounted = false
       return { kind: 'fallback', reason: 'insufficient-space' }
     }
@@ -450,14 +514,21 @@ export async function prepareMacosInPlaceUpdate(
       },
     }
   } catch (cause) {
-    if (mounted) detachImage(run, paths.mountPoint, log)
+    if (mounted) await detachImage(run, paths.mountPoint, log)
     try {
       rmdirSync(paths.mountPoint)
     } catch {
       // 同上：挂载点非空/仍挂着时不递归删。
     }
+    if (cause instanceof MacosCommandTimeout) return timedOut(cause, log)
     throw cause
   }
+}
+
+/** 命令超时 ⇒ 回落（AUDIT-2026-12-08 D-3）：同一份载荷换个时机就能装，不能报成"载荷不合格"。 */
+function timedOut(cause: MacosCommandTimeout, log: (message: string) => void): MacosInPlacePreparation {
+  log(`${cause.message}; falling back to opening the disk image`)
+  return { kind: 'fallback', reason: 'command-timeout' }
 }
 
 /**
@@ -552,8 +623,8 @@ export async function spawnMacosUpdateHelper(
  * @param bundlePath - `.app` 绝对路径。
  * @returns 身份四元组；`plutil` 读不到时抛错。
  */
-export function readMacAppIdentity(run: MacosCommandRunner, bundlePath: string): MacAppIdentity {
-  const raw = run('plutil', ['-convert', 'json', '-o', '-', join(bundlePath, 'Contents', 'Info.plist')])
+export async function readMacAppIdentity(run: MacosCommandRunner, bundlePath: string): Promise<MacAppIdentity> {
+  const raw = await run('plutil', ['-convert', 'json', '-o', '-', join(bundlePath, 'Contents', 'Info.plist')])
   const parsed = JSON.parse(raw) as Record<string, unknown>
   const identifier = typeof parsed.CFBundleIdentifier === 'string' ? parsed.CFBundleIdentifier : ''
   const version = typeof parsed.CFBundleShortVersionString === 'string' ? parsed.CFBundleShortVersionString : ''
@@ -561,7 +632,7 @@ export function readMacAppIdentity(run: MacosCommandRunner, bundlePath: string):
   if (identifier === '' || version === '' || executable === '') {
     throw new Error(`dsh-plugin-desktop: ${bundlePath} does not look like an application bundle`)
   }
-  return { identifier, version, executable, teamIdentifier: readTeamIdentifier(run, bundlePath) }
+  return { identifier, version, executable, teamIdentifier: await readTeamIdentifier(run, bundlePath) }
 }
 
 /**
@@ -574,11 +645,13 @@ export function readMacAppIdentity(run: MacosCommandRunner, bundlePath: string):
  * @param bundlePath - `.app` 绝对路径。
  * @returns TeamIdentifier，或 undefined。
  */
-export function readTeamIdentifier(run: MacosCommandRunner, bundlePath: string): string | undefined {
+export async function readTeamIdentifier(run: MacosCommandRunner, bundlePath: string): Promise<string | undefined> {
   let output: string
   try {
-    output = run('codesign', ['-dv', '--verbose=4', bundlePath])
-  } catch {
+    output = await run('codesign', ['-dv', '--verbose=4', bundlePath])
+  } catch (cause) {
+    // 超时不是"没签名"：吞掉会把一次环境故障变成 TeamID 不符的"载荷不合格"（D-3）。
+    if (cause instanceof MacosCommandTimeout) throw cause
     return undefined
   }
   const matched = /^TeamIdentifier=(.+)$/mu.exec(output)?.[1]?.trim()
@@ -862,16 +935,16 @@ export function updateSidecarPaths(
  * @param run - 命令边界（用于卸载残留挂载点）。
  * @param log - 诊断输出。
  */
-export function clearMacosUpdateLeftovers(
+export async function clearMacosUpdateLeftovers(
   bundlePath: string,
   mountPoint: string,
   run: MacosCommandRunner,
   log: (message: string) => void = () => {},
   options: { readonly keep?: string; readonly scriptDirectory?: string } = {},
-): void {
+): Promise<void> {
   // 挂载点不存在 ⇒ 上一次根本没有挂过影像：不要每次启动都去 spawn 一个 `hdiutil`
   // 并记一行"卸载失败"的假错误（这条路径在每个 macOS 进程的启动路径上）。
-  if (existsSync(mountPoint)) detachImage(run, mountPoint, log)
+  if (existsSync(mountPoint)) await detachImage(run, mountPoint, log)
   const directory = dirname(bundlePath)
   const prefix = `.${basename(bundlePath)}.`
   let entries: string[]
@@ -897,7 +970,7 @@ export function clearMacosUpdateLeftovers(
     // 原来只有 `removeMacosUpdateBackup` 里查占用，而清理发生在那之前 ——
     // 于是"帮手故意留下备份"（多用户/多实例）在下一次启动就被这里无条件删掉，
     // 保护等于没有。`.update-*` / `.broken` 是纯垃圾，不查占用。
-    if (/\.backup-/u.test(entry) && isBundleInUse(run, absolute)) {
+    if (/\.backup-/u.test(entry) && await isBundleInUse(run, absolute)) {
       log(`kept the backup ${entry}: a process is still running from it`)
       continue
     }
@@ -949,10 +1022,10 @@ export function sweepMacosUpdateScripts(scriptDirectory: string | undefined, log
  * 里的清理再去 detach 那个已经被 `hdiutil attach` 自己回收掉（或压根没建起来）的挂载点，
  * 日志里就会多出一行 `hdiutil: detach failed - 无此文件或目录`，看起来像更新坏了。
  */
-export function detachImage(run: MacosCommandRunner, mountPoint: string, log: (message: string) => void = () => {}): void {
+export async function detachImage(run: MacosCommandRunner, mountPoint: string, log: (message: string) => void = () => {}): Promise<void> {
   if (!existsSync(mountPoint)) return
   try {
-    run('hdiutil', ['detach', mountPoint])
+    await run('hdiutil', ['detach', mountPoint])
   } catch (cause) {
     // 竞态下"刚好被别人卸载掉"同样不是错误：判据是挂载点还在不在，不是 detach 的退出码。
     if (!existsSync(mountPoint)) return
@@ -1096,15 +1169,15 @@ export function readMacosUpdateOutcome(
  * bundle 会让那个进程变成"文件已删"的幽灵。有占用就留给下次启动的清理再收。
  * @param backupPath - 备份目录绝对路径。
  * @param log - 诊断输出。
- * @param run - 命令边界（`pgrep`）；缺省 = 真实 `spawnSync`。
+ * @param run - 命令边界（`pgrep`）；缺省 = {@link runMacosCommand}。
  */
-export function removeMacosUpdateBackup(
+export async function removeMacosUpdateBackup(
   backupPath: string,
   log: (message: string) => void = () => {},
   run: MacosCommandRunner = runMacosCommand,
-): void {
+): Promise<void> {
   if (backupPath === '') return
-  if (isBundleInUse(run, backupPath)) {
+  if (await isBundleInUse(run, backupPath)) {
     log(`kept the backup ${backupPath}: a process is still running from it`)
     return
   }
@@ -1133,9 +1206,9 @@ export function removeMacosUpdateBackup(
  * @param bundlePath - 应用包绝对路径。
  * @returns 是否有进程在跑。
  */
-export function isBundleInUse(run: MacosCommandRunner, bundlePath: string): boolean {
+export async function isBundleInUse(run: MacosCommandRunner, bundlePath: string): Promise<boolean> {
   try {
-    run('pgrep', ['-f', escapeForPgrep(`${bundlePath}/Contents/MacOS/`)])
+    await run('pgrep', ['-f', escapeForPgrep(`${bundlePath}/Contents/MacOS/`)])
     return true
   } catch (cause) {
     return !(cause instanceof MacosCommandFailure && cause.status === 1)
@@ -1173,12 +1246,12 @@ function isWritableDirectory(path: string): boolean {
  * @param targetDirectory - 目标所在目录（暂存件也落在这里）。
  * @returns 余量是否够。
  */
-export function hasSpaceForUpdate(
+export async function hasSpaceForUpdate(
   run: MacosCommandRunner,
   sourcePath: string,
   targetDirectory: string,
-): boolean {
-  const used = parseKilobytes(run('du', ['-sk', sourcePath]))
+): Promise<boolean> {
+  const used = parseKilobytes(await run('du', ['-sk', sourcePath]))
   if (used === undefined) return true
   let available: number | undefined
   try {

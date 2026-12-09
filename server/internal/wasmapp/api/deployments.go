@@ -183,11 +183,9 @@ func (h *Handlers) deployReleaseRow(c *gin.Context, app *serverstore.WasmApp, re
 		auditDetail(app.AppID, auditTitleOf(app), "部署 deployment_id="+strconv.FormatInt(dep.ID, 10)+
 			" version="+dep.Version+" kind="+dep.Kind+" actor_role="+dep.ActorRole+" "+
 			stringOr(message, "（无备注）")))
-	if dep.Kind == serverstore.DeployKindRollback {
-		// 回滚不需要额外审计动作名（kind 已经在 detail 里），但日志要给运维一行
-		// 可 grep 的证据。
-		h.evictApp(app.AppID)
-	}
+	// 生效版本已切换（部署或回滚）：路由缓存与旧版本驻留立即失效（W-9，见 evictApp）。
+	// 修前只有回滚逐出；前进部署同样换了生效版本。
+	h.evictApp(app.AppID)
 	c.JSON(http.StatusOK, gin.H{
 		"app": gin.H{"app_id": app.AppID, "current_version": dep.Version,
 			"current_release_id": dep.ReleaseID, "current_deployment_id": dep.ID},

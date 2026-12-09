@@ -79,7 +79,7 @@
 ## 四、遗留与运维说明
 
 - 月度 token/金额配额仍是"检查后消费"的软上限；需要硬预算时启用余额闸门。
-- 自签名服务端：客户端默认因系统 CA 不信任而拒绝；用 `ZEOKEEL_TLS_PINS="host:port=sha256hex,..."`
+- 自签名服务端：客户端默认因系统 CA 不信任而拒绝；用 `ZEOKEEL_TLS_PINS="host=sha256hex,..."`（2026-12-08 起按 hostname 匹配：Electron 证书校验回调不提供端口，旧的 `host:port` 写法仍兼容，导入时剥掉端口）
 
 > **2026-09-11 v2.7.0 线上事故与修正（重要）**：F13 的实现把 Electron 的
 > `request.verificationResult` 当成**数字 0** 判断，而它在 Electron 43 里是

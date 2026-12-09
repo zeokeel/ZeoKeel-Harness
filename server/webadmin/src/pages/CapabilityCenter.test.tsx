@@ -71,7 +71,7 @@ describe('CapabilityCenter 能力中心(统一管理面)', () => {
     // Radix Tabs 需要完整 pointer 事件(userEvent),fireEvent.click 不触发。
     await u.click(screen.getByRole('tab', { name: '审批' }))
     await waitFor(() => {
-      expect(mockRequest).toHaveBeenCalledWith('/api/server/admin/capabilities/approvals?status=pending')
+      expect(mockRequest).toHaveBeenCalledWith('/api/server/admin/capabilities/approvals?status=pending', expect.anything())
     })
     // 审批页展示队列(锁定面板不在审批页)
     expect(screen.queryByText('锁定管理')).not.toBeInTheDocument()

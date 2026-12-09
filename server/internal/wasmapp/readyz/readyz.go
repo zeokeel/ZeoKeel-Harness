@@ -649,6 +649,13 @@ func (c *Checker) collectCompileAvailability(s *Snapshot) {
 // 理由清单、现采的编译可用性。
 func (c *Checker) publishSnapshot() (Snapshot, []string, bool) {
 	cached := c.snapshotCached()
+	// 缓存只用来省"放行"路径的开销：缓存快照里一旦有阻塞项，就作废它按此刻重采。
+	// 否则闸门之外的自愈（周期回收 startWasmCompileReclaimLoop、运维清盘）在 TTL
+	// 窗口内仍会被旧读数拒绝发布（cmd/server TestSelfLockPeriodicReclaimHeals）。
+	if cached.SnapshotCached && hasBlockingReason(cached.Reasons) {
+		c.dropCachedSnapshot()
+		cached = c.snapshotCached()
+	}
 	reasons := cached.Reasons
 	for _, prefix := range []string{reasonDiskLow, reasonDiskUnreadable, reasonCompileUnavailable} {
 		reasons = dropReasonPrefix(reasons, prefix)
@@ -657,6 +664,16 @@ func (c *Checker) publishSnapshot() (Snapshot, []string, bool) {
 	c.collectDisk(&fresh)
 	c.collectCompileAvailability(&fresh)
 	return cached, append(fresh.Reasons, reasons...), fresh.CompileAvailable
+}
+
+// hasBlockingReason 报告理由清单里是否有阻塞发布的项（判据同 AllowPublish）。
+func hasBlockingReason(reasons []string) bool {
+	for _, r := range reasons {
+		if blocksPublish(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // dropCachedSnapshot 作废缓存的快照（下一次 snapshotCached 重新采集）。

@@ -22,7 +22,7 @@ func newTestThrottle(max int) (*throttledAuditor, *[]capturedAudit, *time.Time) 
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	t := newThrottledAuditor(time.Minute, max)
 	t.now = func() time.Time { return now }
-	t.write = func(_ *sql.DB, username, action, detail string) error {
+	t.writeAudit = func(_ *sql.DB, username, action, detail string) error {
 		mu.Lock()
 		defer mu.Unlock()
 		got = append(got, capturedAudit{username, action, detail})
@@ -35,7 +35,7 @@ func TestA1RateLimitedAuditAtMostOncePerMinute(t *testing.T) {
 	th, got, now := newTestThrottle(64)
 	db := &sql.DB{}
 	for i := 0; i < 500; i++ {
-		th.record(db, "192.0.2.10", fmt.Sprintf("user%d", i), "login_fail", "rate_limited")
+		th.recordAudit(db, "192.0.2.10", fmt.Sprintf("user%d", i), "login_fail", "rate_limited")
 	}
 	if len(*got) != 1 {
 		t.Fatalf("一分钟内 500 次限流写了 %d 条审计，want 1", len(*got))
@@ -44,14 +44,14 @@ func TestA1RateLimitedAuditAtMostOncePerMinute(t *testing.T) {
 		t.Fatalf("首条 detail = %q", d)
 	}
 	// 同一 IP 的不同拒绝来源各自留痕。
-	th.record(db, "192.0.2.10", "u", "login_fail", "rate_limited mfa user")
+	th.recordAudit(db, "192.0.2.10", "u", "login_fail", "rate_limited mfa user")
 	// 不同 IP 各自留痕。
-	th.record(db, "192.0.2.11", "u", "login_fail", "rate_limited")
+	th.recordAudit(db, "192.0.2.11", "u", "login_fail", "rate_limited")
 	if len(*got) != 3 {
 		t.Fatalf("不同来源/IP 应各写一条，got %d", len(*got))
 	}
 	*now = now.Add(time.Minute)
-	th.record(db, "192.0.2.10", "x", "login_fail", "rate_limited")
+	th.recordAudit(db, "192.0.2.10", "x", "login_fail", "rate_limited")
 	last := (*got)[len(*got)-1]
 	if !strings.Contains(last.detail, "suppressed_prev_window=499") {
 		t.Fatalf("下一窗口首条必须带上被抑制计数，got %q", last.detail)
@@ -62,7 +62,7 @@ func TestA1RateLimitedAuditBoundedKeys(t *testing.T) {
 	th, got, _ := newTestThrottle(8)
 	db := &sql.DB{}
 	for i := 0; i < 1000; i++ {
-		th.record(db, fmt.Sprintf("198.51.100.%d", i%250)+fmt.Sprint(i), "u", "qr_flow_capacity", "capacity_rejected reason=per_ip_quota")
+		th.recordAudit(db, fmt.Sprintf("198.51.100.%d", i%250)+fmt.Sprint(i), "u", "qr_flow_capacity", "capacity_rejected reason=per_ip_quota")
 	}
 	th.mu.Lock()
 	n := len(th.entries)
@@ -109,7 +109,7 @@ func TestA1QRCapacityRejectionAuditThrottled(t *testing.T) {
 
 func TestA1RateLimitedAuditNilDB(t *testing.T) {
 	th, got, _ := newTestThrottle(8)
-	if th.record(nil, "192.0.2.1", "u", "login_fail", "rate_limited") || len(*got) != 0 {
+	if th.recordAudit(nil, "192.0.2.1", "u", "login_fail", "rate_limited") || len(*got) != 0 {
 		t.Fatal("nil DB 不得写审计")
 	}
 }

@@ -558,6 +558,7 @@ const AUDIT_FORWARDING_SINKS: ReadonlyArray<{ name: string; actionArg: number; r
   { name: 'Audit', actionArg: 1, reason: 'func(username, ACTION, detail) 型注入字段（handlers.Options / appseed.Options）' },
   { name: 'Audit', actionArg: 2, reason: 'func(appID, username, ACTION, detail) 型注入字段（retirement.Scheduler，2026-10-22 生命周期重设计）' },
   { name: 'AuditApp', actionArg: 2, reason: 'func(appID, username, ACTION, detail) 型注入字段（appseed.Options：播种改走部署事务，审计要带 app_id）' },
+  { name: 'writeAudit', actionArg: 2, reason: 'func(db, username, ACTION, detail) 型注入字段（serverauth.throttledAuditor：限流/容量拒绝的节流审计，缺省接 AuditLog；AUDIT-2026-12-08 A-1）' },
 ]
 
 /** 闭包种子 = 全部登记的审计出口。 */

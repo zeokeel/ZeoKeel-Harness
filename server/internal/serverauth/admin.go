@@ -472,7 +472,7 @@ func (a *AdminAPI) handleLoginMFA(c *gin.Context) {
 	lim := adminLoginLimiter(a.DB)
 	mfaIPKey := "mfa-ip:" + c.ClientIP()
 	if !lim.allow(mfaIPKey) {
-		rateLimitedAudit.record(a.DB, c.ClientIP(), "mfa", "login_fail", "rate_limited")
+		rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), "mfa", "login_fail", "rate_limited")
 		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "验证尝试过于频繁,请稍后再试")
 		return
 	}
@@ -489,7 +489,7 @@ func (a *AdminAPI) handleLoginMFA(c *gin.Context) {
 	}
 	mfaUserKey := "u:" + u.Username + "|mfa"
 	if !lim.allow(mfaUserKey) {
-		rateLimitedAudit.record(a.DB, c.ClientIP(), u.Username, "login_fail", "rate_limited mfa user")
+		rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), u.Username, "login_fail", "rate_limited mfa user")
 		writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "验证尝试过于频繁,请稍后再试")
 		return
 	}

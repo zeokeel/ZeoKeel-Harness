@@ -511,7 +511,7 @@ func (a *API) qrStartHandler(name string) gin.HandlerFunc {
 		// （理由见 qrStartMaxAttempts —— 启动成功是匿名可得的）。
 		startKey := qrStartBudgetKey(c)
 		if a.qrStartLimiter.blocked(startKey) {
-			rateLimitedAudit.record(a.DB, c.ClientIP(), name, "login_fail", "rate_limited")
+			rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), name, "login_fail", "rate_limited")
 			writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "登录请求过于频繁,请稍后再试")
 			return
 		}
@@ -520,7 +520,7 @@ func (a *API) qrStartHandler(name string) gin.HandlerFunc {
 		// （qr_flow_capacity，不是 login_fail），对外仍是同一个 429 文案。
 		recordCapacity := func(reason string) {
 			qrFlowCapacityRejections.Add(1)
-			rateLimitedAudit.record(a.DB, c.ClientIP(), name, "qr_flow_capacity",
+			rateLimitedAudit.recordAudit(a.DB, c.ClientIP(), name, "qr_flow_capacity",
 				"capacity_rejected reason="+reason)
 		}
 		flow, err := a.qrFlows.create(name, c.ClientIP())

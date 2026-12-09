@@ -31,30 +31,30 @@ type throttledAuditEntry struct {
 }
 
 type throttledAuditor struct {
-	mu      sync.Mutex
-	window  time.Duration
-	max     int
-	entries map[string]*throttledAuditEntry
-	now     func() time.Time
-	write   func(db *sql.DB, username, action, detail string) error
+	mu         sync.Mutex
+	window     time.Duration
+	max        int
+	entries    map[string]*throttledAuditEntry
+	now        func() time.Time
+	writeAudit func(db *sql.DB, username, action, detail string) error
 }
 
 func newThrottledAuditor(window time.Duration, maxEntries int) *throttledAuditor {
 	return &throttledAuditor{
-		window:  window,
-		max:     maxEntries,
-		entries: map[string]*throttledAuditEntry{},
-		now:     time.Now,
-		write:   serverstore.AuditLog,
+		window:     window,
+		max:        maxEntries,
+		entries:    map[string]*throttledAuditEntry{},
+		now:        time.Now,
+		writeAudit: serverstore.AuditLog,
 	}
 }
 
 // rateLimitedAudit 是生产路径共用的节流器（登录/OIDC/QR/MFA 的限流与容量拒绝）。
 var rateLimitedAudit = newThrottledAuditor(rateLimitedAuditWindow, rateLimitedAuditMaxEntries)
 
-// record 按 (db, ip, action) 节流写一条审计；返回本次是否真的写了。
+// recordAudit 按 (db, ip, action) 节流写一条审计；返回本次是否真的写了。
 // detail 不需要包含 ip —— 这里统一追加 `ip=<ip>`，避免各调用点各拼一遍。
-func (t *throttledAuditor) record(db *sql.DB, ip, username, action, detail string) bool {
+func (t *throttledAuditor) recordAudit(db *sql.DB, ip, username, action, detail string) bool {
 	if db == nil {
 		return false
 	}
@@ -95,6 +95,6 @@ func (t *throttledAuditor) record(db *sql.DB, ip, username, action, detail strin
 	if prev > 0 {
 		detail += fmt.Sprintf(" suppressed_prev_window=%d", prev)
 	}
-	_ = t.write(db, username, action, detail)
+	_ = t.writeAudit(db, username, action, detail)
 	return true
 }

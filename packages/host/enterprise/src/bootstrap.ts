@@ -28,6 +28,25 @@ export const CATALOG_REFRESH_INTERVAL_MS = 5 * 60_000
 /** 焦点/404 触发的重拉与上一次同步之间的最短间隔（防止切窗口或连续失败刷屏）。 */
 export const CATALOG_REFRESH_MIN_GAP_MS = 30_000
 
+/**
+ * `sync` 的两个独立维度（AUDIT-2026-12-08 M-3 回归修复）。
+ *
+ * `applyDefaultModel` 必须与"拉目录"分开：`agent-default-model` 这个 namespace 既承载
+ * 服务端下发的默认模型，**也是用户在模型选择器里保存的选择**（`session-controller.selectModel`
+ * → `agentDefaultModel.saveSelection` 写同一个 profile entry）。目录重拉（定时/焦点/404）
+ * 若照旧无条件 `settings.replace`，就会把用户刚选的模型/思考强度静默改回服务端默认；
+ * 而"服务端改了 default_model"的生效点按既有语义是登录/换会话（本维度为 true 的那条路径）。
+ */
+interface SyncOptions {
+  /**
+   * 是否把服务端 `default_model` / `default_thinking_level` 写进 `agent-default-model`。
+   * 会话事件（登录/恢复/换账号）为 true；目录重拉为 false。缺省 true（保持会话事件语义）。
+   */
+  readonly applyDefaultModel?: boolean
+  /** 是否触发客户端插件分发；只有会话事件那一次为 true（下载 + 安装是登录时的事）。 */
+  readonly provisionPlugins?: boolean
+}
+
 /** `desktopRuntime` 里本插件用到的那一面（无头组合/测试替身可以没有）。 */
 interface FocusSource {
   onWindowFocus?(listener: () => void): () => void
@@ -90,7 +109,9 @@ export function apply(ctx: Context): void {
   let lastSyncAt = Number.NEGATIVE_INFINITY
   let inFlight = 0
 
-  const sync = async (session: Session | null, provisionPlugins = true): Promise<void> => {
+  const sync = async (session: Session | null, options: SyncOptions = {}): Promise<void> => {
+    const applyDefaultModel = options.applyDefaultModel ?? true
+    const provisionPlugins = options.provisionPlugins ?? true
     const epoch = epochs.begin()
     lastSyncAt = Date.now()
     if (session === null) {
@@ -126,15 +147,18 @@ export function apply(ctx: Context): void {
         ...reasoningEffort ? { reasoningEffort } : {},
       })
       if (!epochs.isCurrent(epoch)) return
-      const defaultModel = cfg.models.find(model => model.id === cfg.default_model)
-      const defaultReasoningEffort = defaultModel !== undefined && gatewayProtocol(defaultModel) === 'anthropic'
-        ? reasoningEffort : undefined
-      await ctx.settings.replace(AGENT_DEFAULT_MODEL_NS, {
-        provider: DEEPSEEK_PROVIDER,
-        model: cfg.default_model,
-        ...defaultReasoningEffort ? { reasoningEffort: defaultReasoningEffort } : {},
-      })
-      if (!epochs.isCurrent(epoch)) return
+      // 目录重拉不写 `agent-default-model`：那个 entry 同时是用户保存的默认模型（见 SyncOptions）。
+      if (applyDefaultModel) {
+        const defaultModel = cfg.models.find(model => model.id === cfg.default_model)
+        const defaultReasoningEffort = defaultModel !== undefined && gatewayProtocol(defaultModel) === 'anthropic'
+          ? reasoningEffort : undefined
+        await ctx.settings.replace(AGENT_DEFAULT_MODEL_NS, {
+          provider: DEEPSEEK_PROVIDER,
+          model: cfg.default_model,
+          ...defaultReasoningEffort ? { reasoningEffort: defaultReasoningEffort } : {},
+        })
+        if (!epochs.isCurrent(epoch)) return
+      }
       // 原生网页搜索是独立的 Messages 服务，不支持 Chat Completions 的原生搜索工具。
       // 优先默认模型，否则选择可用的 Anthropic 模型；没有时用不可解析端点使
       // provider.available() 为 false，避免错误协议请求或回落官方端点携带网关令牌。
@@ -181,6 +205,10 @@ export function apply(ctx: Context): void {
   /**
    * 重拉当前会话的目录。会话事件触发的同步还没落地时不插队：新的一代会把它作废，
    * 而它负责的插件分发也会跟着被丢掉。
+   *
+   * 只刷新目录相关 settings（`GATEWAY_LLM_NS` 的 models/modelProtocols、web-search），
+   * **不重放**服务端默认模型（`agent-default-model` 是用户保存的选择，见 SyncOptions）；
+   * 也不触发客户端插件分发（那是登录时的事）。
    * @param throttled - 焦点/404 触发时为 true（受最短间隔约束）；定时器为 false。
    */
   const refresh = (throttled: boolean): void => {
@@ -188,7 +216,7 @@ export function apply(ctx: Context): void {
     if (session === null || inFlight > 0) return
     if (throttled && Date.now() - lastSyncAt < CATALOG_REFRESH_MIN_GAP_MS) return
     inFlight += 1
-    void sync(session, false)
+    void sync(session, { applyDefaultModel: false, provisionPlugins: false })
       .catch((cause) => ctx.logger.error(cause))
       .finally(() => { inFlight -= 1 })
   }
@@ -212,6 +240,7 @@ export function apply(ctx: Context): void {
   subscribeSession(ctx, (session) => {
     currentSession = session
     inFlight += 1
+    // 登录/恢复/换会话：服务端默认模型在这里落地（目录重拉不再碰它）。
     void sync(session).catch((cause) => ctx.logger.error(cause)).finally(() => { inFlight -= 1 })
   })
 }

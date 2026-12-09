@@ -14,12 +14,14 @@ import {
   CATALOG_REFRESH_MIN_GAP_MS,
 } from '../src/bootstrap.ts'
 import { GATEWAY_MODEL_NOT_FOUND_EVENT, GatewayAdapter } from '../src/gateway-adapter.ts'
+import { GATEWAY_LLM_ROW_ID } from '../src/gateway-contract.ts'
 import type { Session } from '../src/server-connector/config.ts'
 
 const SESSION: Session = { serverURL: 'https://gateway.example', username: 'tester', token: 'tok-1' }
 
 function stubCtx(): {
   ctx: Context
+  settings: { update: ReturnType<typeof vi.fn>; replace: ReturnType<typeof vi.fn> }
   fire: (event: string, ...args: unknown[]) => void
   focus: () => void
   dispose: () => void
@@ -27,22 +29,39 @@ function stubCtx(): {
   const handlers = new Map<string, (...args: unknown[]) => void>()
   const disposers: Array<() => void> = []
   let focusListener: (() => void) | undefined
+  // 参数签名只用于让 `.mock.calls` 可下标记取；vi.fn 运行时忽略实参。
+  const update = vi.fn(async (_ns: string, _patch: object) => undefined)
+  const replace = vi.fn(async (_ns: string, _section: object) => undefined)
+  // 恢复仍在飞行（isRestored=false）⇒ subscribeSessionChanges 不补发；会话只由 fire 驱动。
+  // `get('zeokeelSession')` 必须返回它：真实 Cordis 上下文有这个服务，替身不给会让
+  // 订阅层把"服务缺席"补发成一次未登录（sync(null)），混进 settings 调用记录。
+  const sessionProbe = { clear: vi.fn(), clearIfCurrent: vi.fn(), isRestored: () => false, getSession: () => null }
   const ctx = {
-    settings: { update: vi.fn(async () => undefined), replace: vi.fn(async () => undefined) },
-    zeokeelSession: { clear: vi.fn(), clearIfCurrent: vi.fn(), isRestored: () => false, getSession: () => null },
+    settings: { update, replace },
+    zeokeelSession: sessionProbe,
     logger: { error: vi.fn() },
     on: vi.fn((event: string, handler: (...args: unknown[]) => void) => { handlers.set(event, handler) }),
     effect: vi.fn((execute: () => () => void) => { disposers.push(execute()) }),
-    get: vi.fn((name: string) => name === 'desktopRuntime'
-      ? { onWindowFocus: (listener: () => void) => { focusListener = listener; return () => { focusListener = undefined } } }
-      : undefined),
+    get: vi.fn((name: string) => {
+      if (name === 'zeokeelSession') return sessionProbe
+      if (name === 'desktopRuntime') {
+        return { onWindowFocus: (listener: () => void) => { focusListener = listener; return () => { focusListener = undefined } } }
+      }
+      return undefined
+    }),
   } as unknown as Context
   return {
     ctx,
+    settings: { update, replace },
     fire: (event, ...args) => { handlers.get(event)?.(...args) },
     focus: () => { focusListener?.() },
     dispose: () => { for (const dispose of disposers.splice(0)) dispose() },
   }
+}
+
+/** `agent-default-model` 的写入调用（= 服务端默认模型/思考强度落地点，也是用户保存的选择）。 */
+function defaultModelWrites(replace: ReturnType<typeof vi.fn>): unknown[][] {
+  return replace.mock.calls.filter(call => call[0] === 'agent-default-model')
 }
 
 describe('bootstrap catalog refresh (M-3)', () => {
@@ -122,6 +141,90 @@ describe('bootstrap catalog refresh (M-3)', () => {
       focus()
       await settle()
       expect(fetchCalls).toBe(0)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('会话事件仍把服务端默认模型写入 agent-default-model（既有语义）', async () => {
+    const { ctx, settings, fire, dispose } = stubCtx()
+    try {
+      applyBootstrap(ctx)
+      fire('zeokeel/session-changed', SESSION)
+      // 现象：进程内异步状态传播（会话事件 → bootstrap 请求）；vitest 缺省的 1s 在 CI 4 vCPU 负载下不够（R11-B-02）。
+      await vi.waitFor(() => expect(fetchCalls).toBe(1), { timeout: 10_000 })
+      await settle()
+      expect(defaultModelWrites(settings.replace)).toHaveLength(1)
+      expect(defaultModelWrites(settings.replace)[0]?.[1]).toEqual({ provider: 'deepseek-official', model: 'm' })
+    } finally {
+      dispose()
+    }
+  })
+
+  it('定时重拉只刷新目录 settings，不覆盖用户已保存的默认模型', async () => {
+    const { ctx, settings, fire, dispose } = stubCtx()
+    try {
+      applyBootstrap(ctx)
+      fire('zeokeel/session-changed', SESSION)
+      // 现象：进程内异步状态传播（会话事件 → bootstrap 请求）；vitest 缺省的 1s 在 CI 4 vCPU 负载下不够（R11-B-02）。
+      await vi.waitFor(() => expect(fetchCalls).toBe(1), { timeout: 10_000 })
+      await settle()
+      // 模拟用户在模型选择器里保存了自己的默认模型：此后任何目录重拉都不能再写这个 ns。
+      settings.replace.mockClear()
+      settings.update.mockClear()
+      vi.advanceTimersByTime(CATALOG_REFRESH_INTERVAL_MS)
+      // 现象：进程内异步状态传播（定时器 → bootstrap 请求）；vitest 缺省的 1s 在 CI 4 vCPU 负载下不够（R11-B-02）。
+      await vi.waitFor(() => expect(fetchCalls).toBe(2), { timeout: 10_000 })
+      await settle()
+      expect(defaultModelWrites(settings.replace)).toHaveLength(0)
+      // 目录/搜索这些"同步核心"仍必须刷新。
+      expect(settings.update).toHaveBeenCalledWith(GATEWAY_LLM_ROW_ID, expect.objectContaining({
+        models: expect.arrayContaining([expect.objectContaining({ id: 'm' })]),
+        modelProtocols: expect.objectContaining({ m: 'anthropic' }),
+      }))
+      expect(settings.update).toHaveBeenCalledWith('web-search-deepseek', expect.objectContaining({
+        baseURL: 'https://gateway.example/v1',
+      }))
+    } finally {
+      dispose()
+    }
+  })
+
+  it('窗口焦点重拉不覆盖用户已保存的默认模型', async () => {
+    const { ctx, settings, focus, fire, dispose } = stubCtx()
+    try {
+      applyBootstrap(ctx)
+      fire('zeokeel/session-changed', SESSION)
+      // 现象：进程内异步状态传播（会话事件 → bootstrap 请求）；vitest 缺省的 1s 在 CI 4 vCPU 负载下不够（R11-B-02）。
+      await vi.waitFor(() => expect(fetchCalls).toBe(1), { timeout: 10_000 })
+      await settle()
+      settings.replace.mockClear()
+      vi.setSystemTime(Date.now() + CATALOG_REFRESH_MIN_GAP_MS + 1)
+      focus()
+      // 现象：进程内异步状态传播（焦点 → bootstrap 请求）；vitest 缺省的 1s 在 CI 4 vCPU 负载下不够（R11-B-02）。
+      await vi.waitFor(() => expect(fetchCalls).toBe(2), { timeout: 10_000 })
+      await settle()
+      expect(defaultModelWrites(settings.replace)).toHaveLength(0)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('网关 404 重拉不覆盖用户已保存的默认模型', async () => {
+    const { ctx, settings, fire, dispose } = stubCtx()
+    try {
+      applyBootstrap(ctx)
+      fire('zeokeel/session-changed', SESSION)
+      // 现象：进程内异步状态传播（会话事件 → bootstrap 请求）；vitest 缺省的 1s 在 CI 4 vCPU 负载下不够（R11-B-02）。
+      await vi.waitFor(() => expect(fetchCalls).toBe(1), { timeout: 10_000 })
+      await settle()
+      settings.replace.mockClear()
+      vi.setSystemTime(Date.now() + CATALOG_REFRESH_MIN_GAP_MS + 1)
+      fire(GATEWAY_MODEL_NOT_FOUND_EVENT, 'm')
+      // 现象：进程内异步状态传播（404 事件 → bootstrap 请求）；vitest 缺省的 1s 在 CI 4 vCPU 负载下不够（R11-B-02）。
+      await vi.waitFor(() => expect(fetchCalls).toBe(2), { timeout: 10_000 })
+      await settle()
+      expect(defaultModelWrites(settings.replace)).toHaveLength(0)
     } finally {
       dispose()
     }

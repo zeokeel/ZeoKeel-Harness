@@ -546,6 +546,12 @@ export function browserShellHtml(locale: HostLocale): string {
       }
       // 心跳只证明流还活着：记时间，不拉状态（B-2）。
       es.addEventListener('ping', () => { lastSseAt = Date.now() })
+      // B-2 修复（重连补拉）：SSE 没有 id:/Last-Event-ID（服务端不写 id 字段），断流窗口内服务端推的
+      // 具名事件不会重放；而重连后的 ping 会一直把流判成健康，短于 SSE_STALE_MS 的
+      // 断流里丢失的事件因此永远补不回来（页面停在旧状态，直到下一次事件或用户点击）。
+      // open 在**建立/重连成功**时触发：重置静默计时并主动拉一次状态。refresh 自带
+      // 串行合并，与首屏/事件刷新并发安全；读面失败时 refreshOnce 保留旧状态。
+      es.addEventListener('open', () => { lastSseAt = Date.now(); refresh() })
       // 2026-09-21（壳层缺陷 #4）：Ctrl+L 是在**蒙版视图**里被消费掉的（那一刻键盘
       // 焦点在 overlay 页），宿主把键盘交回本页后只调 focusPage() —— 原生焦点落在
       // 本页文档上，activeElement 仍是 body，地址栏拿不到焦点，用户必须再按一次
@@ -1471,6 +1477,12 @@ export function browserOverlayHtml(locale: HostLocale): string {
       }
       // 心跳只证明流还活着：记时间，不拉状态（B-2）。
       es.addEventListener('ping', () => { lastSseAt = Date.now() })
+      // B-2 修复（重连补拉）：SSE 没有 id:/Last-Event-ID（服务端不写 id 字段），断流窗口内服务端推的
+      // 具名事件不会重放；而重连后的 ping 会一直把流判成健康，短于 SSE_STALE_MS 的
+      // 断流里丢失的事件因此永远补不回来（页面停在旧状态，直到下一次事件或用户点击）。
+      // open 在**建立/重连成功**时触发：重置静默计时并主动拉一次状态。refresh 自带
+      // 串行合并，与首屏/事件刷新并发安全；读面失败时 refreshOnce 保留旧状态。
+      es.addEventListener('open', () => { lastSseAt = Date.now(); refresh() })
     } catch { /* 连不上就纯靠兜底轮询 */ }
   }
   connectStream()

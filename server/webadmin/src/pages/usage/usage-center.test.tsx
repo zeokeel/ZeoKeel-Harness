@@ -49,7 +49,7 @@ beforeEach(() => {
       }
     }
     if (path === '/api/server/admin/providers') return { providers: [{ id: 1, name: 'DeepSeek', base_url: 'https://api.deepseek.com', enabled: true }] }
-    if (path === '/api/server/admin/providers/1/balance') {
+    if (path.startsWith('/api/server/admin/providers/1/balance')) {
       return { supported: true, is_available: true, fetched_at: '2026-09-02T10:00:00Z', infos: [{ currency: 'CNY', total_balance: '110.00', granted_balance: '10.00', topped_up_balance: '100.00' }] }
     }
     if (path === '/api/server/admin/departments') return { departments: DEPTS }
@@ -156,10 +156,13 @@ describe('用量中心 · 总览', () => {
   })
 })
 
-// AUDIT-2026-12-08 F-6：上游余额是逐个上游的实时外呼（服务端无缓存），此前每次改日期
-// 区间都对每个上游查一次；余额与日期区间无关。
+// AUDIT-2026-12-08 F-6：上游余额是逐个上游的实时外呼（服务端有 60s 缓存），此前每次改
+// 日期区间都对每个上游查一次；余额与日期区间无关。
 describe('用量中心 · 总览余额（F-6）', () => {
-  const balanceCalls = () => mockRequest.mock.calls.filter((c) => String(c[0]) === '/api/server/admin/providers/1/balance').length
+  const balancePaths = () => mockRequest.mock.calls
+    .map((c) => String(c[0]))
+    .filter((p) => p.startsWith('/api/server/admin/providers/1/balance'))
+  const balanceCalls = () => balancePaths().length
 
   it('只在挂载时查一次余额；改区间查询不再外呼，手动「刷新」才重查', async () => {
     renderAt('/usage', <Overview />)
@@ -179,6 +182,19 @@ describe('用量中心 · 总览余额（F-6）', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /刷新/ }))
     await waitFor(() => expect(balanceCalls()).toBe(2))
+  })
+
+  // F-6 收尾：服务端 balance.go 对同一上游有 60s 缓存，只有 ?refresh=1 才回源。
+  // 首屏/普通加载继续走缓存（不带参数）；手动「刷新」必须带 refresh=1，
+  // 否则按钮只是把 60s 内的缓存旧值再渲染一遍。
+  it('「刷新」按钮的余额请求带 refresh=1 绕过服务端缓存；首屏加载不带', async () => {
+    renderAt('/usage', <Overview />)
+    expect(await screen.findByText('110.00')).toBeInTheDocument()
+    expect(balancePaths()[0]).toBe('/api/server/admin/providers/1/balance')
+
+    fireEvent.click(screen.getByRole('button', { name: /刷新/ }))
+    await waitFor(() => expect(balanceCalls()).toBe(2))
+    expect(balancePaths()[1]).toBe('/api/server/admin/providers/1/balance?refresh=1')
   })
 })
 

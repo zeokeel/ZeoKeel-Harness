@@ -32,10 +32,10 @@ export default function UsageOverview() {
 
   const aborts = useAbortScope()
 
-  const loadBalance = useCallback(async (id: number) => {
+  const loadBalance = useCallback(async (id: number, refresh = false) => {
     setBalances((prev) => ({ ...prev, [id]: 'loading' }))
     try {
-      const b = await request<ProviderBalance>(`${ADMIN_API}/providers/${id}/balance`, { signal: aborts.signal(`balance:${id}`) })
+      const b = await request<ProviderBalance>(`${ADMIN_API}/providers/${id}/balance${refresh ? '?refresh=1' : ''}`, { signal: aborts.signal(`balance:${id}`) })
       setBalances((prev) => ({ ...prev, [id]: b }))
     } catch (err) {
       if (isAbortError(err)) return
@@ -43,17 +43,18 @@ export default function UsageOverview() {
     }
   }, [aborts])
 
-  // F-6（AUDIT-2026-12-08）：余额是逐个上游的**实时外呼**（服务端无缓存），且与日期
-  // 区间无关。此前它挂在 load 里，每改一次区间就对每个上游各外呼一次；现在只在
-  // 挂载时拉一次，之后只由「刷新」按钮触发。
-  const loadProviders = useCallback(async () => {
+  // F-6（AUDIT-2026-12-08）：余额是逐个上游的**实时外呼**（服务端有 60s 缓存），且与
+  // 日期区间无关。此前它挂在 load 里，每改一次区间就对每个上游各外呼一次；现在只在
+  // 挂载时拉一次（走服务端缓存），之后只由「刷新」按钮触发 —— 按钮带 refresh=1
+  // 绕过缓存，否则点「刷新」拿到的是 60s 内的旧值（F-6 收尾）。
+  const loadProviders = useCallback(async (refresh = false) => {
     if (!canReadGateway) return
     try {
       const pl = await request<{ providers: ProviderInfo[] }>(`${ADMIN_API}/providers`, { signal: aborts.signal('providers') })
       const list = (pl.providers ?? []) as ProviderInfo[]
       setProviders(list)
       setBalances({})
-      list.forEach((p) => void loadBalance(p.id))
+      list.forEach((p) => void loadBalance(p.id, refresh))
     } catch { /* 上游账户余额失败不阻塞总览 */ }
   }, [loadBalance, canReadGateway, aborts])
 
@@ -122,7 +123,7 @@ export default function UsageOverview() {
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle className="text-base">上游账户余额</CardTitle>
-          <Button size="sm" variant="outline" onClick={() => void loadProviders()}>
+          <Button size="sm" variant="outline" onClick={() => void loadProviders(true)}>
             <RefreshCw className="h-3.5 w-3.5" /> 刷新
           </Button>
         </CardHeader>

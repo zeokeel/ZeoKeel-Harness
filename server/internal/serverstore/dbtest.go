@@ -50,6 +50,27 @@ func requireTestPG(t *testing.T, adminDSN string) *sql.DB {
 	return admin
 }
 
+// RequireTestPGOrSkip 在 PostgreSQL 不可用时**整体跳过当前测试**（含它的全部子测试）。
+//
+// 为什么需要它（2026-12-08）：`requireTestPG` 只在**建库那一刻**跳过，而有一类
+// 父测试的形状是「先 `t.Run(...)` 收集每个子测试的终态，再在父层断言这些终态
+// 彼此一致」（例：`TestR15SG01DefaultModelClearedByEveryPrunePath` 的「四条剪枝
+// 路径终态必须逐字段相同」）。子测试被跳过时收集不到终态 ⇒ 父层拿到空切片 ⇒
+// 报 `夹具失效：只收集到 0/4 条路径`。**那不是缺陷，是缺库**，但 CI 日志里读起来
+// 像真失败，而 `go test` 在 PR 的"无 PG 模式"下会因此变红（实测 1 例）。
+//
+// 所以在父测试的**第一行**调用它：无库就把父测试整体标记为 skipped，子测试不再
+// 单独 `Skip`，判据语义与"有库时"完全一致。有库时它只做一次 `Ping`（~ms），
+// 不改变任何既有测试的行为。
+//
+// 纪律：新增"聚合子测试结果"的父测试必须用它；只调 `NewTestDB` 的普通测试
+// 不需要（`requireTestPG` 的逐用例跳过已经足够）。
+func RequireTestPGOrSkip(t *testing.T) {
+	t.Helper()
+	admin := requireTestPG(t, PgTestDSN())
+	admin.Close()
+}
+
 // NewTestDB creates an isolated temporary PostgreSQL database for one test
 // (CREATE DATABASE zeokeel_test_<rand>), applies migrations, and returns a
 // connection plus a cleanup func that drops the database. Each test gets a

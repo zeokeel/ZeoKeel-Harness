@@ -1054,6 +1054,9 @@ export function checkWorkflowText(name, text, options = {}) {
   failures.push(...checkWasmGateWiring(name, document, notes))
   // 策略 10(R5-D-1 / R4-A N6):交付物/判据 job 的"不可静默跳过"(登记式,两侧都红)。
   failures.push(...checkJobExecutability(name, document, notes, registries))
+  // 策略 10c（2026-12-09，2026-12-08 审计 P3-4）：手动预检的 artifact 名不得混进
+  // release 的 `pattern: desktop-*` 下载面。
+  failures.push(...checkPreflightArtifactNaming(name, document, notes))
   // 策略 11(R5-D-2 / R5-C-6 / R5-C-8):发布链步骤的可执行性 + 效果判据 + 远端写入面。
   failures.push(...checkReleaseChainSteps(name, document, notes, registries))
   // 策略 11b（2026-10-05，E-01 的 F1）：**必须接线的判据**必须真的被某个已登记的步骤执行
@@ -2384,6 +2387,13 @@ const PINNED_JOB_PERMISSIONS_REGISTRY = [
     why: '同上（macOS 打包/冒烟）。',
   },
   {
+    job: 'macos-preflight',
+    permissions: { contents: 'read', actions: 'write' },
+    why: '手动预检 job(2026-12-08):检出 + 下载 `workspace-build` 制品 + 上传 '
+      + '`macos-preflight-smoke`(actions: write)。它**不签名不公证**,所以不需要任何 '
+      + 'Apple 凭据,也就没有任何理由拿 `id-token` 或写仓库内容的权限。',
+  },
+  {
     job: 'release',
     permissions: { contents: 'write' },
     why: '发布 job：`gh release create/edit` 要写仓库的 Release 面（`contents: write` 是它的'
@@ -3511,6 +3521,35 @@ const PINNED_STEP_POLICIES = [
     },
   },
   {
+    // 2026-12-08:手动预检通道的**同一条判据**(macos-preflight job)。
+    // 与上一条是同一个 spec、同一套组级判据,只是执行面不同 —— 所以载荷检查逐字相同。
+    // 为什么必须单列而不是放宽上一条的 `match`:上一条钉的是"tag 发版那条链必须在跑",
+    // 这一条钉的是"发版前手工校验那条链也必须真的在判定";把两者合成一个宽松 match,
+    // 删掉其中任意一条都会因为另一条命中而全绿。
+    id: 'macos-preflight-inplace-helper-tests',
+    label: '`yarn workspace dsh-plugin-desktop test tests/macos-update-helper.integration.spec.ts`（手动预检通道：同一 spec / 同一组级判据）',
+    match: (script, item) => item?.jobId === 'macos-preflight'
+      && executedCommands(script).some(entry => entry.command === 'yarn'
+        && (entry.argv[0] ?? '') === 'workspace'
+        && (entry.argv[1] ?? '') === 'dsh-plugin-desktop'
+        && (entry.argv[2] ?? '') === 'test'
+        && (entry.argv[3] ?? '') === 'tests/macos-update-helper.integration.spec.ts'),
+    ifPolicy: 'never',
+    payload: script => {
+      if (!/macos-update-helper\.integration\.spec\.ts/u.test(script)) {
+        return '它没有跑 `tests/macos-update-helper.integration.spec.ts`（换 spec = 换判据面）'
+      }
+      if (!/--reporter=json/u.test(script)) {
+        return '它没有产出 JSON 报告:`跳过数必须为 0` 这条组级判据就没有输入'
+      }
+      if (!/numPendingTests/u.test(script) || !/numTodoTests/u.test(script)) {
+        return '它的报告判据不再检查 `numPendingTests` / `numTodoTests`'
+          + '（vitest 4.1.8 的"跳过"就在这两个字段里,`numSkipped` 根本不存在）'
+      }
+      return null
+    },
+  },
+  {
     // 2026-10-14 独立审计 P1-4（P1 第三片）：服务端构建变体矩阵。
     id: 'ci-check-go-build-tags',
     label: '`node scripts/check-go-build-tags.mjs --expect-cut`（服务端构建变体矩阵）',
@@ -3747,6 +3786,20 @@ const REQUIRED_CI_STEPS = [
       + ' job 当时只打包（每条命令都带 `--no-gates`）⇒ 它们在 CI 上**从未执行**，实测 5 skipped、'
       + '退出码 0 —— 与"通过"不可区分。删掉这一步 / 给它加 `if: false` / 换掉 spec 路径，都会让'
       + '"帮手真的能替换应用"重新变成没人看守的承诺',
+  },
+  {
+    file: 'ci.yml',
+    job: 'macos-preflight',
+    argv: ['yarn', 'workspace', 'dsh-plugin-desktop', 'test'],
+    // 2026-12-08:同一条判据现在有**两个执行者**(tag 上的 desktop-macos、手动预检的
+    // macos-preflight),所以这里登记两次。两条链跑的是同一个 spec、同一套组级判据
+    // (跳过数必须为 0 / 用例数 ≥ 5),删掉任一条都会让"帮手真的能替换应用"在对应的
+    // 触发面(DESKTOP 发版 / 手工预检)上重新变成没人看守的承诺。
+    pinnedId: 'macos-preflight-inplace-helper-tests',
+    label: '`yarn workspace dsh-plugin-desktop test tests/macos-update-helper.integration.spec.ts`（手动预检通道的同一判据）',
+    why: '2026-12-08 新增的手动预检 job 必须与发版 job 跑**同一套** mac 判据:预检说"过了"'
+      + '而发版说"没过"就等于预检失效。删掉这一步 / 换 spec / 去掉 JSON 报告,都会让'
+      + '"发版前的 mac 校验"变成一次只打包不判定的空跑。',
   },
   {
     file: 'ci.yml',
@@ -4196,6 +4249,14 @@ const PINNED_JOB_RUNS_ON_REGISTRY = [
     why: 'macOS 交付物 job:含 2026-10-12 起被钉的 `macos-inplace-helper-tests` 判据步 —— '
       + '那一步真跑 `/bin/sh` + `ditto` + `codesign`，**镜像自带的这三个工具就是判据的一部分**'
       + '（判据的全部意义是"在真 macOS 上跑得通"）；换标签/换自托管 runner 必须进 diff。',
+  },
+  {
+    job: 'macos-preflight',
+    runsOn: 'macos-15',
+    why: '手动预检 job(2026-12-08):跑与 desktop-macos **同一条** mac 判据(原地更新帮手,'
+      + '真 `/bin/sh` + `ditto` + `codesign`)。**必须与 desktop-macos 用同一个标签**:'
+      + '两者的意义就是"预检的结论对发版有效",换了镜像/换成自托管,同一 spec 在两条链上'
+      + '就可能在两套系统工具下得出不同结论,预检随即失去参考价值。',
   },
 ]
 
@@ -5417,48 +5478,78 @@ const REGISTERED_JOBS = [
     file: 'ci.yml',
     job: 'server',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'docs-only 的 **fail-safe** 形态:分类器失败/输出为空时走完整路径(docs-only 只是一种加速)',
+    ifValue: "(needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
+    why: 'docs-only 的 **fail-safe** 形态:分类器失败/输出为空时走完整路径(docs-only 只是一种加速);'
+      + '2026-12-09 起再排除 `workflow_dispatch`(手动 mac 预检不需要 Go 测试,而 server 是最重的'
+      + '门禁之一)。去掉这个合取项 = 每次手动预检都白跑一遍真 PG + 全仓 go test。',
   },
   {
     file: 'ci.yml',
     job: 'webadmin-variants',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
+    ifValue: "(needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
     why: 'webadmin 变体矩阵（2026-10-23 从 server job 拆出，与 go test 并行）：'
       + '它是判据 job 而不是交付物 job，但同样必须走 docs-only 的 fail-safe 形态'
-      + '（分类器失败时照跑，不能用"可能跳过"的形态）',
+      + '（分类器失败时照跑，不能用"可能跳过"的形态）。2026-12-09 起再排除 '
+      + '`workflow_dispatch`：手动 mac 预检不跑 webadmin 变体矩阵（它不属于预检链）。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-linux',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'Linux 安装包(AppImage/deb)+ 客户端 e2e:交付物 job,必须是同一个 fail-safe 形态',
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
+    why: 'Linux 安装包(AppImage)+ 客户端 e2e:**只在 tag 上跑**(2026-12-08,用户拍板 '
+      + '"PR 不需要可下载安装包")。PR 上的那份产物没有任何消费者 —— release job 的 '
+      + '`pattern: desktop-*` 只从 tag run 取。tag 上仍保留 docs-only 的 fail-safe 合取项: '
+      + '分类器失败(输出为空)时照跑,宁可多打包不可漏打包。'
+      + '2026-12-09 再加 `github.event_name != \'workflow_dispatch\'`:手动 mac 预检不打包'
+      + '(否则 tag ref 的 dispatch 会连带把三平台打包与 release 链拉起,见 2026-12-08 审计 P2-1)。'
+      + '登记形态逐字比对,新增/删除合取项、换顺序都红。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-windows',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'Windows 安装包(NSIS):交付物 job,必须是同一个 fail-safe 形态',
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
+    why: 'Windows 安装包(NSIS)+ 静默安装验证:**只在 tag 上跑**(2026-12-08)。'
+      + '本 job 里只有 NSIS 打包与 P6 静默安装验证必须真 Windows,两者与打包同生命周期,'
+      + '所以随打包一起只在 tag 上出现。tag 上保留 docs-only 的 fail-safe 合取项;'
+      + '2026-12-09 再加 `workflow_dispatch` 排除(手动 mac 预检不打包,同 desktop-linux)。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-macos',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'macOS DMG(含签名+公证):交付物 job,必须是同一个 fail-safe 形态',
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
+    why: 'macOS DMG(签名+公证+staple)与原地更新帮手判据:**只在 tag 上跑**(2026-12-08,'
+      + '用户原话"PR 不需要预检 mac,只有发版才用 mac")。发版前的手工校验走 '
+      + '`macos-preflight`(workflow_dispatch),那是独立 job,不依赖本 job 的 `if:`。'
+      + 'tag 上保留 docs-only 的 fail-safe 合取项;2026-12-09 再加 `workflow_dispatch` 排除'
+      + '(手动预检走未签名冒烟,不进签名/公证链,也不允许 tag ref 的 dispatch 重跑发布)。',
+  },
+  {
+    file: 'ci.yml',
+    job: 'macos-preflight',
+    ifPolicy: 'exact',
+    ifValue: "always() && github.event_name == 'workflow_dispatch'",
+    why: '**发版前的手工 mac 校验通道**(2026-12-08 新增)。三个 desktop job 改成 tag-only '
+      + '之后,mac 的原地更新判据在 PR 上不再执行;用户要求"发版前可以手动校验一次,但不用'
+      + '每次 PR 都触发"。`always()` 是有意的:gate 是被钉住的 job(不能条件跳过)因而必然跑,'
+      + '`always()` 只表达"等它跑完,不要求它成功";`event_name == workflow_dispatch` 是这个 '
+      + 'job 的**全部**触发面 —— '
+      + '把它改成无条件运行等于让每次 PR 都重新占用一个 mac runner,正是本次要解决的问题。',
   },
   {
     file: 'ci.yml',
     job: 'release',
     ifPolicy: 'exact',
-    ifValue: "startsWith(github.ref, 'refs/tags/v')",
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'",
     why: '发布 job:**只**允许判"是不是 v 开头的 tag"(形态→渠道集/是否发布的映射是 '
-      + 'scripts/ci-release-policy.sh 的唯一真源,由 gate 第一步执行)。'
-      + '`if: false` / `… && false` / `… && github.event_name == \'workflow_dispatch\'` '
-      + '都会让"job 在、命令文本在、但永不执行" ⇒ 必须逐字登记(R4-A N6)',
+      + 'scripts/ci-release-policy.sh 的唯一真源,由 gate 第一步执行),并额外排除 '
+      + '`workflow_dispatch`(2026-12-08 审计 P2-1:手动 mac 预检不得重跑发布 —— 在 tag ref 上'
+      + '手动触发原本会把 R2 上传与保留策略拿旧 tag 重跑一遍)。'
+      + '`if: false` / `… && false` / `… && github.event_name == \'workflow_dispatch\'`(方向写反) '
+      + '都会让"job 在、命令文本在、但永不执行"或其反面(手动触发时意外执行) ⇒ 必须逐字登记(R4-A N6)',
   },
   {
     file: 'ci.yml',
@@ -6223,6 +6314,70 @@ function checkJobExecutability(file, document, notes, registry = REGISTRY_DEFAUL
   if (entries.length > 0 && unregistered.length === 0) {
     notes.push(`[SK-15] job 可执行性:${file} 的 ${entries.length} 个 job 全部登记且 \`if:\` 形态符合登记值`)
   }
+  return failures
+}
+
+/**
+ * `macos-preflight` 的 artifact 命名判据（2026-12-09，2026-12-08 审计 P3-4）。
+ *
+ * 现场：手动预检 job 上传一个**未签名**的冒烟 DMG，而 `release` job 用
+ * `download-artifact pattern: desktop-*` 取发布镜像里的安装包。若有人把这个 artifact
+ * 改名成 `desktop-*`（或在 tag ref 上手动触发时混进同一个 run），未签名 DMG 会被
+ * release 打进交付镜像 —— 那是交付事故，而此前**没有任何判据**看这个 `name:`
+ * （改名后 check-workflows / verify-ci-scripts 都全绿）。
+ *
+ * 判据（只对真 `ci.yml` 生效；合成样本没有这个 job ⇒ no-op）：
+ *   ① `macos-preflight` 恰好有 1 个 `actions/upload-artifact` 步骤（删掉/加一个都要红）；
+ *   ② 它的 `with.name` 非空且**不以 `desktop-` 开头**（`pattern: desktop-*` 取不到它）。
+ * 变异自证（2026-12-09 实测）：把 name 改成 `desktop-preflight-smoke` ⇒ 本判据红。
+ *
+ * @param file - workflow 文件名。
+ * @param document - 解析后的 YAML。
+ * @param notes - 证据行收集器。
+ * @returns 失败项数组。
+ */
+function checkPreflightArtifactNaming(file, document, notes) {
+  const failures = []
+  if (file !== 'ci.yml') return failures
+  const jobs = typeof document?.jobs === 'object' && document.jobs !== null ? document.jobs : {}
+  const job = jobs['macos-preflight']
+  if (job === undefined) return failures
+  const steps = Array.isArray(job.steps) ? job.steps : []
+  const uploads = steps.filter(step => typeof step?.uses === 'string'
+    && step.uses.startsWith('actions/upload-artifact'))
+  if (uploads.length !== 1) {
+    failures.push({
+      name: file,
+      line: 0,
+      detail: `[SK-15] job \`macos-preflight\` 的 \`actions/upload-artifact\` 步骤有 ${uploads.length} 个（要求恰好 1 个）`
+        + '\n  ⇒ 0 个 = 预检产物消失（预检结论没有可下载的证据）；多个 = 可能有一个绕过了下面的命名判据'
+        + '（未签名 DMG 混进 `release` 的 `pattern: desktop-*` 就是交付事故）。',
+    })
+    return failures
+  }
+  const artifactName = uploads[0]?.with?.name
+  if (typeof artifactName !== 'string' || artifactName.trim() === '') {
+    failures.push({
+      name: file,
+      line: 0,
+      detail: '[SK-15] job `macos-preflight` 的 artifact 上传步骤没有 `with.name`'
+        + '\n  ⇒ 没有名字就无从判"它会不会被 release 的 `pattern: desktop-*` 取到"。',
+    })
+    return failures
+  }
+  if (/^desktop-/u.test(artifactName.trim())) {
+    failures.push({
+      name: file,
+      line: 0,
+      detail: `[SK-15] job \`macos-preflight\` 的 artifact 名 \`${artifactName}\` **以 \`desktop-\` 开头**`
+        + '\n  ⇒ `release` job 用 `download-artifact pattern: desktop-*` 取发布镜像里的安装包；'
+        + '在 tag ref 上手动触发（或将来放宽 job 的 if）时，未签名的冒烟 DMG 会被打进交付镜像 = 交付事故。'
+        + '\n  期望：名字不以 `desktop-` 开头（当前登记形态：`macos-preflight-smoke`）。',
+    })
+    return failures
+  }
+  notes.push(`[SK-15] macos-preflight 的 artifact 名 \`${artifactName.trim()}\` 不以 desktop- 开头`
+    + '（release 的 `pattern: desktop-*` 取不到未签名冒烟包）')
   return failures
 }
 
@@ -8620,16 +8775,64 @@ function checkWasmGateWiring(file, document, notes) {
         detail: `[SK-12] ${label} 打开了 continue-on-error ⇒ 判定永远不会失败。`,
       })
     }
+    // 2026-12-08 改判据：**允许"某些触发面上没有 PG"，但那条路径必须显式声明
+    // `--allow-db-skip`**。原判据是"所在 job 必须提供 `PG_DSN_TEST`"，理由写得很准
+    // （没有真 PG 时 wasm 的 appserver 用例会 t.Skip，判定必然红 ⇒ 接进无 PG 的 job
+    // 等于接了个恒红判据）。但 PR 上**故意不起 PG**（见 `docs/decisions/
+    // 2026-12-08-pr-go-tests-without-pg.md`：go test 419s → 132s）之后，"恒红"不再成立 ——
+    // 因为同一份改动给 checker 加了 `--allow-db-skip`，它只放过"原因确实是
+    // `postgres unavailable`"的 skip，其余照旧判红。
+    //
+    // 新判据（两个方向都判，不留"两条路都空"的缝）：
+    //   ① 这一步的命令里带 `--allow-db-skip` ⇒ **不要求** `PG_DSN_TEST`
+    //      （无 PG 的触发面走这条路；判据的严格性由 checker 自己保证）；
+    //   ② 不带 `--allow-db-skip` ⇒ 仍然**必须**提供 `PG_DSN_TEST`（原判据逐字保留）。
+    // 之所以不做成"二选一都行、缺了也不红"：那正是原注释警告的"恒红判据被关掉"
+    // 的反面 —— 一个既不声明无库模式、又不提供库的门禁，红起来时没人知道该信谁。
     const jobPg = hit.job?.env?.PG_DSN_TEST
     const stepPg = hit.step?.env?.PG_DSN_TEST
     const pg = typeof stepPg === 'string' && stepPg.trim() !== '' ? stepPg : jobPg
-    if (typeof pg !== 'string' || pg.trim() === '') {
+    const dbSkipScript = scriptOf(hit.step)
+    const declaresDbSkip = /--allow-db-skip/u.test(dbSkipScript)
+    if (!declaresDbSkip && (typeof pg !== 'string' || pg.trim() === '')) {
       failures.push({
         name: file,
         line: 0,
-        detail: `[SK-12] ${label} 所在的 job 没有 \`PG_DSN_TEST\``
-          + '\n  ⇒ 没有真 PG 时 wasm 的 appserver 用例会 t.Skip,判定必然红 ⇒ 接进无 PG 的 job 等于接了个恒红判据。',
+        detail: `[SK-12] ${label} 所在的 job 没有 \`PG_DSN_TEST\`，这一步也没有声明 \`--allow-db-skip\``
+          + '\n  ⇒ 两条路都空：没有真 PG 时 wasm 的 appserver 用例会 t.Skip，而 checker 又不会'
+          + '放过这些 skip ⇒ 判定必然红（接了个恒红判据）。二选一：给 `PG_DSN_TEST`，'
+          + '或在这条命令上加 `--allow-db-skip` 明确声明"本触发面故意不起库"。',
       })
+    }
+    // 2026-12-09（2026-12-08 审计 P3-2）：**无库模式的两条承重条件也必须钉方向**。
+    // 上面的 SK-12 只认 `--allow-db-skip` 这个字面量是否出现 —— 把 shell 条件写反
+    // （PR 上不传开关 / master 上传开关）时字面量还在、SK-12 全绿，而语义正好相反：
+    // master 上 PG 真挂了时 DB skip 会被当成合法（全局兜底比不过"纯逻辑包仍有 pass"），
+    // 于是零 SQL 判据也能绿。所以这里逐字钉住两个方向：
+    //   · `--allow-db-skip` 只能由 `event_name == 'pull_request'` 条件给出；
+    //   · `PG_DSN_TEST` 只能在 `event_name != 'pull_request'` 分支里 export。
+    // 变异自证（2026-12-09 实测）：把 `=` 改 `!=`、或把 `!=` 改 `==`，本守卫必须红。
+    if (declaresDbSkip) {
+      if (!/if \[ "\$\{\{ github\.event_name \}\}" = "pull_request" \]; then DB_SKIP_FLAG="--allow-db-skip"; fi/u.test(dbSkipScript)) {
+        failures.push({
+          name: file,
+          line: 0,
+          detail: `[SK-12] ${label} 的 \`--allow-db-skip\` **不是**由 \`event_name == 'pull_request'\` 条件给出的`
+            + '\n  ⇒ 手动/推送触发面也可能带上"无库模式"豁免：master push 上 PG 真的不可用时，'
+            + 'DB 用例的 skip 会被当成合法（判据变松），而字面量还在、上一条 SK-12 全绿。'
+            + '\n  期望形态：`if [ "${{ github.event_name }}" = "pull_request" ]; then DB_SKIP_FLAG="--allow-db-skip"; fi`。',
+        })
+      }
+      if (!/if \[ "\$\{GITHUB_EVENT_NAME\}" != "pull_request" \]; then[\s\S]*?export PG_DSN_TEST=/u.test(dbSkipScript)) {
+        failures.push({
+          name: file,
+          line: 0,
+          detail: `[SK-12] ${label} 的 \`PG_DSN_TEST\` 不是**只在非 PR** 导出（期望 `
+            + '`if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then … export PG_DSN_TEST=… fi`）'
+            + '\n  ⇒ 方向写反会让 PR 上导出 DSN（`cmd/server` 的 requireRealDB 判"配了真库却连不上" ⇒ 27 个用例红），'
+            + '或让 master 上不导出 DSN（全量 Go 测试退化成无库模式）。',
+        })
+      }
     }
   }
 
@@ -12106,6 +12309,26 @@ export function selfTestPolicies() {
       read: 'go-test.json',
       pg: false,
     },
+    // 2026-12-09（2026-12-08 审计 P3-2）：无库声明 + 两条承重条件都写对 ⇒ 绿样本；
+    // 同一形态去掉 PR 条件（非 PR 也带开关 / PG 导出方向不明）⇒ 红样本。
+    'db-skip-pr-guarded': {
+      scope: `--scope ${WASM_CASE_GATE_SCOPE.join(',')} \\`,
+      require: `--require ${WASM_CASE_GATE_REQUIRED.join(',')} \\`,
+      exit: ['          if [ "${GO_TEST_STATUS}" -ne 0 ] || [ "${CHECK_STATUS}" -ne 0 ]; then', '            exit 1', '          fi'],
+      report: 'go-test.json',
+      read: 'go-test.json',
+      pg: false,
+      dbSkip: 'pr-guarded',
+    },
+    'db-skip-no-pr-guard': {
+      scope: `--scope ${WASM_CASE_GATE_SCOPE.join(',')} \\`,
+      require: `--require ${WASM_CASE_GATE_REQUIRED.join(',')} \\`,
+      exit: ['          if [ "${GO_TEST_STATUS}" -ne 0 ] || [ "${CHECK_STATUS}" -ne 0 ]; then', '            exit 1', '          fi'],
+      report: 'go-test.json',
+      read: 'go-test.json',
+      pg: false,
+      dbSkip: 'unguarded',
+    },
     'path-mismatch': {
       scope: `--scope ${WASM_CASE_GATE_SCOPE.join(',')} \\`,
       require: `--require ${WASM_CASE_GATE_REQUIRED.join(',')} \\`,
@@ -12169,9 +12392,19 @@ export function selfTestPolicies() {
       `          go test ./... -count=1 -p 4 -timeout 25m -json > ${option.report} || GO_TEST_STATUS=$?`,
       ...(swallow ? ['          yarn check || true'] : []),
       '          CHECK_STATUS=0',
+      ...(option.dbSkip === undefined ? [] : [
+        '          DB_SKIP_FLAG=""',
+        ...(option.dbSkip === 'pr-guarded'
+          ? ['          if [ "${{ github.event_name }}" = "pull_request" ]; then DB_SKIP_FLAG="--allow-db-skip"; fi']
+          : ['          DB_SKIP_FLAG="--allow-db-skip"']),
+        '          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then',
+        '            export PG_DSN_TEST="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"',
+        '          fi',
+      ]),
       `          node ../${WASM_CASE_GATE_SCRIPT} ${option.read} \\`,
       ...(option.scope === null ? [] : [`            ${option.scope}`]),
-      `            ${option.require}`,
+      `            ${option.require} \\`,
+      ...(option.dbSkip === undefined ? [] : ['            $DB_SKIP_FLAG \\']),
       '            || CHECK_STATUS=$?',
       ...option.exit,
     ]
@@ -12864,6 +13097,9 @@ export function selfTestPolicies() {
   gateSample('r4-case-gate-weakened-require', '[SK-12]', { file: 'ci.yml', wasmCaseGate: 'weakened-require' })
   gateSample('r5-case-gate-no-exit', '[SK-12]', { file: 'ci.yml', wasmCaseGate: 'no-exit' })
   gateSample('r6-case-gate-no-pg', '[SK-12]', { file: 'ci.yml', wasmCaseGate: 'no-pg' })
+  // 2026-12-09（2026-12-08 审计 P3-2）：无库声明的**承重条件**必须钉方向。
+  gateSample('r6b-case-gate-db-skip-pr-guarded', null, { file: 'ci.yml', wasmCaseGate: 'db-skip-pr-guarded' })
+  gateSample('r6c-case-gate-db-skip-no-pr-guard', '[SK-12]', { file: 'ci.yml', wasmCaseGate: 'db-skip-no-pr-guard' })
   gateSample('r7-case-gate-path-mismatch', '[SK-12]', { file: 'ci.yml', wasmCaseGate: 'path-mismatch' })
   gateSample('r8-probe-missing', '[SK-12]', { file: 'ci.yml', wasmProbe: 'none' })
   gateSample('r9-probe-no-require-covered', '[SK-12]', { file: 'ci.yml', wasmProbe: 'no-env' })

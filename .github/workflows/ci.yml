@@ -3,6 +3,33 @@ name: CI
 on:
   pull_request:
   push:
+  # 2026-12-08:手动通道,唯一的正当用途是**发版前的手工 mac 校验**
+  # (`macos-preflight` job)。**触发面在 2026-12-09 被收紧**(2026-12-08 审计 P2-1:
+  # 当时在 tag ref 上手动触发会连带跑整条发布链 —— 三平台打包 + `release` 重发布):
+  #   · 运行:changes / gate-guards / gate / macos-preflight。
+  #     gate 必须跑 —— preflight 需要它产出的 `workspace-build`
+  #     (`needs: [changes, gate]`);它在 dispatch 上照正常逻辑走(分支 ref 上跑完整
+  #     门禁,tag ref 上走"Build workspace products for tag packaging"分支)。
+  #   · 跳过:server / webadmin-variants / desktop-linux / desktop-windows /
+  #     desktop-macos / release / pr-summary。这 5 个可执行 job 的 `if:` 都带
+  #     `github.event_name != 'workflow_dispatch'` ⇒ **在 tag ref 上手动触发也不会
+  #     重跑打包、也不会重发布**(否则 R2 上传与保留策略会拿旧 tag 重跑一遍)。
+  #
+  # 为什么不用 `push` 到分支的方式来预检:那会额外触发 server / webadmin-variants
+  # 两条重门禁,而预检要回答的是"这台 mac 上能不能打包并跑通原地更新判据";
+  # dispatch 把这两条(以及三条 desktop 与 release)都跳过,只留 preflight 的依赖链。
+  #
+  # 触发键的登记集合是 check-workflows.mjs 的 REGISTERED_TRIGGERS
+  # (`push` / `pull_request` / `workflow_dispatch`)—— 本键已在集合内,无需新登记;
+  # 但**新增 job 必须登记** REGISTERED_JOBS(见 macos-preflight),**改 job 的 `if:`
+  # 必须同步 REGISTERED_JOBS 的逐字登记值**(否则 check-workflows 红)。
+  # **刻意不带任何 `inputs:`**:预检的输入面只有"哪个分支/commit",没有开关。
+  # 曾经设计过一个 `include_gate` 开关("只跑 mac 链,不跑 gate"),实现时发现它与
+  # 判据相冲突:gate 是被钉住的 job(`REGISTERED_JOBS` 的 ifPolicy=exact),不能条件
+  # 跳过;而 preflight 又 `needs: [changes, gate]`(要用 gate 产出的 workspace-build)。
+  # 两者合起来意味着 gate **必然**会跑 —— 与其留一个看起来能省时间、实际无效的开关
+  # (2026-12-08 审计 A.3),不如删掉:UI 上不出现不存在的选项。
+  workflow_dispatch:
 
 # 审计 2026-08-25 D-3:顶层权限收窄为 contents: read(actions: write 对纯 CI
 # 仓库非最小)。release job 在自身声明 contents: write;pr-summary 声明
@@ -48,6 +75,29 @@ env:
 #              不再重复编译(打包脚本 --no-prebuild / --no-gates)。
 #   每个 push/PR 提交都产出:三平台安装包 + server 二进制(Artifacts 可下载),
 #   PR 由 pr-summary 评论指引;tag 走 mac 签名 + release job 发布。
+# ============================================================================
+# 2026-12-08 修订(PR 不再产出安装包 / mac 只在发版跑):
+#   上面 2026-09-06 那条"每个提交都产出三平台安装包"的**产品承诺已废除**
+#   (用户 2026-12-08 拍板:PR 不需要可下载安装包)。现行形态:
+#
+#   PR / 分支推送:changes → gate-guards → gate → server → webadmin-variants → pr-summary
+#                  (不跑任何桌面打包;没有 mac/Windows runner)
+#   tag 推送     :以上 + desktop-linux / desktop-windows / desktop-macos + release
+#   手动预检     :workflow_dispatch 的 `macos-preflight`(发版前手工校验 mac 判据)
+#
+#   这样安排的理由(每一条都可以被复核):
+#     · PR 上的安装包**没有消费者**:`release` job 的 `download-artifact` 用的是
+#       `pattern: desktop-*`,而它只在 tag run 上执行;PR 上的安装包只有 pr-summary
+#       贴一条链接(human 用,不是判据)。
+#     · 平台专属的**真判据**与打包同生命周期:客户端 e2e 要真包、Windows 静默安装
+#       验证要真 Setup.exe、macOS 原地更新帮手要真 ditto/codesign ⇒ 它们留在各平台
+#       job 里、随打包一起只出现在 tag 上。
+#     · 由此,PR 上不再占用 mac / Windows runner,排队问题从"每个 PR 一次"变成
+#       "每次发版一次";发版前需要额外确认时用手动预检,不必真的打 tag。
+#
+#   **不再有非 tag 分支**:三个 desktop job 里的 `!startsWith(refs/tags/v)` 死分支
+#   已删除;artifact 出口的 tag 守卫**保留**(第二道门,见 desktop-linux 里的注释)。
+#   登记处:REGISTERED_JOBS(check-workflows.mjs)。
 # ============================================================================
 
 jobs:
@@ -934,11 +984,33 @@ jobs:
           name: workspace-build
           path: workspace-build.tgz
           if-no-files-found: error
+      # ==== 平台分工评估(2026-12-08):渠道包**不**搬回 ubuntu ====
+      #
+      # 原计划:desktop-linux / desktop-windows / desktop-macos 各自 clone 一遍私有
+      # 渠道仓(三次网络往返 + 三份检出),而内容是纯 git、与平台无关 —— 按"能 Linux
+      # 就 Linux"的原则应搬到 gate 取一次。
+      #
+      # **评估后放弃**,原因是身份面:搬走就必须把 `channels/` + `channels.list`
+      # 从 gate 传给三个平台 job,唯一可用的跨 OS 通道是 artifact,而 GitHub 的
+      # artifact 对**任何登录账号**可下载(公开仓尤其)。`channels/<id>/` 的目录名、
+      # `channel.json` 的产品名/appId/logo、`channels.list` 的每一行都是客户身份,
+      # 与品牌安装包同级。现有唯一的私密通道是 `ci-channel-transfer.sh` 的 R2 临时
+      # 前缀,它的语义是**按渠道目录逐个**上传安装包(索引 = channels.list 行号,
+      # 路径里不含渠道 id),为"渠道配置本体"另造一套中转 = 在发布链上新增一条
+      # 没有判据看守的私有通路。
+      #
+      # 结论:**这条不省**。三次 clone 的成本(每个 job 十几秒)远小于"多一条可能
+      # 泄露客户身份的通道"的风险。要真正省掉它,正确做法是让打包脚本在**同一次
+      # 进程内**完成"取渠道 → 打包"(即把 clone 挪进 packaging 入口),那是打包侧
+      # 的改动,不在 CI 编排层做。
 
   server:
     name: Go server
     needs: changes
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-09:**手动预检(workflow_dispatch)不跑本 job** —— preflight 不需要 Go 测试,
+    # 而 server 是最重的门禁之一(真 PG + 全仓 go test)。要恢复手动触发上的测试面,
+    # 先改这一行并同步 check-workflows.mjs 的 REGISTERED_JOBS(逐字登记)。
+    if: (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # 75 min 的依据(2026-09-19 立,R2-SK-7;2026-10-23 重算:CI 的 go test 从
     # `-p 1 -timeout 15m` 改成与本地 `make test-server` 同一组参数 `-p 4 -timeout 25m`)。
@@ -973,10 +1045,26 @@ jobs:
     defaults:
       run:
         working-directory: server
-    # 2026-09-06 恢复 PG 服务:DB 相关测试全量在 CI 执行(serverstore 等按
-    # PG_DSN_TEST 临时库隔离),启动重试/迁移改动不再依赖本地容器验证。
-    env:
-      PG_DSN_TEST: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+    # 2026-12-08 **PG 只在 master push / tag 上起**（PR 上不起，见下面 Go tests 的分层）。
+    #
+    # 依据（本地实测，同一台 4 vCPU）：`go test ./... -p 4` 在**无 PG** 时
+    # 1676 个测试通过、1784 个 DB 用例自动 Skip、总 elapsed **132s / EXIT=0**；
+    # 接上 PG 后要 **419s**（CI 实测）。差的 ~4.8 分钟全部花在 466 个建库点的
+    # 模板库克隆与迁移上，不是"测试写得冗余"。
+    #
+    # 所以 PR 上跑"纯逻辑面"（1676 个测试，覆盖计费口径/权限/路由/协议/解析），
+    # SQL 面（事务、并发、分区、账本不变量）留给 master push 与 tag —— 那些判据
+    # 一个不删，只是换了触发面；合进 master 时它们照样真跑。
+    #
+    # `PG_DSN_TEST` 只在非 PR 时设置：不设时 `internal/serverstore/dbtest.go` 的
+    # `requireTestPG` 会把 DB 用例标记为 Skip（这是该函数既有的设计，
+    # `server/Makefile` 的 `make test` 注释也写着"不依赖数据库，无 PG 时自动 Skip"）。
+    # ⚠️ **不要在 job 级 env 里用三元表达式给 `PG_DSN_TEST` 赋"空值"**（2026-12-08 实测踩过）：
+    # GitHub 表达式里 `''` 是 **falsy**，所以 `cond && '' || dsn` **永远**得到 `dsn` ——
+    # PR 上照样把 DSN 设进环境，`cmd/server` 的 `requireRealDB` 看到
+    # `os.Getenv("PG_DSN_TEST") != ""` 为真 ⇒ 判"显式配置了真库却连不上"⇒ 27 个用例红。
+    # 现在 `PG_DSN_TEST` **只在需要它的那一步**用**步骤级** env 给（见 `Go tests` 步的
+    # `PG_DSN_TEST:`，由同一个 `if:` 守卫），PR 上这个变量**根本不存在**。
     steps:
       - uses: actions/checkout@v7
       # GitHub Actions services 不支持自定义 container command 覆盖
@@ -984,7 +1072,10 @@ jobs:
       # 无法覆盖),所以步骤内手动 docker run:便于把 max_connections 调高
       # (多测试包+serverstore 池 400 会击穿 PG 默认 100,2026-09-05 beta.1
       # CI 实测),与 docker.yml Verify 步骤同构。
+      #
+      # **PR 上不起**（2026-12-08）：PR 的 Go tests 走无 PG 模式，见 job 级 env 的说明。
       - name: Start PostgreSQL
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           docker run -d --name pg-ci \
@@ -1103,8 +1194,20 @@ jobs:
       - name: Go tests (repo-wide) + WASM case-level report
         # tag 上不重跑（见 Full gate 的说明）；PR / master push 上是唯一执行点。
         if: github.ref_type != 'tag'
+        # `PG_DSN_TEST` **只在非 PR 上导出**（见下面 run 块开头那行 `export`）。
+        # 为什么不用步骤级 `env:` + 表达式：GitHub 表达式里 `''` 是 **falsy**，
+        # `cond && '' || dsn` 永远等于 `dsn`；`|| null` 也不可靠（`null` 会被渲染成空串，
+        # 仍然是"变量存在但为空"）。而 `cmd/server` 的 `requireRealDB` 只要看到
+        # `os.Getenv("PG_DSN_TEST") != ""` 为真就判"显式配了真库却连不上" ⇒ 27 个用例红
+        # （2026-12-08 实测）。所以在 shell 里**条件 export**：PR 上这个变量根本不存在。
         run: |
           set -euo pipefail
+          # PR 上**不导出** `PG_DSN_TEST`（变量不存在 ⇒ DB 用例按既有设计 skip）；
+          # 非 PR 上导出（PG 已由上面的 `Start PostgreSQL` 起好）。
+          # 详见步骤注释：不要改成 env 表达式，`''` 是 falsy。
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            export PG_DSN_TEST="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+          fi
           # 报告**不进 CI 日志**:上千个用例的 JSON 会把 job log 刷爆,而 GitHub 会截断
           # 中段(本仓踩过"失败用例名被自己人挤出日志")⇒ 重定向落盘,失败时另存 artifact。
           GO_TEST_STATUS=0
@@ -1112,9 +1215,17 @@ jobs:
           go test -tags=skills,apps,connectors ./... -count=1 -p 4 -timeout 25m -json > go-test.json || GO_TEST_STATUS=$?
           # @end:module-contract
           CHECK_STATUS=0
+          # `--allow-db-skip` **只在 PR 上传**（2026-12-08）：PR 的 Go tests 走无 PG 模式，
+          # DB 用例按设计被 `requireTestPG` 跳过。带上这个开关时，仅"原因确实是
+          # `postgres unavailable`"的 skip 才算合法；`requiresDB` 标记的两条关键用例
+          # 记为"本次未判定"（master push 上照样强制 pass；tag 上 Go 测试整体不跑）。
+          # 非 PR（有 PG）**不带**这个开关 ⇒ 判据与改动前逐字相同。
+          DB_SKIP_FLAG=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then DB_SKIP_FLAG="--allow-db-skip"; fi
           node ../scripts/wasm/check-go-test-json.mjs go-test.json \
             --scope internal/wasmapp,internal/router,internal/marketplace,internal/agentshare \
             --require TestClientRequest_LoginRequiredWithoutIdentityIs401,TestCheckClientOrigin,TestClientFrameUser_ProjectsUserRowAndPublisherFlag \
+            $DB_SKIP_FLAG \
             || CHECK_STATUS=$?
           if [ "${GO_TEST_STATUS}" -ne 0 ]; then
             echo "::error::go test 退出 ${GO_TEST_STATUS}(报告 go-test.json;上面的判定输出已列出失败/跳过的用例名)"
@@ -1209,7 +1320,8 @@ jobs:
   webadmin-variants:
     name: Webadmin feature variants
     needs: changes
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-09:同 server —— **手动预检不跑本 job**(preflight 不需要 webadmin 变体矩阵)。
+    if: (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # 显式最小权限面（登记在 `check-workflows.mjs` 的 PINNED_JOB_PERMISSIONS_REGISTRY）：
     # 只有 checkout + npm cache + 两次 make，全部只读仓。
@@ -1239,7 +1351,16 @@ jobs:
   desktop-linux:
     name: Desktop (Linux)
     needs: [changes, gate]
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-08:**只在 tag 上打包**(用户定策,见文件头「2026-12-08 修订」)。
+    # PR / 分支推送不再产出安装包:那份产物**没有任何消费者**(release job 的
+    # `pattern: desktop-*` 只从 tag run 取,PR 上仅 pr-summary 贴链接)—— 它占用
+    # 的是一个 ubuntu runner 的完整打包时长,换来的只是"可下载"。
+    # 本 job 里的客户端 e2e(Xvfb 起真包)**随之只在 tag 上跑**:它与打包同生命周期
+    # (e2e 跑的就是刚打出来的 AppImage),PR 侧没有独立的 e2e 面可保留。
+    # 登记值在 check-workflows.mjs 的 REGISTERED_JOBS(逐字)。
+    # 2026-12-09:**手动预检(workflow_dispatch)也跳过本 job** —— 预检不打包,且
+    # release 链在 dispatch 上必须零动作(见文件头;否则旧 tag 的 dispatch 会重发布)。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1388,18 +1509,16 @@ jobs:
       # 非 tag 时只上传 official;否则一个形如 `v9.9.9` 的**分支名**就能让客户品牌
       # 安装包进入匿名可读的 artifact。只改 `scripts/ci-channels.sh` 不足以兜住
       # "别的调用方往 client-assets/ 放东西",artifact 出口自己也要有门。
+      #
+      # 2026-12-08:本 job 改成**只在 tag 上跑**,于是"非 tag 只传 official"那条分支
+      # 已成死代码并已删。上面这条同源守卫**仍然保留** —— 它是按 `github.ref` 判的,
+      # 而 `refs/tags/v` 的前缀判定不依赖 job 的 `if:`;留着它等于第二道门:
+      # 将来若有人把本 job 的 `if:` 放宽回 PR,artifact 出口不会跟着失守。
       - uses: actions/upload-artifact@v7
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         with:
           name: desktop-Linux
           path: client-assets/**
-          if-no-files-found: error
-      # 非 tag(PR/分支)也要有可下载产物:只传 official 那一份(品牌产物不在里面)。
-      - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        with:
-          name: desktop-Linux
-          path: client-assets/official/**
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always()
@@ -1411,7 +1530,11 @@ jobs:
   desktop-windows:
     name: Desktop (Windows installer)
     needs: [changes, gate]
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-08:同 desktop-linux —— **只在 tag 上打包**(PR 不产出安装包)。
+    # 本 job 里唯一"只有 Windows 能做"的是 NSIS 打包与静默安装验证(P6),两者
+    # 都与打包同生命周期,所以一起只在 tag 上跑。
+    # 2026-12-09:手动预检(workflow_dispatch)跳过本 job(同 desktop-linux)。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: windows-latest
     # 正式 tag 上本 job 要**顺序**打包全部渠道（4 个）+ 品牌渠道的 R2 中转。
     # 2026-10-08 v2.8.2 正式 tag 实测：渠道 1 = 21m49s、渠道 2 = 22m41s，渠道 3 在第
@@ -1560,12 +1683,6 @@ jobs:
           name: desktop-Windows-installer
           path: client-assets/**
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        with:
-          name: desktop-Windows-installer
-          path: client-assets/official/**
-          if-no-files-found: error
 
   # macOS 单 job 三态:正式 tag(纯 vX.Y.Z)打包+签名+公证(可重试);预发 tag
   # (vX.Y.Z-*,如 beta/rc)只签名不公证——Releases 页面可见、真机可装(首次
@@ -1577,7 +1694,13 @@ jobs:
   desktop-macos:
     name: Desktop (macOS)
     needs: [changes, gate]
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-08:**只在 tag 上跑**(用户定策"PR 不需要预检 mac,只有发版才用 mac")。
+    # 见文件头「2026-12-08 修订」与 changes/2026-12-08-ci-pr-no-installers-and-mac-on-tag.json。
+    # 发版前的手工校验走 `macos-preflight` job(workflow_dispatch),那条通道**不**依赖
+    # 本 job 的 `if:`。
+    # 2026-12-09:手动预检(workflow_dispatch)跳过本 job —— 预检走独立的
+    # `macos-preflight`(未签名冒烟),不会命中这里的签名/公证链。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: macos-15
     # 330 → 360(GitHub 托管 runner 上限):正式 tag 上官方与每个渠道各自排队公证,
     # 共享同一份 job 预算(渠道数一多就要改成按序号矩阵拆 job,见 release runbook)。
@@ -1753,9 +1876,6 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-') }}
         run: yarn workspace dsh-plugin-desktop dist:mac:dmg --no-prebuild
       # ==== 非正式分支(PR/分支):未签名冒烟,不进签名公证 ====
-      - name: Build unsigned smoke DMG
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: yarn workspace dsh-plugin-desktop dist:mac-smoke --no-prebuild --no-gates
       # ==== 渠道化(tag 时):官方已由上面三步构建完毕,这里只做品牌渠道 ====
       #
       # 正式 tag 上渠道与官方走**同一条签名+公证+staple 链**(2026-09-11 修复)。
@@ -1854,10 +1974,171 @@ jobs:
           name: desktop-macOS
           path: client-assets/**
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+  # ==== 发版前的手工 mac 校验(2026-12-08 新增)====
+  #
+  # 为什么需要它:三个 desktop job 改成 tag-only 之后,mac 的判据(原地更新帮手 ——
+  # 真 `/bin/sh` + `ditto` + `codesign`)在 PR 上不再执行。用户的要求是"发版前我们
+  # 可以手动校验一次,但不用每次 PR 都触发"(原话)。本 job 就是那条手动通道:
+  # 用 `workflow_dispatch` 触发,跑与发版**同一套** mac 判据 + 一次**未签名**打包,
+  # 于是"打不了包 / 帮手在真 mac 上坏了"这类问题在发版之前暴露,而不是卡在发版当口。
+  #
+  # 设计约束(每一条都对应一个既有守卫):
+  #   · **独立的 job**,不是给 `desktop-macos` 加开关。`PINNED_JOB_RUNS_ON_REGISTRY`
+  #     的判据明写"`runs-on` 不接受列表形态与表达式",而 `REGISTERED_JOBS` 要求
+  #     `if:` 逐字;给它加分支逻辑会让这两条判据要么失守要么恒红。
+  #   · `runs-on: macos-15` 逐字,必须与 desktop-macos 一致 —— 同一批机器、同一套
+  #     系统自带工具,判据面才可比。
+  #   · artifact 名 `macos-preflight-smoke` **不能**以 `desktop-` 开头:`release`
+  #     job 用 `pattern: desktop-*` 取安装包,一个未被签名/公证的冒烟包混进发布镜像
+  #     就是交付事故。
+  #   · 只在手动触发时跑(`if:` 与 `github.event_name` 相等判定,逐字登记)。
+  #   · **手动触发不再连带跑发布/重门禁**(2026-12-09):server / webadmin-variants /
+  #     三条 desktop / release 的 `if:` 都排除 `workflow_dispatch`,所以本 job 是该
+  #     触发面上唯一占用 mac runner 的 job;tag ref 的 dispatch 也不会重发布。
+  macos-preflight:
+    name: macOS preflight (manual, unsigned)
+    # gate 是直接依赖:预检要用的 workspace 构建产物(`workspace-build`)由 gate 产出。
+    needs: [changes, gate]
+    # `always()` 是**有意**的:gate 在手动触发下按 code=true 走完整路径,而它**必然**会跑
+    # (被钉住的 job,`REGISTERED_JOBS` 的 ifPolicy=exact,不能条件跳过)。这里只要求
+    # "gate 跑完(成功或失败)",**不要求它成功** —— 预检的结论只对 mac 链负责,gate 红不红
+    # 由操作者自己看。若真出现"gate 没产出制品"(例如从纯 docs-only 分支触发),下面那一步
+    # `Workspace build artifact must exist` 会给出可照做的提示,而不是让 download-artifact
+    # 报一句 "Artifact not found"。
+    if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-15
+    # 与 desktop-macos 同一档预算:预检只打 1 个未签名包,实测远低于这个上限;
+    # 保持一致是为了"同一批工具/同一预算口径",便于对照。
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
+    env:
+      # 随包 agent 运行时的制品缓存落点（与 desktop-macos 同口径:路径由
+      # github.workspace 推导，job 级 env 里不能用 runner 上下文）。
+      ZEOKEEL_RUNTIME_CACHE: ${{ github.workspace }}/../zeokeel-runtimes
+    steps:
+      - uses: actions/checkout@v7
         with:
-          name: desktop-macOS
+          submodules: recursive
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: corepack enable
+      - name: Cache yarn & electron (macos preflight)
+        uses: actions/cache@v6
+        with:
+          path: |
+            .yarn/cache
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: desktop-cache-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
+      - name: Cache bundled agent runtimes
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/../zeokeel-runtimes
+          key: runtimes-${{ runner.os }}-${{ hashFiles('packages/host/desktop/runtimes.json') }}
+          restore-keys: |
+            runtimes-${{ runner.os }}-
+      - run: yarn install --immutable
+      # 制品存在性**先判**:`download-artifact` 在 `name` 找不到时只会报
+      # "Artifact 'workspace-build' not found",读起来像"这步写错了";真实原因通常是
+      # 上游 gate 把它跳过了 —— gate 的打包/上传步骤带
+      # `if: needs.changes.outputs.code != 'false'`,所以从**纯 docs-only 分支**手动
+      # 触发时那份制品根本不会产生(2026-12-08 审计 A.4)。这里把它翻译成一句能
+      # 直接照做的提示。
+      - name: Workspace build artifact must exist (docs-only refs produce none)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          names="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '[.artifacts[].name] | join(" ")')"
+          # ⚠️ **两侧空格是承重的**,不要"简化"成 `case "${names}" in *"workspace-build"*`:
+          # `case` 的模式是 glob,去掉边界后 `workspace-build-macos` / `prefix-workspace-build`
+          # / `workspace-build.tar` 都会被误判为"存在"(2026-12-08 审计实测 8 组样本)。
+          # 现在的写法把列表包成 " a b c ",要求前后都是空格/边界 ⇒ 等价于"按空格分隔的
+          # token 里**恰好**有这个名"。
+          case " ${names} " in
+            *" workspace-build "*) ;;
+            *)
+              echo "::error::本次 run 没有 workspace-build 制品 —— 通常是**从纯 docs-only 分支**手动触发:"
+              echo "::error::gate 的打包/上传步骤按 docs-only 规则跳过,于是预检没有可用的构建产物。"
+              echo "::error::处置:改在一个含代码改动的分支上触发,或先给该分支推一次代码提交。"
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: workspace-build
+          path: package-input
+      - name: Restore workspace build products
+        run: |
+          set -euo pipefail
+          tar -xzf package-input/workspace-build.tgz
+          [ -d packages/host/desktop/lib ] || { echo "::error::workspace-build 解压后缺少 desktop lib"; exit 1; }
+          [ -d packages/host/desktop/build ] || { echo "::error::workspace-build 解压后缺少 desktop build 产物"; exit 1; }
+      # ==== 与发版**同一套** mac 平台判据:原地更新帮手 ====
+      # 这段与 desktop-macos 的同名步骤**逐字一致**(命令、报告字段、跳过数=0 的组级
+      # 判据)。两条链必须同源:预检说"过了"而发版说"没过"就等于预检失效。
+      # 判据细节(为什么必须真 mac、为什么读 numPendingTests/numTodoTests)见
+      # desktop-macos 里那段注释,不在这里重复。
+      - name: macOS in-place update helper (real /bin/sh, ditto, codesign; skipped must be 0)
+        run: |
+          set -euo pipefail
+          report="${RUNNER_TEMP}/macos-update-helper-report.json"
+          rm -f "$report"
+          yarn workspace dsh-plugin-desktop test tests/macos-update-helper.integration.spec.ts \
+            --reporter=default --reporter=json --outputFile="$report"
+          node -e '
+          const fs = require("node:fs")
+          const die = (message) => {
+            process.stdout.write("::error::" + message + "\n")
+            process.exit(1)
+          }
+          const reportPath = process.argv[process.argv.length - 1]
+          if (!fs.existsSync(reportPath)) {
+            die("macOS 原地更新判据**没跑**:vitest 没有写出 JSON 报告(" + reportPath + ")。")
+          }
+          const report = JSON.parse(fs.readFileSync(reportPath, "utf8"))
+          const files = Array.isArray(report.testResults) ? report.testResults.length : 0
+          const total = report.numTotalTests || 0
+          const passed = report.numPassedTests || 0
+          const failed = report.numFailedTests || 0
+          const pending = report.numPendingTests || 0
+          const todo = report.numTodoTests || 0
+          const summary = "numTotalTests=" + total + " numPassedTests=" + passed
+            + " numFailedTests=" + failed + " numPendingTests=" + pending
+            + " numTodoTests=" + todo + " 测试文件=" + files
+          if (files === 0 || total === 0) {
+            die("macOS 原地更新判据**没跑**:报告里一条用例都没有(" + summary + ")。")
+          }
+          if (total < 5) {
+            die("macOS 原地更新判据被掏空:至少要有 5 条用例,报告里只有 " + total + " 条(" + summary + ")。")
+          }
+          if (pending + todo > 0) {
+            die("macOS 原地更新判据**被跳过 " + (pending + todo) + " 条**(" + summary + ")。"
+              + "跳过 = 一条断言都没真的跑过,而 vitest 的退出码仍然是 0。")
+          }
+          if (failed > 0 || passed !== total) {
+            die("macOS 原地更新判据没有全过:passed=" + passed + " / total=" + total + "(" + summary + ")。")
+          }
+          console.log("macOS in-place update judge: PASS — " + summary)
+          ' "$report"
+      # ==== 未签名打包:证明"这台 mac 上真的能打出 DMG" ====
+      # 刻意用 `dist:mac-smoke`:它不签名、不公证,因此预检**不需要** Apple 凭据 ——
+      # 触发它只需要该仓库的 write 权限(`workflow_dispatch` 的准入面由 GitHub 定,
+      # fork 贡献者无法触发),所以它不会成为"外部可以烧 mac 分钟数"的入口。
+      # 签名/公证的正确性仍然只在 tag 上验证(那是凭据与 Apple 队列的问题,不是代码问题)。
+      - name: Build unsigned smoke DMG
+        run: yarn workspace dsh-plugin-desktop dist:mac-smoke --no-prebuild --no-gates
+      - name: Upload preflight DMG
+        uses: actions/upload-artifact@v7
+        with:
+          # 名字刻意**不以 `desktop-` 开头**:release job 用 `pattern: desktop-*` 取
+          # 发布镜像里的安装包,未签名的冒烟包混进去就是交付事故(见上面的说明)。
+          name: macos-preflight-smoke
           path: packages/host/desktop/dist/mac-smoke/*.dmg
           if-no-files-found: error
 
@@ -1880,7 +2161,12 @@ jobs:
     # 曾经这里写着第二份判据 `… || !contains(github.ref_name, '-')`,它与渠道脚本
     # 对 `v2.8.2-hotfix` 结论相反:全渠道构建 + 零发布(客户侧零信号、R2 中转前缀
     # 无人清理)。**不要**再把名字形状判断写回这个 `if:`。
-    if: startsWith(github.ref, 'refs/tags/v')
+    # 2026-12-09:**手动触发(workflow_dispatch)绝不重发布** —— 这是"在 tag ref 上
+    # 手动触发 = 整条发布链重跑"的收口(2026-12-08 审计 P2-1):重跑会再走一遍 R2 上传
+    # 与保留策略(旧 tag 被当成刚发布 ⇒ 可能淘汰掉真正的次新版本)。desktop-*/server 在
+    # dispatch 上同样被跳过;本行的排除是**显式**的第二道门。要恢复"手动重发布",
+    # 先改这里 + check-workflows.mjs 的 REGISTERED_JOBS。
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
     # gate 是**直接**依赖(不只是传递依赖):本 job 要用 `needs.gate.outputs.channels_rev`
     # 拿渠道仓 pin(2026-09-23 第五轮审计 R5-C-2)—— `needs` 上下文只含直接依赖,
     # 少了这一条会静默拿到空值。
@@ -2095,28 +2381,63 @@ jobs:
             // 断言:门禁红的 PR 上发「全部通过 + 可下载产物」= 把"可以合并"这个错误
             // 信号交给评审人,并列出根本不存在的 artifact。
             // 每个 job 的 artifact 名与它同源(artifact 只在那个 job 成功时才存在)。
+            //
+            // 2026-12-08:三个 desktop job 改成**只在 tag 上跑**,PR 上它们的结果恒为
+            // `skipped`。于是这里必须把"判据 job"与"仅 tag 产物的 job"分开算:
+            //   · `gatedJobs` = PR 上真的承担门禁的 job(它们 skipped 才是异常);
+            //   · `tagOnlyJobs` = 仅 tag 产出安装包的 job(PR 上 skipped 是**正常态**,
+            //     既不进"未通过"清单,也不进产物清单)。
+            // 只把 desktop-* 从两张表里摘掉而不做这个区分,会让每个 PR 都显示
+            // "⚠️ CI 未通过:desktop-linux — skipped" —— 那是把正常态误报成故障。
             const jobResults = {
               gate: '${{ needs.gate.result }}',
               server: '${{ needs.server.result }}',
-              'desktop-linux': '${{ needs.desktop-linux.result }}',
-              'desktop-windows': '${{ needs.desktop-windows.result }}',
-              'desktop-macos': '${{ needs.desktop-macos.result }}',
             }
             const artifacts = {
               server: '`zeokeel-server-linux-amd64` — Go 服务端二进制',
-              'desktop-linux': '`desktop-Linux` — AppImage（含 `e2e-report` 客户端 E2E 结果）',
-              'desktop-windows': '`desktop-Windows-installer` — NSIS Setup',
-              'desktop-macos': '`desktop-macOS` — DMG',
             }
             const platforms = {
               server: 'Server',
-              'desktop-linux': 'Desktop (Linux)',
-              'desktop-windows': 'Desktop (Windows)',
-              'desktop-macos': 'Desktop (macOS)',
             }
-            const notSuccess = Object.entries(jobResults).filter(([, result]) => result !== 'success')
-            const okArtifacts = Object.keys(artifacts).filter(job => jobResults[job] === 'success')
-            const artifactLines = okArtifacts.map(job => `- ${platforms[job]}: ${artifacts[job]}`)
+            // 仅 tag 产物(PR 上 `skipped` 属正常;tag 上若失败,`release` job 会因
+            // `needs` 一并失败,不会静默少平台)。
+            // 注意 `needs.<job>.result` 必须写在双花括号表达式里(表达式先于脚本求值),
+            // 所以这三条既进"未通过"清单(仅当**不是** skipped 时)也进产物清单。
+            const tagOnlyJobs = {
+              'desktop-linux': {
+                artifact: '`desktop-Linux` — AppImage（含 `e2e-report` 客户端 E2E 结果）',
+                result: '${{ needs.desktop-linux.result }}',
+              },
+              'desktop-windows': {
+                artifact: '`desktop-Windows-installer` — NSIS Setup',
+                result: '${{ needs.desktop-windows.result }}',
+              },
+              'desktop-macos': {
+                artifact: '`desktop-macOS` — DMG',
+                result: '${{ needs.desktop-macos.result }}',
+              },
+            }
+            const isPrRun = context.eventName === 'pull_request'
+            // `skipped` 在 PR 上是这三个 job 的正常态 ⇒ 不进"未通过";一旦是
+            // failure/cancelled,它就是真故障,必须如实列出。
+            const tagOnlyFailures = Object.entries(tagOnlyJobs)
+              .filter(([, entry]) => entry.result !== 'success' && entry.result !== 'skipped')
+            const notSuccess = [
+              ...Object.entries(jobResults).filter(([, result]) => result !== 'success'),
+              ...tagOnlyFailures.map(([job, entry]) => [job, entry.result]),
+            ]
+            const okArtifacts = [
+              ...Object.keys(artifacts).filter(job => jobResults[job] === 'success'),
+              ...Object.entries(tagOnlyJobs).filter(([, entry]) => entry.result === 'success').map(([job]) => job),
+            ]
+            const artifactLines = okArtifacts.map(job => `- ${platforms[job] ?? job}: ${artifacts[job] ?? tagOnlyJobs[job].artifact}`)
+            // PR 上三平台产物不存在的说明(信息面,不让评审人以为"漏了")。
+            const tagOnlyNote = isPrRun
+              ? [
+                  '> 安装包（Linux / Windows / macOS）只随 **发版 tag** 产出，PR 不打包。',
+                  '> 发版前需要手工校验 macOS 判据时，用 `workflow_dispatch` 手动触发 `macos-preflight` job。',
+                ]
+              : []
             const body = docsOnly
               ? [
                   marker,
@@ -2131,11 +2452,12 @@ jobs:
                   marker,
                   '## CI 编译产物',
                   '',
-                  '本次提交的门禁（gate + server + 三平台打包）全部通过，可下载产物：',
+                  '本次提交的门禁（gate + server）全部通过，可下载产物：',
                   '',
                   ...artifactLines,
                   '',
                   `下载入口：[Actions 运行页 → Artifacts](${runUrl}#artifacts)`,
+                  ...(tagOnlyNote.length > 0 ? ['', ...tagOnlyNote] : []),
                 ].join('\n')
               : [
                   marker,
@@ -2151,6 +2473,7 @@ jobs:
                   ...artifactLines,
                   '',
                   `下载入口：[Actions 运行页 → Artifacts](${runUrl}#artifacts)（失败 job 的诊断见运行页对应 job 的日志）`,
+                  ...(tagOnlyNote.length > 0 ? ['', ...tagOnlyNote] : []),
                 ].join('\n')
             const comments = await github.rest.issues.listComments({
               owner: context.repo.owner,

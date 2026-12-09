@@ -1,0 +1,32 @@
+{
+  "id": "2026-12-08-ci-pr-no-installers-and-mac-on-tag",
+  "status": "implemented",
+  "intent": {
+    "zh": "PR 与分支推送此前会触发三个平台 job 各打一遍安装包（mac 还要占一个排队不可控的 GitHub 托管 runner），而那份产物在 PR 上没有任何消费者——release job 的 download-artifact 用 `pattern: desktop-*` 且只在 tag run 上执行，PR 侧只有 pr-summary 贴一条链接。本次把三个 desktop job 收紧成只在 tag 上跑，PR 只保留真正的门禁（gate / server / webadmin-variants），并把 pr-summary 的措辞改成「安装包仅 tag 产出」，避免评审人把正常态读成漏产物。",
+    "en": "Every PR and branch push used to build installers on all three platforms (macOS additionally occupying a GitHub-hosted runner with unpredictable queueing), but those artifacts had no consumer on PRs: the release job downloads `pattern: desktop-*` only on tag runs, and on PRs the artifacts were merely linked by pr-summary. This change narrows the three desktop jobs to tag-only, keeps only the real gates on PRs (gate / server / webadmin-variants), and rewrites pr-summary to state that installers ship with release tags only."
+  },
+  "modules": [
+    ".github/workflows/ci.yml",
+    "scripts/check-workflows.mjs"
+  ],
+  "acceptance": [
+    {
+      "criterion": "`node scripts/check-workflows.mjs` exit 0：三个 desktop job 的 `if:` 与 REGISTERED_JOBS 的登记值逐字一致，未登记/不合形态的 job 一律报红；把任一 desktop job 的 `if:` 改回旧的 fail-safe 形态后该脚本必须变红。",
+      "evidence": "guard",
+      "command": "node scripts/check-workflows.mjs"
+    },
+    {
+      "criterion": "`yarn check` 的根守卫阶段全绿（含 check-root-guards.mjs 与 check-guard-parser-integrity.mjs），且 `node scripts/check-guard-parser-integrity.mjs --print-digests` 的摘要与仓库内登记值一致。",
+      "evidence": "guard",
+      "command": "node scripts/check-guard-parser-integrity.mjs"
+    },
+    {
+      "criterion": "在 PR（非 tag）上打开本次改动的 run：`Desktop (Linux)` / `Desktop (Windows installer)` / `Desktop (macOS)` 三个 job 显示 skipped，`Gate (tests + workspace build)` 与 `Go server` 真实跑完；pr-summary 评论里出现「安装包（Linux / Windows / macOS）只随发版 tag 产出，PR 不打包」，且正文不再把 skipped 的 desktop 列成「未通过」。",
+      "evidence": "manual",
+      "command": "gh run view <本次 PR run id> --json jobs,conclusion 后人工核对三个 desktop job 为 skipped、gate/server 为 success；再读 PR 上 bot 评论正文"
+    }
+  ],
+  "risk": "PR 上不再有任何安装包可下载——这是产品承诺的主动收缩（2026-09-06 重设计里「每个提交都产出可下载产物」被废除），需要 docs/decisions 留档。若分支保护的必需检查仍把 `Desktop (macOS)` 等列为必需，它们会长期显示 skipped（GitHub 按通过计），需要在仓库设置里移除，否则会误导评审人。误判风险集中在 pr-summary 文案：若把 tag-only job 继续放进 `notSuccess`，每个 PR 都会误报 CI 未通过。",
+  "rollback": "单文件回退：`git revert` 本次提交即可完全恢复旧形态（ci.yml 的 if:/pr-summary 文案 + check-workflows.mjs 的三条登记值）。无数据/迁移影响；已产出的历史 artifact 不受影响。",
+  "verification": []
+}

@@ -1,5 +1,11 @@
 # CI 流程重设计（2026-09-06）
 
+> ⚠️ **D6 已被后续决策取代（2026-12-08）**：本文 D6「每个提交的产物」里"每次 push/PR 运行都产出
+> 三平台安装包"的承诺**已废除**。现行形态：PR / 分支推送只产出 `zeokeel-server-linux-amd64`；
+> `desktop-Linux` / `desktop-Windows-installer` / `desktop-macOS` **只在 tag 上打包**。
+> 取代者：[2026-12-08 决策](2026-12-08-ci-pr-no-installers-and-mac-on-tag.md)。
+> 下文 D6 保留原文仅作历史记录（它记录了当时的产品需求与取舍），**不要照它实现**。
+
 > 前置调查报告：`docs/planning/2026-09-06-ci-pipeline-audit.md`（重复编译矩阵 R1-R8、门禁缺口 G1-G10）。
 > 本决策文档记录重设计的目标、决策点与实施结果。实施后验收：`package.spec/package-win.spec/package-mac.spec/release-mac.spec` 共 34 测试绿；根 `yarn check` 新语义本地验证绿。
 
@@ -56,6 +62,14 @@
 `desktop-linux` job 在 `dist:linux` 后运行 `e2e:client`（mock gateway + Xvfb :99 + CDP，13 项断言），上传 `.e2e-report.md` + `.e2e-shots/`（`e2e-report` artifact，`if: always()` 失败也留证据）。
 
 ### D6. 每个提交的产物 + PR 评论（用户核心需求）
+
+> ⚠️ **本决策已废除（2026-12-08）**，原因：PR / 分支推送上的三平台安装包**没有任何消费者**
+> （`release` job 的 `pattern: desktop-*` 只在 tag run 上执行；PR 侧仅 `pr-summary` 贴链接），
+> 却为每个 PR 买下 ubuntu + Windows + mac 三个 runner 的完整打包时长（mac 池排队尤其不可控）。
+> 替代方案：PR 只跑真门禁；安装包只随 **tag** 产出；发版前手工 mac 校验走 `workflow_dispatch`
+> 的 `macos-preflight` job。见 [2026-12-08 决策](2026-12-08-ci-pr-no-installers-and-mac-on-tag.md)。
+> 下面三条保留为历史陈述（"当时为何这样做"），**不是现行契约**。
+
 - 触发保持 `pull_request` + `push`（全分支，含 tags），每次运行的 Artifacts：`desktop-Linux`（AppImage+deb）、`desktop-Windows-installer`（NSIS）、`desktop-macOS`（DMG）、`zeokeel-server-linux-amd64`、`workspace-build`、`e2e-report`。
 - 新增 `pr-summary` job（`needs` 三平台+server，`pull-requests: write`）：在 PR 上发布/刷新一条带标记的产物汇总评论（Actions 运行页 Artifacts 链接），fork PR（token 只读）跳过。
 - 多分支协作语义：任意分支 push → 完整门禁 + 产物；分支间互不干扰（concurrency 按 ref 互斥、产物按 run 隔离、缓存按 yarn.lock 共享）。

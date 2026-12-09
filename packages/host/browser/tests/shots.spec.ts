@@ -115,6 +115,40 @@ describe('captureScreenshotViaCdp（隐藏窗口兜底）', () => {
     expect(calls.some((c) => c.method === 'Page.captureScreenshot')).toBe(false)
   })
 
+  it('B-4 修复：模型给的超大 clip 在抓帧前 fail-closed（不再请求 2.56 Gpx 栅格）', async () => {
+    const { send, calls } = sender({ cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 }, contentSize: { width: 1280, height: 2_000_000 } })
+    await expect(captureScreenshotViaCdp(send, 1280, 70, { clip: { x: 0, y: 0, width: 1280, height: 2_000_000 } }))
+      .rejects.toThrow(/clip is too large for one capture.*request a smaller clip region/u)
+    expect(calls.some((c) => c.method === 'Page.captureScreenshot')).toBe(false)
+  })
+
+  it('B-4 修复：窄但超高的 clip 按 GPU 纹理边（16384 px）拒绝', async () => {
+    // 300×20000：总像素只有 6 Mpx（低于 16 Mpx），但输出高 20000 px 超过纹理边。
+    const { send, calls } = sender({ cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 }, contentSize: { width: 1280, height: 50_000 } })
+    await expect(captureScreenshotViaCdp(send, 1280, 70, { clip: { x: 0, y: 0, width: 300, height: 20_000 } }))
+      .rejects.toThrow(/width 300|height 20000/u)
+    expect(calls.some((c) => c.method === 'Page.captureScreenshot')).toBe(false)
+  })
+
+  it('B-4 修复：宽 clip 先按 maxWidth 缩放，再按**实际输出像素**判定上限', async () => {
+    // 4000×50000 → scale = 1280/4000 = 0.32 → 输出 1280×16000（高度合规，但 20.48 Mpx 超限）。
+    const { send, calls } = sender({ cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 }, contentSize: { width: 5000, height: 50_000 } })
+    await expect(captureScreenshotViaCdp(send, 1280, 70, { clip: { x: 0, y: 0, width: 4_000, height: 50_000 } }))
+      .rejects.toThrow(/raster cap/u)
+    expect(calls.some((c) => c.method === 'Page.captureScreenshot')).toBe(false)
+  })
+
+  it('B-4 修复：正常 clip 不受影响（坐标/尺寸/scale 逐值不变；高但放得下的区域仍可抓）', async () => {
+    const small = sender({ cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 }, contentSize: { width: 1280, height: 50_000 } })
+    await expect(captureScreenshotViaCdp(small.send, 1280, 70, { clip: { x: 10, y: 20, width: 800, height: 600 } })).resolves.toMatch(/^data:image\/jpeg;base64,/u)
+    expect(small.calls.find((c) => c.method === 'Page.captureScreenshot')?.params?.clip).toEqual({ x: 10, y: 20, width: 800, height: 600, scale: 1 })
+
+    // 1280×5000 = 6.4 Mpx、高 5000 px：低于两条上限，必须照常抓帧（不是"一页就拒"）。
+    const tall = sender({ cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 }, contentSize: { width: 1280, height: 50_000 } })
+    await expect(captureScreenshotViaCdp(tall.send, 1280, 70, { clip: { x: 0, y: 0, width: 1280, height: 5_000 } })).resolves.toMatch(/^data:image\/jpeg;base64,/u)
+    expect(tall.calls.find((c) => c.method === 'Page.captureScreenshot')?.params?.clip).toEqual({ x: 0, y: 0, width: 1280, height: 5_000, scale: 1 })
+  })
+
   it('质量同样夹到 1..100', async () => {
     const { send, calls } = sender({ cssLayoutViewport: { clientWidth: 100, clientHeight: 100 } })
     await captureScreenshotViaCdp(send, 1280, 0)

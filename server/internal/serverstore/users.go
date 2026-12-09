@@ -706,6 +706,43 @@ func BindExternalIdentity(db *sql.DB, userID int64, externalID, externalSource s
 	return nil
 }
 
+// RebindLDAPExternalIdentity 是目录同步对「已绑定 LDAP 主体」的**权威重绑**入口
+// (AUDIT-2026-12-08 A-10 的回归修复)。
+//
+// 为什么需要:目录同步建行时就把 external_id 钉成 entry DN(那是 A-10 的目的:
+// 阻止允许自选用户名的 OIDC 以同名首登认领该行)。但 DN 不是稳定标识 —— AD 里
+// 员工转部门会移到别的 OU、改名会改 RDN,而旧实现「已绑定绝不改写」,于是下一次
+// 登录的 BindExternalIdentity(新 DN) 判定"已被别的主体占用",合法员工从此**永久
+// 401**,目录同步也不会自愈。目录是 LDAP 身份的权威源,所以这里按
+// (id, external_source='ldap', 旧 DN) 做 CAS 重绑:
+//   - WHERE 里带 external_source='ldap' ⇒ OIDC/其它 IdP 的绑定**一律不碰**
+//     (与"外部身份绝不互相接管"同一边界);
+//   - WHERE 里带旧 DN ⇒ 绑定值在本轮扫描后被别人改过时不覆盖(CAS),返回
+//     ErrIdentityConflict 让调用方只记日志、不中止整轮同步;
+//   - oldDN/newDN 为空 ⇒ ErrValidation;两者相同 ⇒ nil(幂等,不写库)。
+func RebindLDAPExternalIdentity(db *sql.DB, userID int64, oldDN, newDN string) error {
+	if oldDN == "" || newDN == "" {
+		return ErrValidation
+	}
+	if oldDN == newDN {
+		return nil
+	}
+	res, err := db.Exec(`UPDATE users SET external_id = ?, updated_at = `+NowExpr()+`
+		WHERE id = ? AND external_source = 'ldap' AND external_id = ?`, newDN, userID, oldDN)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		// 行不存在 / 来源不是 ldap / 绑定值已被并发改写 ⇒ 不做任何写入。
+		return ErrIdentityConflict
+	}
+	return nil
+}
+
 // ConsumeTOTPStep 原子占用一个 TOTP 时间步(重放防护,审计 2026-09-13 P2-3)。
 //
 // 语义:仅当该步**新于**该用户已成功使用过的最大步时才成功(单条 UPDATE 即

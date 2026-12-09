@@ -569,3 +569,53 @@ func TestRevokeAllUserSessions(t *testing.T) {
 		t.Fatalf("revoke: tokens=%d sessions=%d", tokens, sessions)
 	}
 }
+
+// TestRebindLDAPExternalIdentityCAS：目录同步的权威重绑必须只动 LDAP 绑定，且以
+// 旧 DN 做 CAS（AUDIT-2026-12-08 A-10 回归修复）。
+func TestRebindLDAPExternalIdentityCAS(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	if err := ApplyMigrations(db); err != nil {
+		t.Fatal(err)
+	}
+	oldDN, newDN := "uid=u,ou=people,dc=example", "uid=u,ou=staff,dc=example"
+	ldapID, err := CreateUser(db, &User{Username: "ldap-user", Source: "external", Status: 1,
+		ExternalID: oldDN, ExternalSource: "ldap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidcID, err := CreateUser(db, &User{Username: "oidc-user", Source: "external", Status: 1,
+		ExternalID: "oidc-subject-1", ExternalSource: "oidc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 旧 DN 对不上（已被并发改写）⇒ CAS 失败，不覆盖现值。
+	if err := RebindLDAPExternalIdentity(db, ldapID, "uid=u,ou=wrong,dc=example", newDN); !errors.Is(err, ErrIdentityConflict) {
+		t.Fatalf("CAS 未命中 err = %v, want ErrIdentityConflict", err)
+	}
+	if u, _ := GetUserByID(db, ldapID); u.ExternalID != oldDN {
+		t.Fatalf("CAS 未命中时改写了绑定：%q", u.ExternalID)
+	}
+	// 非 LDAP 来源一律不动（即使旧 DN 恰好相同）。
+	if err := RebindLDAPExternalIdentity(db, oidcID, "oidc-subject-1", "uid=x,ou=people,dc=example"); !errors.Is(err, ErrIdentityConflict) {
+		t.Fatalf("OIDC 行重绑 err = %v, want ErrIdentityConflict", err)
+	}
+	if u, _ := GetUserByID(db, oidcID); u.ExternalID != "oidc-subject-1" || u.ExternalSource != "oidc" {
+		t.Fatalf("OIDC 绑定被改写：(%q, %q)", u.ExternalID, u.ExternalSource)
+	}
+	// 参数边界：空 DN ⇒ ErrValidation；相同 DN ⇒ 幂等。
+	if err := RebindLDAPExternalIdentity(db, ldapID, oldDN, ""); !errors.Is(err, ErrValidation) {
+		t.Fatalf("空 newDN err = %v, want ErrValidation", err)
+	}
+	if err := RebindLDAPExternalIdentity(db, ldapID, oldDN, oldDN); err != nil {
+		t.Fatalf("相同 DN 应幂等：%v", err)
+	}
+	// 正常路径：把 LDAP 绑定换成新 DN。
+	if err := RebindLDAPExternalIdentity(db, ldapID, oldDN, newDN); err != nil {
+		t.Fatalf("重绑：%v", err)
+	}
+	if u, _ := GetUserByID(db, ldapID); u.ExternalID != newDN || u.ExternalSource != "ldap" {
+		t.Fatalf("重绑后绑定 = (%q, %q), want (%q, ldap)", u.ExternalID, u.ExternalSource, newDN)
+	}
+}

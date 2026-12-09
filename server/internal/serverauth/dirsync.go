@@ -342,14 +342,36 @@ func syncDirectoryRun(db *sql.DB, prov *LDAPProvider, beforeDeactivate func() er
 			continue
 		}
 		// A-10 存量兼容：此前同步建的行没有绑定。目录是 LDAP 身份的权威源，按与
-		// LDAP 登录相同的规则补绑（仅 external_id 为空时；已绑定的绝不改写 ——
-		// 已被别的主体绑定就保持原状，只记日志，不中止整轮）。
+		// LDAP 登录相同的规则补绑（仅 external_id 为空时；已绑定的不在这里改写 ——
+		// 但 LDAP 绑定随 DN 变化的重绑见下一段）。
 		if u.ExternalID == "" && e.DN != "" {
 			if err := serverstore.BindExternalIdentity(db, u.ID, e.DN, "ldap"); err != nil {
 				if !errors.Is(err, serverstore.ErrIdentityConflict) {
 					return res, err
 				}
 				log.Printf("ldap directory sync: user id=%d is already bound to another identity; binding skipped", u.ID)
+			}
+		}
+		// A-10 回归修复（AUDIT-2026-12-08 审计 P1-3）：目录同步建行时把 DN 钉成
+		// external_id；DN 不是稳定标识（AD 转部门移 OU、改名改 RDN），若"已绑定绝不
+		// 改写"，下一次登录的 BindExternalIdentity(新 DN) 会判冲突 ⇒ 合法员工永久
+		// 401 且同步不自愈。目录是 LDAP 身份的权威源，所以只对
+		// external_source='ldap' 的行做 CAS 重绑；OIDC/其它 IdP 的绑定一律不动
+		// （store 层 WHERE 同时限定来源与旧 DN，被并发改写时返回 ErrIdentityConflict，
+		// 这里只记日志、不中止整轮）。
+		if e.DN != "" && u.ExternalSource == "ldap" && u.ExternalID != "" && u.ExternalID != e.DN {
+			oldDN := u.ExternalID
+			if err := serverstore.RebindLDAPExternalIdentity(db, u.ID, oldDN, e.DN); err != nil {
+				if !errors.Is(err, serverstore.ErrIdentityConflict) {
+					return res, err
+				}
+				log.Printf("ldap directory sync: user id=%d LDAP DN changed but binding was rewritten concurrently; rebind skipped", u.ID)
+			} else {
+				log.Printf("ldap directory sync: user id=%d LDAP DN changed; rebinding directory identity", u.ID)
+				if err := serverstore.AuditLog(db, dirSyncAuditActor, "dirsync_identity_rebind",
+					username+" "+oldDN+" → "+e.DN); err != nil {
+					log.Printf("ldap directory sync: audit dirsync_identity_rebind failed: %v", err)
+				}
 			}
 		}
 		// 组同步(与登录路径一致:group_filter 按该用户 DN 查询)。

@@ -83,6 +83,9 @@ export const ACTION_LABEL: Record<string, string> = {
   // 且进不了筛选下拉（`Audit.test.tsx` 的双向对拍会直接报缺失）。
   directory_enable_skipped: '目录同步跳过启用（需管理员显式启用）',
   directory_user_disabled: '目录同步停用账号',
+  // A-10 回归修复（AUDIT-2026-12-08 审计 P1-3）：绑定 LDAP 主体随目录 DN 变化
+  // 重绑（转部门移 OU / 改名）。这是身份绑定变更，必须可筛可读。
+  dirsync_identity_rebind: '目录同步重绑身份（DN 变化）',
   dept_create: '新建部门',
   dept_update: '更新部门',
   dept_delete: '删除部门',

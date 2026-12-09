@@ -258,3 +258,77 @@ func TestA10DirSyncBindsExternalIdentity(t *testing.T) {
 		t.Fatalf("LDAP 登录：%v", err)
 	}
 }
+
+// —— A-10 回归（审计 P1-3）：目录 DN 变化时按权威源重绑，登录不再 401（需 PG）——
+
+// TestA10RebindOnLDAPDNChange：修前「建行即绑定 + 已绑绝不改写」的组合，会让
+// DN 变化（AD 转部门移 OU / 改名改 RDN）的合法员工在下次登录时被
+// provisionUser→BindExternalIdentity 判冲突 ⇒ 永久 401。目录是 LDAP 身份的权威
+// 源，同步必须把 external_id 重绑到新 DN；非 ldap 来源的绑定一律不动。
+func TestA10RebindOnLDAPDNChange(t *testing.T) {
+	db := mustDB(t)
+	// bob 是一行早先被 OIDC 绑定过的外部账号：即使目录里同名 DN 变化也不得改写。
+	if _, err := serverstore.CreateUser(db, &serverstore.User{Username: "bob", Source: "external", Status: 1,
+		ExternalID: "oidc-subject-1", ExternalSource: "oidc"}); err != nil {
+		t.Fatal(err)
+	}
+	p, f := fakeDir(t)
+	if _, err := SyncDirectoryRun(db, p); err != nil {
+		t.Fatal(err)
+	}
+	oldAliceDN := "uid=alice,ou=people,dc=example"
+	if u, err := serverstore.GetUserByUsername(db, "alice"); err != nil || u.ExternalID != oldAliceDN {
+		t.Fatalf("建行后 alice external_id = %+v %v, want %q", u, err, oldAliceDN)
+	}
+
+	// 目录管理员把 alice 移到 ou=staff（DN 变、用户名不变）；bob 的 DN 也变，但
+	// bob 的本地绑定属于 OIDC，目录同步无权改写。
+	newAliceDN := "uid=alice,ou=staff,dc=example"
+	aliceNew := dirUser(newAliceDN, "alice", "Alice", "alice@example.com")
+	f.searchResults["(uid=*)"] = &ldap.SearchResult{Entries: []*ldap.Entry{
+		aliceNew,
+		dirUser("uid=bob,ou=staff,dc=example", "bob", "Bob", "bob@example.com"),
+		dirUser("uid=carol,ou=people,dc=example", "carol", "Carol", "carol@example.com"),
+	}}
+	f.searchResults["(uid=alice)"] = &ldap.SearchResult{Entries: []*ldap.Entry{aliceNew}}
+	f.passwords[newAliceDN] = "pw"
+	if _, err := SyncDirectoryRun(db, p); err != nil {
+		t.Fatal(err)
+	}
+
+	alice, err := serverstore.GetUserByUsername(db, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alice.ExternalID != newAliceDN || alice.ExternalSource != "ldap" {
+		t.Fatalf("DN 变化后 alice 绑定 = (%q, %q), want (%q, ldap)——目录同步必须按权威源重绑",
+			alice.ExternalID, alice.ExternalSource, newAliceDN)
+	}
+	bob, err := serverstore.GetUserByUsername(db, "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bob.ExternalID != "oidc-subject-1" || bob.ExternalSource != "oidc" {
+		t.Fatalf("bob 的 OIDC 绑定被目录同步改写：(%q, %q)", bob.ExternalID, bob.ExternalSource)
+	}
+	var rebinds int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_logs
+		WHERE action = 'dirsync_identity_rebind' AND detail LIKE '%alice%'`).Scan(&rebinds); err != nil {
+		t.Fatal(err)
+	}
+	if rebinds != 1 {
+		t.Fatalf("dirsync_identity_rebind 审计条数 = %d, want 1（绑定变更必须可追溯）", rebinds)
+	}
+
+	// 登录路径复现：用新 DN 认证后 provisionUser 必须成功（修前这里 ErrIdentityConflict）。
+	ui, err := p.Authenticate("alice", "pw")
+	if err != nil {
+		t.Fatalf("LDAP authenticate: %v", err)
+	}
+	if ui.ExternalID != newAliceDN {
+		t.Fatalf("认证返回 DN = %q, want %q", ui.ExternalID, newAliceDN)
+	}
+	if _, err := provisionUser(db, ui); err != nil {
+		t.Fatalf("DN 变化后的合法登录被拒（修前的永久 401 回归）：%v", err)
+	}
+}

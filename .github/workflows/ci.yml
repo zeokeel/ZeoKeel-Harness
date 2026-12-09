@@ -4,17 +4,25 @@ on:
   pull_request:
   push:
   # 2026-12-08:手动通道,唯一的正当用途是**发版前的手工 mac 校验**
-  # (`macos-preflight` job)。三个 desktop job 已经只在 tag 上跑,所以手动触发
-  # **不会**多跑 Windows/Linux 打包 —— 本 workflow 里 `if: github.event_name ==
-  # 'workflow_dispatch'` 的只有 macos-preflight 一个 job。
+  # (`macos-preflight` job)。**触发面在 2026-12-09 被收紧**(2026-12-08 审计 P2-1:
+  # 当时在 tag ref 上手动触发会连带跑整条发布链 —— 三平台打包 + `release` 重发布):
+  #   · 运行:changes / gate-guards / gate / macos-preflight。
+  #     gate 必须跑 —— preflight 需要它产出的 `workspace-build`
+  #     (`needs: [changes, gate]`);它在 dispatch 上照正常逻辑走(分支 ref 上跑完整
+  #     门禁,tag ref 上走"Build workspace products for tag packaging"分支)。
+  #   · 跳过:server / webadmin-variants / desktop-linux / desktop-windows /
+  #     desktop-macos / release / pr-summary。这 5 个可执行 job 的 `if:` 都带
+  #     `github.event_name != 'workflow_dispatch'` ⇒ **在 tag ref 上手动触发也不会
+  #     重跑打包、也不会重发布**(否则 R2 上传与保留策略会拿旧 tag 重跑一遍)。
   #
-  # 为什么不用 `push` 到分支的方式来预检:那会连带触发 gate-guards / gate / server /
-  # webadmin-variants 四条全量门禁(几分钟),而预检要回答的是"这台 mac 上能不能打包
-  # 并跑通原地更新判据"。手动通道只跑 mac 那一条链。
+  # 为什么不用 `push` 到分支的方式来预检:那会额外触发 server / webadmin-variants
+  # 两条重门禁,而预检要回答的是"这台 mac 上能不能打包并跑通原地更新判据";
+  # dispatch 把这两条(以及三条 desktop 与 release)都跳过,只留 preflight 的依赖链。
   #
   # 触发键的登记集合是 check-workflows.mjs 的 REGISTERED_TRIGGERS
   # (`push` / `pull_request` / `workflow_dispatch`)—— 本键已在集合内,无需新登记;
-  # 但**新增 job 必须登记** REGISTERED_JOBS(见 macos-preflight)。
+  # 但**新增 job 必须登记** REGISTERED_JOBS(见 macos-preflight),**改 job 的 `if:`
+  # 必须同步 REGISTERED_JOBS 的逐字登记值**(否则 check-workflows 红)。
   # **刻意不带任何 `inputs:`**:预检的输入面只有"哪个分支/commit",没有开关。
   # 曾经设计过一个 `include_gate` 开关("只跑 mac 链,不跑 gate"),实现时发现它与
   # 判据相冲突:gate 是被钉住的 job(`REGISTERED_JOBS` 的 ifPolicy=exact),不能条件
@@ -999,7 +1007,10 @@ jobs:
   server:
     name: Go server
     needs: changes
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-09:**手动预检(workflow_dispatch)不跑本 job** —— preflight 不需要 Go 测试,
+    # 而 server 是最重的门禁之一(真 PG + 全仓 go test)。要恢复手动触发上的测试面,
+    # 先改这一行并同步 check-workflows.mjs 的 REGISTERED_JOBS(逐字登记)。
+    if: (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # 75 min 的依据(2026-09-19 立,R2-SK-7;2026-10-23 重算:CI 的 go test 从
     # `-p 1 -timeout 15m` 改成与本地 `make test-server` 同一组参数 `-p 4 -timeout 25m`)。
@@ -1309,7 +1320,8 @@ jobs:
   webadmin-variants:
     name: Webadmin feature variants
     needs: changes
-    if: needs.changes.result != 'success' || needs.changes.outputs.code == 'true'
+    # 2026-12-09:同 server —— **手动预检不跑本 job**(preflight 不需要 webadmin 变体矩阵)。
+    if: (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # 显式最小权限面（登记在 `check-workflows.mjs` 的 PINNED_JOB_PERMISSIONS_REGISTRY）：
     # 只有 checkout + npm cache + 两次 make，全部只读仓。
@@ -1346,7 +1358,9 @@ jobs:
     # 本 job 里的客户端 e2e(Xvfb 起真包)**随之只在 tag 上跑**:它与打包同生命周期
     # (e2e 跑的就是刚打出来的 AppImage),PR 侧没有独立的 e2e 面可保留。
     # 登记值在 check-workflows.mjs 的 REGISTERED_JOBS(逐字)。
-    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
+    # 2026-12-09:**手动预检(workflow_dispatch)也跳过本 job** —— 预检不打包,且
+    # release 链在 dispatch 上必须零动作(见文件头;否则旧 tag 的 dispatch 会重发布)。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1519,7 +1533,8 @@ jobs:
     # 2026-12-08:同 desktop-linux —— **只在 tag 上打包**(PR 不产出安装包)。
     # 本 job 里唯一"只有 Windows 能做"的是 NSIS 打包与静默安装验证(P6),两者
     # 都与打包同生命周期,所以一起只在 tag 上跑。
-    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
+    # 2026-12-09:手动预检(workflow_dispatch)跳过本 job(同 desktop-linux)。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: windows-latest
     # 正式 tag 上本 job 要**顺序**打包全部渠道（4 个）+ 品牌渠道的 R2 中转。
     # 2026-10-08 v2.8.2 正式 tag 实测：渠道 1 = 21m49s、渠道 2 = 22m41s，渠道 3 在第
@@ -1683,7 +1698,9 @@ jobs:
     # 见文件头「2026-12-08 修订」与 changes/2026-12-08-ci-pr-no-installers-and-mac-on-tag.json。
     # 发版前的手工校验走 `macos-preflight` job(workflow_dispatch),那条通道**不**依赖
     # 本 job 的 `if:`。
-    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
+    # 2026-12-09:手动预检(workflow_dispatch)跳过本 job —— 预检走独立的
+    # `macos-preflight`(未签名冒烟),不会命中这里的签名/公证链。
+    if: startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: macos-15
     # 330 → 360(GitHub 托管 runner 上限):正式 tag 上官方与每个渠道各自排队公证,
     # 共享同一份 job 预算(渠道数一多就要改成按序号矩阵拆 job,见 release runbook)。
@@ -1976,6 +1993,9 @@ jobs:
   #     job 用 `pattern: desktop-*` 取安装包,一个未被签名/公证的冒烟包混进发布镜像
   #     就是交付事故。
   #   · 只在手动触发时跑(`if:` 与 `github.event_name` 相等判定,逐字登记)。
+  #   · **手动触发不再连带跑发布/重门禁**(2026-12-09):server / webadmin-variants /
+  #     三条 desktop / release 的 `if:` 都排除 `workflow_dispatch`,所以本 job 是该
+  #     触发面上唯一占用 mac runner 的 job;tag ref 的 dispatch 也不会重发布。
   macos-preflight:
     name: macOS preflight (manual, unsigned)
     # gate 是直接依赖:预检要用的 workspace 构建产物(`workspace-build`)由 gate 产出。
@@ -2141,7 +2161,12 @@ jobs:
     # 曾经这里写着第二份判据 `… || !contains(github.ref_name, '-')`,它与渠道脚本
     # 对 `v2.8.2-hotfix` 结论相反:全渠道构建 + 零发布(客户侧零信号、R2 中转前缀
     # 无人清理)。**不要**再把名字形状判断写回这个 `if:`。
-    if: startsWith(github.ref, 'refs/tags/v')
+    # 2026-12-09:**手动触发(workflow_dispatch)绝不重发布** —— 这是"在 tag ref 上
+    # 手动触发 = 整条发布链重跑"的收口(2026-12-08 审计 P2-1):重跑会再走一遍 R2 上传
+    # 与保留策略(旧 tag 被当成刚发布 ⇒ 可能淘汰掉真正的次新版本)。desktop-*/server 在
+    # dispatch 上同样被跳过;本行的排除是**显式**的第二道门。要恢复"手动重发布",
+    # 先改这里 + check-workflows.mjs 的 REGISTERED_JOBS。
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
     # gate 是**直接**依赖(不只是传递依赖):本 job 要用 `needs.gate.outputs.channels_rev`
     # 拿渠道仓 pin(2026-09-23 第五轮审计 R5-C-2)—— `needs` 上下文只含直接依赖,
     # 少了这一条会静默拿到空值。

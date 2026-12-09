@@ -1131,9 +1131,25 @@ function runChannels({ source, refName = '', ref, dest, list, env = {}, args = [
       if (/^ {2}[A-Za-z0-9_-]+:\s*$/u.test(lines[index])) { end = index; break }
     }
     const releaseJob = start < 0 ? '' : lines.slice(start, end).join('\n')
+    // 2026-12-09(2026-12-08 审计 P2-1 的修复):release job 的 if 允许且**必须**多一个
+    // `github.event_name != 'workflow_dispatch'` —— 手动 mac 预检不得重跑发布。这不是
+    // "tag 形态判定"(那种仍然只允许 ci-release-policy.sh),而是事件面收窄;方向写反
+    // (`== 'workflow_dispatch'`)会让 release 永远不执行,所以这里钉成逐字形态。
+    const releaseIfPattern = /^ {4}if: startsWith\(github\.ref, 'refs\/tags\/v'\) && github\.event_name != 'workflow_dispatch'$/mu
     check(
-      /^ {4}if: startsWith\(github\.ref, 'refs\/tags\/v'\)$/mu.test(releaseJob),
-      'release job 的 if: 只应判"是不是 v 开头的 tag"(形态判定属于 ci-release-policy.sh)',
+      releaseIfPattern.test(releaseJob),
+      'release job 的 if: 必须是 `startsWith(github.ref, \'refs/tags/v\') && github.event_name != \'workflow_dispatch\'`'
+        + '(只判 v tag + 手动触发不重发布;形态判定属于 ci-release-policy.sh)',
+    )
+    // 反例自证:去掉 dispatch 排除(旧形态)后本断言必须不匹配 —— 否则"钉住事件面"
+    // 这条断言就是恒绿的装饰。
+    const noDispatchGuard = releaseJob.replace(
+      /^ {4}if: .*$/mu,
+      "    if: startsWith(github.ref, 'refs/tags/v')",
+    )
+    check(
+      noDispatchGuard !== releaseJob && !releaseIfPattern.test(noDispatchGuard),
+      '反例自证失败:把 release job 的 if 改回不带 dispatch 排除的旧形态时,断言必须不匹配',
     )
     // **只禁"用 tag 名形状判形态"**,不是禁用 github.ref_name 本身:
     // `VERSION: ${{ github.ref_name }}` / `TAG="${GITHUB_REF_NAME}"` 这类**取值**位是

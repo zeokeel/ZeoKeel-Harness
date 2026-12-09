@@ -5475,47 +5475,54 @@ const REGISTERED_JOBS = [
     file: 'ci.yml',
     job: 'server',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
-    why: 'docs-only 的 **fail-safe** 形态:分类器失败/输出为空时走完整路径(docs-only 只是一种加速)',
+    ifValue: "(needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
+    why: 'docs-only 的 **fail-safe** 形态:分类器失败/输出为空时走完整路径(docs-only 只是一种加速);'
+      + '2026-12-09 起再排除 `workflow_dispatch`(手动 mac 预检不需要 Go 测试,而 server 是最重的'
+      + '门禁之一)。去掉这个合取项 = 每次手动预检都白跑一遍真 PG + 全仓 go test。',
   },
   {
     file: 'ci.yml',
     job: 'webadmin-variants',
     ifPolicy: 'exact',
-    ifValue: "needs.changes.result != 'success' || needs.changes.outputs.code == 'true'",
+    ifValue: "(needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
     why: 'webadmin 变体矩阵（2026-10-23 从 server job 拆出，与 go test 并行）：'
       + '它是判据 job 而不是交付物 job，但同样必须走 docs-only 的 fail-safe 形态'
-      + '（分类器失败时照跑，不能用"可能跳过"的形态）',
+      + '（分类器失败时照跑，不能用"可能跳过"的形态）。2026-12-09 起再排除 '
+      + '`workflow_dispatch`：手动 mac 预检不跑 webadmin 变体矩阵（它不属于预检链）。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-linux',
     ifPolicy: 'exact',
-    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')",
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
     why: 'Linux 安装包(AppImage)+ 客户端 e2e:**只在 tag 上跑**(2026-12-08,用户拍板 '
       + '"PR 不需要可下载安装包")。PR 上的那份产物没有任何消费者 —— release job 的 '
       + '`pattern: desktop-*` 只从 tag run 取。tag 上仍保留 docs-only 的 fail-safe 合取项: '
       + '分类器失败(输出为空)时照跑,宁可多打包不可漏打包。'
-      + '登记形态逐字比对,新增合取项/换顺序都红。',
+      + '2026-12-09 再加 `github.event_name != \'workflow_dispatch\'`:手动 mac 预检不打包'
+      + '(否则 tag ref 的 dispatch 会连带把三平台打包与 release 链拉起,见 2026-12-08 审计 P2-1)。'
+      + '登记形态逐字比对,新增/删除合取项、换顺序都红。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-windows',
     ifPolicy: 'exact',
-    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')",
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
     why: 'Windows 安装包(NSIS)+ 静默安装验证:**只在 tag 上跑**(2026-12-08)。'
       + '本 job 里只有 NSIS 打包与 P6 静默安装验证必须真 Windows,两者与打包同生命周期,'
-      + '所以随打包一起只在 tag 上出现。tag 上保留 docs-only 的 fail-safe 合取项。',
+      + '所以随打包一起只在 tag 上出现。tag 上保留 docs-only 的 fail-safe 合取项;'
+      + '2026-12-09 再加 `workflow_dispatch` 排除(手动 mac 预检不打包,同 desktop-linux)。',
   },
   {
     file: 'ci.yml',
     job: 'desktop-macos',
     ifPolicy: 'exact',
-    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')",
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && github.event_name != 'workflow_dispatch'",
     why: 'macOS DMG(签名+公证+staple)与原地更新帮手判据:**只在 tag 上跑**(2026-12-08,'
       + '用户原话"PR 不需要预检 mac,只有发版才用 mac")。发版前的手工校验走 '
       + '`macos-preflight`(workflow_dispatch),那是独立 job,不依赖本 job 的 `if:`。'
-      + 'tag 上保留 docs-only 的 fail-safe 合取项。',
+      + 'tag 上保留 docs-only 的 fail-safe 合取项;2026-12-09 再加 `workflow_dispatch` 排除'
+      + '(手动预检走未签名冒烟,不进签名/公证链,也不允许 tag ref 的 dispatch 重跑发布)。',
   },
   {
     file: 'ci.yml',
@@ -5533,11 +5540,13 @@ const REGISTERED_JOBS = [
     file: 'ci.yml',
     job: 'release',
     ifPolicy: 'exact',
-    ifValue: "startsWith(github.ref, 'refs/tags/v')",
+    ifValue: "startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'",
     why: '发布 job:**只**允许判"是不是 v 开头的 tag"(形态→渠道集/是否发布的映射是 '
-      + 'scripts/ci-release-policy.sh 的唯一真源,由 gate 第一步执行)。'
-      + '`if: false` / `… && false` / `… && github.event_name == \'workflow_dispatch\'` '
-      + '都会让"job 在、命令文本在、但永不执行" ⇒ 必须逐字登记(R4-A N6)',
+      + 'scripts/ci-release-policy.sh 的唯一真源,由 gate 第一步执行),并额外排除 '
+      + '`workflow_dispatch`(2026-12-08 审计 P2-1:手动 mac 预检不得重跑发布 —— 在 tag ref 上'
+      + '手动触发原本会把 R2 上传与保留策略拿旧 tag 重跑一遍)。'
+      + '`if: false` / `… && false` / `… && github.event_name == \'workflow_dispatch\'`(方向写反) '
+      + '都会让"job 在、命令文本在、但永不执行"或其反面(手动触发时意外执行) ⇒ 必须逐字登记(R4-A N6)',
   },
   {
     file: 'ci.yml',

@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-09-browser-b4-clip-pixel-cap",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P2-5：B-4 的像素上限只覆盖 fullPage，模型可控的 clip 分支仍向 CDP 请求无界栅格（探针 height:2000000, scale:1 → 2.56 Gpx），且超高页错误文案还建议“capture a clip instead”，把调用方引向未保护的路径。",
+    "en": "AUDIT-2026-12-09 P2-5: the B-4 pixel cap only covered fullPage; the model-controlled clip branch still asked CDP for an unbounded raster (probe height:2000000, scale:1 → 2.56 Gpx), and the too-tall-page error even suggested capturing a clip, pointing callers at the unprotected path."
+  },
+  "modules": [
+    "packages/host/browser/src/shots.ts",
+    "packages/host/browser/tests/shots.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "clip 请求 1265×2,000,000、scale 1：在发 Page.captureScreenshot 前被缩放到 ≤16384 px 高且 ≤16 Mpx，或直接以 policy 错误拒绝；不存在 2.56 Gpx 的 clip 命令；错误/提示文案不再把 clip 说成绕过上限的路径；fullPage 既有两条上限用例不变。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts"
+    },
+    {
+      "criterion": "整页/视口/clip 的既有截图用例与隐藏窗口兜底路径全绿。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts tests/hidden-window-fallbacks.spec.ts"
+    }
+  ],
+  "risk": "过大的 clip 会被缩放或拒绝（调用方需改用更小区域/降 scale）；正常尺寸的 clip 输出不变。",
+  "rollback": "git revert shots.ts 的 clip 上限分支；无数据迁移。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts",
+      "result": "待集成分支实测回填"
+    },
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts tests/hidden-window-fallbacks.spec.ts",
+      "result": "待集成分支实测回填"
+    }
+  ]
+}

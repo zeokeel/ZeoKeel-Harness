@@ -23,7 +23,7 @@
   ],
   "acceptance": [
     {
-      "criterion": "64 KiB 的 `a:` 重复标题原样保存/返回且标题更新路径 < 50 ms；带 `?token=abc` 的 URL 原样进历史；本机/私网/内网/shell origin 导航、window.open、下载不再 navigation-blocked，而 javascript:/chrome:/file:/解析不出的绝对 URL 仍被拒，eval 在途时页面自发导航仍被拒。旧实现上标题用例超时（实测旧 stripSensitiveText 处理该标题 >120 s）、本机导航用例抛 navigation-blocked。",
+      "criterion": "64 KiB 的 `a:` 重复标题原样保存/返回且标题更新路径 < 50 ms；带 `?token=abc` 的 URL 原样进历史；本机/私网/内网/shell origin 导航、window.open、下载不再 navigation-blocked，而 javascript:/chrome:/file:/解析不出的绝对 URL 仍被拒，eval 在途时页面自发导航仍被拒。旧实现上标题用例超时（实测旧 stripSensitiveText 处理该 64 KiB 标题约 21 s，见 `docs/AUDIT-2026-12-08-FULL.md` §1 P1-4）、本机导航用例抛 navigation-blocked。",
       "evidence": "test",
       "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/agent-equals-employee-verbatim.spec.ts tests/audit-0921-shell-origin.spec.ts"
     },
@@ -38,12 +38,12 @@
       "command": "ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node scripts/check-workspaces.mjs --only @zeokeel/dsh-browser && node scripts/check-no-real-domains.mjs"
     }
   ],
-  "risk": "安全面主动放宽（所有者已接受）：被提示注入的页面内容以员工完整可达范围行事——能读回注入的口令、让智能体访问本机/内网服务、经 eval 外发数据。宿主控制面仍由 loopback.ts 写面持有性证明与标签分区无 dsh-auth-* 保护。BrowserRuntime.open 的第 4 个位置参数（inheritSecretsFrom）被删除，调用方已同步（包内 tools.ts）。下载路径改为 O_EXCL 预占位：未完成/被拒的下载由守卫清掉 0 字节占位文件。",
+  "risk": "安全面主动放宽（所有者已接受）：被提示注入的页面内容以员工完整可达范围行事——能读回注入的口令、让智能体访问本机/内网服务、经 eval 外发数据。宿主控制面仍由 loopback.ts 写面持有性证明与标签分区无 dsh-auth-* 保护。BrowserRuntime.open 的第 4 个位置参数（inheritSecretsFrom）被删除，调用方已同步（包内 tools.ts）。下载路径改为 O_EXCL 预占位：未完成/被拒的下载由守卫清掉 0 字节占位文件。另两处已知后果：账本 URL/标题原样落盘，恢复账本会按原 URL 重开（一次性 OAuth code 会被重放）；browser_run 的控制台/错误文本只截断不脱敏。详见 `docs/decisions/2026-12-08-browser-agent-equals-employee.md`「已知后果」。B-4 首版只给 fullPage 加了像素上限，clip 分支由 2026-12-09 修复轮补（changes/2026-12-09-browser-b4-clip-pixel-cap.json）。",
   "rollback": "git revert 本次提交即可恢复脱敏/凭据窗口/本机拦截；无数据迁移（历史文件中新写入的 URL/标题为原样内容，回退后不会被追溯掩码）。",
   "verification": [
     {
       "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/agent-equals-employee-verbatim.spec.ts tests/audit-0921-shell-origin.spec.ts",
-      "result": "Test Files 2 passed (2) / Tests 8 passed (8)；旧实现的 stripSensitiveText 处理 64 KiB `a:` 标题 >120 s 未返回（node 直接调用 HEAD 版 store.ts 实测），本机导航在旧实现抛 navigation-blocked。"
+      "result": "Test Files 2 passed (2) / Tests 8 passed (8)；旧实现的 stripSensitiveText 处理 64 KiB `a:` 标题约 21.3 s（Node 26.13 实测 21 328 ms；用例阈值 50 ms，故旧实现超时），本机导航在旧实现抛 navigation-blocked。"
     },
     {
       "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shell-pages.behavior.spec.ts tests/store.spec.ts tests/shots.spec.ts tests/runtime.spec.ts tests/wait-for-text-observer.spec.ts tests/audit-0912.spec.ts tests/guard.spec.ts",

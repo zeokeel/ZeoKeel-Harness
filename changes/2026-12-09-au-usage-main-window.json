@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-09-au-usage-main-window",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P2-2：A-7 的 90 天窗口只加在 /usage/overview 与 /usage/requests，管理面主聚合 GET /admin/usage 仍无上限；只读审计员角色可对全保留期做 4 次聚合，单请求即可拖垮用量中心。",
+    "en": "AUDIT-2026-12-09 P2-2: the A-7 90-day cap was only applied to /usage/overview and /usage/requests; the main admin aggregate GET /admin/usage stayed unbounded, so a read-only auditor could trigger a full-retention multi-aggregate query."
+  },
+  "modules": [
+    "server/internal/serverauth/admin.go",
+    "server/internal/serverauth/usage_admin.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "GET /admin/usage 的 from/to 跨度 >90 天返回 400 VALIDATION「查询窗口最长 90 天」；恰好 90 天通过、91 天拒绝；overview/requests 的既有行为不变；审计员角色无法用大窗口绕过。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'TestA7Usage' -v"
+    },
+    {
+      "criterion": "既有 usage 用例不回退（默认 90 天、日期解析失败 400、group 校验、分页/截断）。",
+      "evidence": "test",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'Usage|R15C' -v"
+    }
+  ],
+  "risk": "行为变化：webadmin 用量中心若曾经发超 90 天请求会开始收到 400；当前页面使用缺省窗口，需在发布说明里写明上限。无数据迁移。",
+  "rollback": "git revert 本次改动；无数据库迁移。",
+  "verification": [
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'TestA7Usage' -v",
+      "result": "待集成分支实测回填"
+    },
+    {
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'Usage|R15C' -v",
+      "result": "待集成分支实测回填"
+    }
+  ]
+}

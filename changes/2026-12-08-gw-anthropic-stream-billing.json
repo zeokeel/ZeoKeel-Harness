@@ -12,25 +12,25 @@
   ],
   "acceptance": [
     {
-      "criterion": "message_start(output_tokens:1) + 8000 字节正文 + EOF：completion 按正文估算为 2000；收到正文后客户端断开、上游随后发 message_delta(output_tokens:900)：结算为 10/900；账本不变量成立。修复前两条均红（completion=1）。需要 PG_DSN_TEST。",
+      "criterion": "message_start(output_tokens:1) + 8000 字节正文 + EOF：completion 按正文估算为 2000；收到正文后客户端断开、上游随后发 message_delta(output_tokens:900)：结算为 10/900；账本不变量成立。修复前两条均红（completion=1）。需要 PG_DSN_TEST；命令里的 `postgres://…` 是占位符，执行前由调用者换成可连接的测试库 DSN（命令模板可原样粘贴）。",
       "evidence": "test",
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/ -count=1 -run 'TestP11'"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestP11'"
     },
     {
       "criterion": "既有计费审计用例（r3/r4/r5/r7/r7b/r7c/rc4）、R15C 收尾标记、单行上限与 SSE 写截止用例在新泵上全绿。需要 PG_DSN_TEST。",
       "evidence": "test",
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/... -count=1"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/... -count=1"
     }
   ],
   "risk": "客户端断开后 Anthropic 泵会继续读上游至多 streamDrainTimeout（2 分钟，与 chat 同口径），占用一条上游连接；空闲超时改由泵内节拍判定（误差 ≤ min(1s, idle/2)）。",
   "rollback": "git revert 本提交；无数据库迁移。",
   "verification": [
     {
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/ -count=1 -run 'TestP11'",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestP11'",
       "result": "2 个用例 PASS；修复前 FAIL：completion = 1, want 2000 / prompt=10 completion=1, want 10/900。"
     },
     {
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/... -count=1",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/... -count=1",
       "result": "ok github.com/zeokeel/zeokeel-harness/server/internal/llmgateway 326.878s；channels ok（本机 PG，0 跳过于 DB 用例）。"
     }
   ]

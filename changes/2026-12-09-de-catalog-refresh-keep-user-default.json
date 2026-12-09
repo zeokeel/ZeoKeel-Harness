@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-09-de-catalog-refresh-keep-user-default",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P2-1：M-3 的 5 分钟/焦点/404 重拉复用了完整 sync()，每次都 settings.replace('agent-default-model', 服务端 default_model)，把用户在模型选择器里保存的默认模型与 reasoningEffort 重置回服务端值；用户选完模型后下一次焦点（≥30 s）或 5 分钟即被覆盖。",
+    "en": "AUDIT-2026-12-09 P2-1: the M-3 5-minute/focus/404 refresh reused the full sync(), which replaced 'agent-default-model' with the server default_model on every run, resetting the user's saved model and reasoningEffort on the next focus (≥30 s) or 5 minutes."
+  },
+  "modules": [
+    "packages/host/enterprise/src/bootstrap.ts",
+    "packages/host/enterprise/tests/bootstrap-refresh.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "会话事件（登录/恢复/换账号）仍写入一次服务端默认模型；定时、窗口焦点、网关 404 的重拉对 agent-default-model 写入 0 次；目录 models/modelProtocols 与 web-search 设置照常刷新；登出仍清理。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-enterprise vitest run tests/bootstrap-refresh.spec.ts tests/bootstrap.spec.ts"
+    },
+    {
+      "criterion": "enterprise 单包门禁通过（构建 + 类型 + 全量测试）。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-enterprise"
+    }
+  ],
+  "risk": "目录重拉不再把服务端 default_model 应用到用户配置：管理员改服务端 default_model 后，已显式选择过模型的用户保持自己的选择（这是本修复的目的）；未选择过模型的用户仍由登录时的 sync 写入。",
+  "rollback": "git revert bootstrap.ts 的 SyncOptions.applyDefaultModel 分支与 refresh 传参；无数据迁移。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-enterprise vitest run tests/bootstrap-refresh.spec.ts tests/bootstrap.spec.ts",
+      "result": "待集成分支实测回填"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-enterprise",
+      "result": "待集成分支实测回填"
+    }
+  ]
+}

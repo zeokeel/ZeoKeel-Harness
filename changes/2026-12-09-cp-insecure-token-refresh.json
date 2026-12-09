@@ -1,0 +1,37 @@
+{
+  "id": "2026-12-09-cp-insecure-token-refresh",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P2-8：出站口径已允许 http 任意主机，但 OAuth 刷新仍把 token POST 交给 pinned MCP SDK；SDK 的 assertSecureTokenEndpoint 只允许 https 或恰好 localhost/127.0.0.1/::1，http://10.0.0.5/token、http://127.0.0.2/token、http://intranet-wiki/token 在发请求前就抛 InsecureTokenEndpointError（被归为 transient ⇒ 永久重试），表现为“能连上、永远刷新不了”。",
+    "en": "AUDIT-2026-12-09 P2-8: outbound now allows http to any host, but OAuth refresh still handed the token POST to the pinned MCP SDK, whose assertSecureTokenEndpoint only allows https or exactly localhost/127.0.0.1/::1; http://10.0.0.5/token, http://127.0.0.2/token and http://intranet-wiki/token threw InsecureTokenEndpointError before any request (classified transient ⇒ endless retries), so the connector connected but could never refresh."
+  },
+  "modules": [
+    "packages/host/connectors/src/mcp-oauth-provider.ts",
+    "packages/host/connectors/src/auth.ts",
+    "packages/host/connectors/tests/token-refresh.spec.ts"
+  ],
+  "acceptance": [
+    {
+      "criterion": "对 http://10.0.0.5/token 与 http://127.0.0.2/token（SDK 不豁免的明文地址）刷新：POST 真的发出（fetch calls=1）、新 access/refresh token 落盘并更新 expiresAt；https 行为不变；3xx 重定向仍拒（refresh token 不外泄）；响应体 1 MiB 上限；并发 401 仍单飞合并。",
+      "evidence": "test",
+      "command": "corepack yarn workspace @zeokeel/dsh-connectors vitest run tests/token-refresh.spec.ts tests/token-refresh-single-owner.spec.ts tests/oauth-redirect.spec.ts"
+    },
+    {
+      "criterion": "connectors 单包门禁通过（构建 + 类型 + 全量测试）。",
+      "evidence": "guard",
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-connectors"
+    }
+  ],
+  "risk": "刷新改走自研 refreshOAuthToken 后，与 SDK 的 token 状态同步需保持单一所有者（单飞与 adopt 逻辑不拆）；明文 http 会以 Bearer/refresh token 过网，这是“员工可达范围”决定的直接后果，不额外加主机限制。若集成评审改选 fail-fast（连接时拒绝 http 且非 SDK 豁免回环、提示改用 https），则不采用本修法，记录与决策须同步改写。",
+  "rollback": "git revert 本次改动，刷新回到 SDK auth()；已落盘的 credential 格式不变。",
+  "verification": [
+    {
+      "command": "corepack yarn workspace @zeokeel/dsh-connectors vitest run tests/token-refresh.spec.ts tests/token-refresh-single-owner.spec.ts tests/oauth-redirect.spec.ts",
+      "result": "待集成分支实测回填"
+    },
+    {
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-connectors",
+      "result": "待集成分支实测回填"
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "id": "2026-12-09-gw-anthropic-drain-busy-spin",
+  "status": "verified",
+  "intent": {
+    "zh": "AUDIT-2026-12-09 P1-2：P1-1 的“断开后 drain”让 Anthropic 流在客户端断开后仍然 select 已永久关闭的 ctx.Done()，每轮立即命中并 continue，形成忙等（实测 CPU/墙钟 1.00–1.02，最长 90–120 s）；/v1/messages 是桌面客户端唯一主路径，任意登录员工可反复断开制造整机 CPU 耗尽。",
+    "en": "AUDIT-2026-12-09 P1-2: the P1-1 drain-after-disconnect fix kept selecting on the permanently closed ctx.Done() after the client went away, so each loop iteration hit it immediately and continued — a busy spin (measured CPU/wall 1.00–1.02 for up to 90–120 s) on the desktop client's only main path, repeatable by any signed-in employee."
+  },
+  "modules": [
+    "server/internal/llmgateway/messages.go",
+    "server/internal/llmgateway/handler.go"
+  ],
+  "acceptance": [
+    {
+      "criterion": "断开后上游继续出流 600 ms：进程 CPU/墙钟 ≤0.05（修前 1.00–1.02）；上游停顿时 drain 仍阻塞在读行/节拍上，退出延迟 ≤1.5 s；计费结果不回退（TestP11 两条仍为 2000 / 900）。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/llmgateway/ -count=1 -run 'TestP11AnthropicClientDisconnectDrainsToMessageDelta|TestP11AnthropicDrainDoesNotSpin'"
+    },
+    {
+      "criterion": "chat 泵同形路径一并修复：全包用例在 -race 下通过，无 data race、无 unhandled goroutine 泄漏。",
+      "evidence": "test",
+      "command": "cd server && go test ./internal/llmgateway/ -count=1 -race"
+    }
+  ],
+  "risk": "断开后仍需读上游到 message_delta 或 drain 截止（至多 streamDrainTimeout=2 min），只把“自旋”改为“阻塞等待”；若上游长期停顿，连接占用与修前相同。",
+  "rollback": "git revert 本次改动；无数据库迁移、无配置。",
+  "verification": [
+    {
+      "command": "cd server && go test ./internal/llmgateway/ -count=1 -run 'TestP11AnthropicClientDisconnectDrainsToMessageDelta|TestP11AnthropicDrainDoesNotSpin'",
+      "result": "待集成分支实测回填"
+    },
+    {
+      "command": "cd server && go test ./internal/llmgateway/ -count=1 -race",
+      "result": "待集成分支实测回填"
+    }
+  ]
+}

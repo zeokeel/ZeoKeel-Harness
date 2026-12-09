@@ -25,14 +25,14 @@
       "command": "cd server && go test ./internal/llmgateway/ -count=1 -run 'TestOpenAIEndpointURL|TestSyncAndChatShareOpenAIRoot|TestAnthropicMessagesURLTable|TestLegacyOpenAIBaseNotice|TestProviderSaveCarriesLegacyBaseNotice'"
     },
     {
-      "criterion": "预热路由缓存后：管理端新增模型立即请求不 404、删除上游立即 404、渠道同步新增模型立即 200（修复前 3 条全红）。需要 PG_DSN_TEST。",
+      "criterion": "预热路由缓存后：管理端新增模型立即请求不 404、删除上游立即 404、渠道同步新增模型立即 200（修复前 3 条全红）。需要 PG_DSN_TEST；命令里的 `postgres://…` 是占位符，执行前由调用者换成可连接的测试库 DSN（命令模板可原样粘贴）。",
       "evidence": "test",
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/ -count=1 -run 'TestNewModelRoutableImmediatelyAfterAdminCreate|TestRouteCacheInvalidated'"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestNewModelRoutableImmediatelyAfterAdminCreate|TestRouteCacheInvalidated'"
     },
     {
       "criterion": "ListModels 与 LoadUpstreams 按同一判据过滤：坏 key / 坏 models JSON 的 provider 不下发，无 key 的手动型上游路由与目录都可用（修复前红：目录多出 m-badjson、m-badkey）。需要 PG_DSN_TEST。",
       "evidence": "test",
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/ ./internal/bootstrap/ -count=1 -run 'TestListModelsMatchesRoutableProviders|Bootstrap'"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ ./internal/bootstrap/ -count=1 -run 'TestListModelsMatchesRoutableProviders|Bootstrap'"
     }
   ],
   "risk": "有意的行为变化：带路径、但依赖旧的自动补 /v1 的 OpenAI 侧 base（例如反代挂在 https://proxy.example.com/openai、真实地址是 /openai/v1/chat/completions）升级后会打到 /openai/chat/completions。不静默改库：服务端启动时扫描 enabled provider，命中判据（带路径且末段不是版本段）的逐条打 `gateway: WARNING provider ...` 日志；创建/更新 provider 时同样打日志并在响应体带 base_url_notice。处理方式：把 /v1 写进 base_url。另：空 api_key 的手动型上游此前在生产里不可路由（空串解密失败）却在目录里可见，现在按无鉴权上游可路由。同步自定义 base 时 /models 也改为与对话同根（纯域名 base 变为 /v1/models）。",
@@ -43,11 +43,11 @@
       "result": "5 个用例 PASS（含 12 条子表）；修复前以旧拼法桩运行 5 条全部 FAIL。"
     },
     {
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/ -count=1 -run 'TestNewModelRoutableImmediatelyAfterAdminCreate|TestRouteCacheInvalidated'",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestNewModelRoutableImmediatelyAfterAdminCreate|TestRouteCacheInvalidated'",
       "result": "3 个用例 PASS（本机 PG，PG_DSN_TEST 指向 127.0.0.1 测试实例）；修复前 3 条全部 FAIL（新增模型 404 / 删除后仍 200 / 同步后 404）。"
     },
     {
-      "command": "cd server && PG_DSN_TEST=... go test ./internal/llmgateway/ ./internal/bootstrap/ -count=1 -run 'TestListModelsMatchesRoutableProviders|Bootstrap'",
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ ./internal/bootstrap/ -count=1 -run 'TestListModelsMatchesRoutableProviders|Bootstrap'",
       "result": "ok：TestListModelsMatchesRoutableProviders PASS（修复前 FAIL：ListModels = [m-badjson m-badkey m-good m-keyless]），bootstrap 包目录用例全绿；另跑 serverstore 的 R13-GH3 search_path 静态登记守卫 ok。"
     }
   ]

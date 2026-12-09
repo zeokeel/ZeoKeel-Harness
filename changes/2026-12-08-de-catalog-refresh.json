@@ -25,7 +25,7 @@
       "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-enterprise && node scripts/check-workspaces.mjs --only dsh-plugin-desktop"
     }
   ],
-  "risk": "跨包契约新增：DesktopRuntime.onWindowFocus?（可选，无头替身可不实现）与 cordis 事件 zeokeel/gateway-model-not-found。重拉每 5 分钟一次 bootstrap 请求；上游自身的 404 也会触发一次（节流后）重拉，代价小。",
+  "risk": "跨包契约新增：DesktopRuntime.onWindowFocus?（可选，无头替身可不实现）与 cordis 事件 zeokeel/gateway-model-not-found。重拉每 5 分钟一次 bootstrap 请求；上游自身的 404 也会触发一次（节流后）重拉，代价小。已知副作用（2026-12-09 修复轮修复）：首版 refresh 复用完整 sync()，每次定时/焦点/404 重拉都会重写 `agent-default-model`，把用户选择的默认模型与 reasoningEffort 重置回服务端默认；修复见 changes/2026-12-09-de-catalog-refresh-keep-user-default.json。",
   "rollback": "回退 bootstrap.ts 的 refresh 段与 GatewayAdapter 的观察回调；runtime 的可选方法可保留无害。",
   "verification": [
     {

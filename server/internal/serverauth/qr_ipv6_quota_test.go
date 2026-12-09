@@ -27,15 +27,17 @@ func TestA9QRFlowQuotaAggregatesIPv6Per64(t *testing.T) {
 	}
 }
 
-func TestA9QRSourceKey(t *testing.T) {
+// TestA9SourceKey 是 /64 归一的唯一定义点（QR 流程表/启动预算与 OIDC 流程表共用）
+// 的边界表：IPv6 聚合、IPv4-mapped 归一为 IPv4、非法串原样返回（不放宽也不合并）。
+func TestA9SourceKey(t *testing.T) {
 	for in, want := range map[string]string{
 		"2001:db8:1:2:3:4:5:6": "2001:db8:1:2::/64",
 		"::ffff:192.0.2.9":     "192.0.2.9",
 		"192.0.2.9":            "192.0.2.9",
 		"not-an-ip":            "not-an-ip",
 	} {
-		if got := qrSourceKey(in); got != want {
-			t.Errorf("qrSourceKey(%q) = %q, want %q", in, got, want)
+		if got := sourceKey(in); got != want {
+			t.Errorf("sourceKey(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

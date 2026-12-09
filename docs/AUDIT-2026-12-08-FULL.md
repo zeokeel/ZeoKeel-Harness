@@ -1,6 +1,6 @@
 # 全仓自研代码审计报告（2026-12-08，性能优先）
 
-- **基线**：分支 `ci-mac-preflight-and-platform-split` @ `49aaf272c1`（工作树干净）
+- **基线**：`master` @ `7a1029e317`（2026-12-08 审计时的共同基线；PR #44 head `49aaf272c1` 与 PR #45 审计时 head `897ccfca39` 均从此提交分叉，两 PR 互不包含；PR #45 在 2026-12-09 已推进到 `6fbc248ed4`）。本报告随 PR #45 引入（`0f5e5a7312`），**不在 PR #44 树内**；PR #44 的 17 个文件（CI/workflow、`serverstore/dbtest.go`、docs/decision、`changes/*`）属于本报告树外，凡涉及“PR 上 Go 测试不再起 PostgreSQL / mac 预检 / CI 跳过规则”的结论只对 PR #44 成立，不能当作本 PR 的验证记录。
 - **范围**：本仓自研代码全部 —— 服务端 `server/internal/**`（含 `cmd`、Docker/Caddy）与管理后台 `server/webadmin`；
   客户端 16 个自研包（`packages/host/*`、`packages/client/*`、`packages/vendor/memory-evolve`）与 `community/fabric`。
   `deepseek-harness/` 上游子模块**不审计**，但我方对其误用/未兜底计入我方缺陷。
@@ -21,7 +21,7 @@
 **建议修复顺序**：
 
 1. **本周**：P1-1（计费漏收，可被用户稳定复现）、P1-2（cron 提权）、P1-3（桌面进程整体退出）、P1-5（连接器生命周期队列永久挂起）、
-   §2.5 M-1/M-2（新增模型后选 OpenAI 协议客户端 404，现网已有反馈）。
+   §2.5 M-1/M-2（新增模型后路由不到；选 OpenAI 协议客户端 404，现网已有反馈）。
 2. **下一迭代**：P1-4、P1-6，以及网关热路径一组 P2（§2.2 S-2～S-8：首字节前约 30 次 DB 往返、每 chunk 通用 JSON 解析、上游连接不复用）。
 3. **持续改进**：其余 P2/P3。
 
@@ -73,10 +73,12 @@
 
   | 输入 | 长度 | 耗时 |
   | --- | --- | --- |
-  | `'a:'` 重复 | 4 KiB | 159ms |
-  | `'a:'` 重复 | 16 KiB | 2.6s |
-  | `'a:'` 重复 | 64 KiB | 36s |
-  | `'a=b&'` 重复 | 64 KiB | 17s |
+  | `'a:'` 重复 | 4 KiB | ~106ms |
+  | `'a:'` 重复 | 16 KiB | ~1.5s |
+  | `'a:'` 重复 | 64 KiB | ~21s |
+  | `'a=b&'` 重复 | 64 KiB | ~9.3s |
+
+  （2026-12-09 复核：Node 26.13.0，`'a:'.repeat(32768)` 实测 21 328 ms；报告初版的 36 s / 17 s 是同一台机器的偏慢读数，量级一致，但不要再用“36 s”或“>120 s”作阈值依据。）
 
 - **入口**：
   - 页面标题：`runtime.ts:1525` → `:2380`。Chromium 截到 4096 字符，单次约 160ms；页面用定时器持续改 `document.title`，主线程就被持续占满。每次变化还会同步写账本，SSE 推送后每个壳页面再拉一次 `/state`、再脱敏一遍。
@@ -103,7 +105,7 @@
 
 ### P1-7 [bug] 新增 OpenAI 协议上游后，客户端对话必然 404（版本段非 `/v1` 的上游）
 
-详见 §2.5 M-1：同步模型（`sync.go:97`，`base + "/models"`）与转发对话（`handler.go:379` `upstreamURLFor`，强制补 `/v1`）的 URL 拼法不一致，模型能同步、能下发，但对话打到不存在的路径。同链路另有 M-2（路由缓存从不失效，导致时好时坏）、M-3（客户端只在登录时拉目录）、M-4（双协议 base 拼接错误）。
+详见 §2.5 M-1：同步模型（`sync.go:97`，`base + "/models"`）与转发对话（`handler.go:379` `upstreamURLFor`，强制补 `/v1`）的 URL 拼法不一致，模型能同步、能下发，但对话打到不存在的路径。同链路另有 M-2（删除 provider / 渠道同步两条写路径不触发路由缓存失效，最多 30s 时好时坏）、M-3（客户端只在登录时拉目录）、M-4（双协议 base 拼接错误）。
 
 ---
 
@@ -122,9 +124,9 @@
 | W-7 | P2 | perf | `api/read.go:681`、`:759` | 员工端应用目录无 Limit 全量读取 + 每个应用 N+1 调 `firstReleaseOf`（读全部版本行），`config_json` 解析两遍 | SQL 侧过滤并分页；首版信息用 `DISTINCT ON` 批量取 |
 | W-8 | P2 | perf | `api/rows.go:185,211`、`api/read.go:426` | 数据浏览每翻一页都对库内**所有表**做 `COUNT(*)`，每请求新开一个 appdb，没有语句超时 | 只 COUNT 目标表（或用 `LIMIT n+1`）；复用池化只读句柄 |
 | W-9 | P2 | perf | `serve.go:64,121`、`client.go:203` | 每个应用请求（包括静态 304）都查 3 次 PG，30 个资源的页面就是 90+ 次往返 | 对 (app, current_release) 加短 TTL 缓存；部门信息推迟到 wasm 路径再查 |
-| W-10 | P3 | perf/DoS | `readyz/readyz.go:871` | `AllowPublish` 绕过快照缓存（约 4096 次 Lstat + statfs + ping），而且在限流之前执行 | 用缓存快照，并把它挪到 `acquireUpload` 之后 |
+| W-10 | P3 | perf/DoS | `readyz/readyz.go:930`（`AllowPublish`）、`:650`（`publishSnapshot`）、`api/upload.go:403-410` | 初版审计时 `AllowPublish` 每次调用都做全量快照（约 4096 次 Lstat + statfs + db.Ping），且发布闸门排在 `acquireUpload`（限流）之前。**2026-12-09 实际状态**：昂贵的读数已走 5 s TTL 缓存；缓存快照一旦带阻塞理由就作废并按此刻重采（`c18ac07a08`）；磁盘/编译可用性每次现采。**未做**：把 `publishGate()` 挪到 `acquireUpload` 之后——它仍在限流前执行；编译队列深度/DB 可达性等非磁盘阻塞理由最多滞后 5 s（功能取舍，不是遗漏的缓存 bug） | 顺序后移未做；若保持现状，在注释/文档中明确“非磁盘阻塞理由最多 5 s 假拒绝”，不要把它写成“已全部修复” |
 | W-11 | P3 | perf | `appserver/dbpool.go`（acquire） | 请求路径在全局锁下扫描句柄池，并同步 `Retire()` **别的应用**的句柄 | 交给后台 sweep 异步关闭 |
-| W-12 | P3 | perf（疑似） | `diag/diag.go:121-126` | "最近失败"查询只有 (app_id, created_at) 索引可用，失败稀少时要扫描大量成功行 | 加部分索引 `WHERE outcome<>'ok'`（先 EXPLAIN 确认） |
+| W-12 | P3 | perf（疑似） | `diag/diag.go:121-126` | “最近失败”查询只有 (app_id, created_at) 索引可用，失败稀少时要扫描大量成功行。0092 已加部分索引 `WHERE outcome <> 'ok'`，但查询仍绑定 `outcome <> $2`：`plan_cache_mode=auto` 下 custom plan 可命中，`force_generic_plan` 部署会静默退化（2026-12-09 补字面量，见 §7.3） | 把谓词字面量写进 SQL（不是用户输入）；用 `EXPLAIN (GENERIC_PLAN)` 确认走部分索引 |
 | W-13 | P3 | bug | `compile/compiler.go:509` | 客户端断开后编译仍在跑，但"每用户同时 1 次编译"的占位已释放 | 占位跟随编译任务释放 |
 | W-14 | P3 | design | `runtime/runtime.go`（pump） | 8 MiB 输出总量把 RPC 请求帧也算进去，错误文案却说"应用输出超限" | 确认意图，并修正文案或作者文档 |
 
@@ -159,10 +161,10 @@
 | A-4 | P2 | perf | `clientplugins.go:236-249`、`serverstore/client_plugins.go:82` | 插件 bundle 每次下载都把 ≤24 MiB 的 bytea 整个读进内存，没有缓存、ETag 和并发闸；新版本上线后所有在线客户端同时拉取（50 并发约 2–4 GB）；upload 还额外整行读 2 次 | 按 sha256 缓存 + `http.ServeContent`；元数据查询不选 content；加并发闸 |
 | A-5 | P3 | bug | `serverauth/dirsync.go:240-246` | 目录同步用过期快照整行回写（status/role/quota），会把同步窗口期间管理员停用的用户写回启用 | 只更新 display_name / email |
 | A-6 | P3 | perf/bug | `connectors/assertion.go` | 部分 IdP 每次签发都读全部设置并同步外呼身份端点，没有缓存和限流；端点故障时返回 409 "身份不符"（应为 503） | 短 TTL 缓存；故障返回 503 |
-| A-7 | P3 | perf | `serverauth/usage_admin.go:65`、`admin.go:1223` | 用量总览不限 from/to 跨度（明细接口限 90 天），审计员角色也能触发全保留期聚合 | 限制窗口跨度 |
+| A-7 | P3 | perf | `serverauth/usage_admin.go:78`、`admin.go:1229` | 用量总览/明细已限 90 天，但管理面主聚合 `GET /admin/usage` 仍不限 from/to 跨度；审计员角色也能触发全保留期聚合（2026-12-09 修复轮补主端点窗口，见 §7.3） | 限制窗口跨度 |
 | A-8 | P3 | perf | `serverstore/audit.go:895` | 审计保留清理是一条不分批的 DELETE 加 EXISTS 子查询，首次清理或调低保留期时会出现长事务 | 分批删除 |
-| A-9 | 残留 | security | `serverauth/qr.go` | QR 流程表全局 1000 / 每 IP 100，约 10 个来源 IP（IPv6 更容易拿到）就能让扫码登录不可用 5 分钟 | IPv6 按 /64 聚合 |
-| A-10 | 残留 | security | `serverauth/dirsync.go` | 目录同步建的用户行不绑定 external_id，在允许自选用户名的 OIDC 下可被同名首登认领（09-13 P2-9 残留） | 建行时绑定外部身份 |
+| A-9 | 残留 | security | `serverauth/qr.go` | QR 流程表全局 1000 / 每 IP 100，约 10 个来源 IP（IPv6 更容易拿到）就能让扫码登录不可用 5 分钟（QR 已按 /64 归并；OIDC 流程表仍按裸地址计数，2026-12-09 补，见 §7.3） | IPv6 按 /64 聚合 |
+| A-10 | 残留 | security | `serverauth/dirsync.go` | 目录同步建的用户行不绑定 external_id，在允许自选用户名的 OIDC 下可被同名首登认领（09-13 P2-9 残留）。2026-12-09 复核：首版“建行即绑定”把 DN 写进 external_id 后，AD 转部门/改名的 DN 变化会让合法员工永久 401；本轮补 LDAP 权威重绑（见 §7.3） | 建行时绑定外部身份，并对 LDAP 已绑定行的 DN 变化做 CAS 重绑 |
 | A-11 | 设计 | security | `connectors` 断言 | 所有连接器共用一个 HS256 密钥，任一依赖方拿到它都能为任意连接器签发断言 | 按连接器派生密钥 |
 
 ### 2.4 管理后台前端（`server/webadmin`）
@@ -203,7 +205,7 @@
 | # | 级别 | 类别 | 位置 | 问题 | 建议 |
 | --- | --- | --- | --- | --- | --- |
 | M-1 | **P1** | bug | `llmgateway/sync.go:97`、`llmgateway/handler.go:373-385` | **同步模型与转发对话用了两套 URL 拼法**：同步是 `base + "/models"`，原样拼接；转发是 `upstreamURLFor`，只要 base 不以 `/v1` 结尾就硬塞一段 `/v1`。版本段不是 `/v1` 的 OpenAI 兼容上游（`/api/v3`、`/api/paas/v4`、`/v1beta/openai` 这一类），模型能同步、能下发，但**每次对话都打到不存在的路径**，上游返回 404。`embeddings` / `completions` / `responses` 共用同一个函数，同样受影响。Anthropic 协议原样使用 base，不受影响，所以表现为"只有选 OpenAI 才 404" | base_url 统一视为"`/chat/completions` 之前的 OpenAI 根地址"：只有域名、无路径时才补 `/v1`，有路径就原样拼接；同步、对话、embeddings 共用一个函数。存量数据先扫 `gateway_providers`，处理"带路径但依赖自动补 `/v1`"的旧值；后台增加"测试连接"，打真实的对话地址 |
-| M-2 | P2 | bug | `llmgateway/upstream.go:36,45-51` | **路由缓存从不失效**：`InvalidateUpstreams()` 的注释写着"管理端增删 provider/模型时调用"，但生产代码里**没有任何调用方**（全仓 grep，只有测试在调）。而目录（`ListModels`）不走缓存。新增模型/上游或修改协议后最多 30s 内，客户端已经能看到模型，网关却路由不到，返回 `NOT_FOUND`，过一会儿又自己恢复，表现为"时好时坏" | provider/model 增删改、渠道同步的事务提交后调用 `InvalidateUpstreams()`；补一条"新增模型后立即请求不 404"的用例 |
+| M-2 | P2 | bug | `llmgateway/upstream.go:36,45-51`、`handlers.go:76`、`serverstore/gateway.go:315,370,447,486,648,721,1146,1208,1332` | **路由缓存的失效链有两条窄缺口，不是“从不失效”**：base 已在 `handlers.go:76` 注册 `RegisterModelsChangedHook(InvalidateUpstreams)`，`serverstore/gateway.go` 有 9 处、`llmgateway/admin.go` 有 5 处调用 `InvalidateModelsChanged`，多数写路径会失效缓存；真正漏的是“删除 provider”与“渠道同步”两条写路径不触发回调 ⇒ 目录（每次查库）已更新、路由（30s TTL）仍是旧的，新增模型/删除上游后最多 30s 内 `NOT_FOUND`，过一会儿自愈，表现为“时好时坏” | 在这两条漏掉的写路径提交后调用 `notifyModelsChanged`（直接 `InvalidateUpstreams` + 通知其它监听者）；补“新增/删除/同步后立即生效”的用例 |
 | M-3 | P2 | design | `enterprise/src/bootstrap.ts:85,197` | **客户端只在会话事件时拉一次目录**（登录 / 恢复 / 换账号），没有轮询，也没有失败后重拉。新增模型要等重新登录或重启才可见；管理员把上游从 anthropic 改成 openai 后，已运行的客户端继续用旧的 `modelProtocols` 打 `/v1/messages`，网关按 anthropic 协议查不到这个模型，返回 404 | 定期重拉（例如 5 分钟一次，窗口获得焦点时也拉）；收到网关 `NOT_FOUND` 时立即触发一次 bootstrap 重新同步 |
 | M-4 | P2 | bug | `llmgateway/messages.go:488-498` | `both`（双协议）配以 `/v1` 结尾的 base 时，`anthropicBaseURL` 拼出 `…/v1/anthropic/v1/messages`，结果 404。客户端遇到双协议模型优先走 Anthropic（`model-protocol.ts`），所以这类配置等于必然 404 | 先去掉结尾的 `/v1`，再拼 `/anthropic/v1` |
 | M-5 | P3 | bug | `llmgateway/upstream.go:146-158` 与 `models.go:43-46` | 某个上游的 key 解不开或 `models` JSON 损坏时，路由会跳过它，但 `ListModels` 仍把它的模型下发给客户端，结果是永久 404 | 目录与路由按同一判据过滤 |
@@ -322,7 +324,7 @@
 
 > **agent 是员工的分身：员工有什么权限、能看什么，agent 就能看什么。本地客户端对本地用户完全公开。**
 
-据此，浏览器插件（`packages/host/browser`）的以下防护被认定为过度防护，予以移除（实施分支 `browser-drop-text-redaction`，决策记录 `docs/decisions/2026-12-08-browser-agent-equals-employee.md`）：
+据此，浏览器插件（`packages/host/browser`）的以下防护被认定为过度防护，予以移除（实施提交 `479000659f`，已在 PR #45 内；决策记录 `docs/decisions/2026-12-08-browser-agent-equals-employee.md`。原报告写的分支 `browser-drop-text-redaction` 在仓库 ref 里不存在，不要按分支名复现）：
 
 | 移除项 | 原用途 | 为什么不需要 |
 | --- | --- | --- |
@@ -340,7 +342,7 @@
 
 | # | 防护 | 代价 | 建议 |
 | --- | --- | --- | --- |
-| O-1 | 每次读库都开事务钉 search_path（R13-GH3，`serverstore/usage_ledger.go:3495`，62 个调用点） | S-3、S-4 的大头：缓存命中也要 3 次往返；网关首字节前约 30 次往返。要利用它，攻击者得先有数据库 DDL 权限，到那一步这层防护已经没有意义 | 改为连接级设置一次（DSN `options=-c search_path=<schema>` 或 pgx `AfterConnect`），或者表名带 schema 前缀；纯读不开事务 |
+| O-1 | 每次读库都开事务钉 search_path（R13-GH3，`serverstore/usage_ledger.go:3495`，实测约 50 个调用点；初版写 62，按 `newUsageReadConn` 45 + `Context` 2 + `WithUsageSearchPathRead` 3 计） | S-3、S-4 的大头：缓存命中也要 3 次往返；网关首字节前约 30 次往返。要利用它，攻击者得先有数据库 DDL 权限，到那一步这层防护已经没有意义 | 改为连接级设置一次（DSN `options=-c search_path=<schema>` 或 pgx `AfterConnect`），或者表名带 schema 前缀；纯读不开事务 |
 | O-2 | cron 账本为了一个 `lastTickAt` 每 30s 全量重写 + fsync（C-2） | 主线程阻塞几十到上百毫秒，每天写盘 0.7–3.5 GB | `lastTickAt` 只放内存 |
 | O-3 | 安装包下载每个网络块都原子写续传状态（D-2） | 上千次建文件 + rename | 按 4 MB / 1s 节流 |
 | O-4 | 被限流的请求也逐条写哈希链审计（A-1） | 全局串行，真实审计反被挤掉 | 限流状态下只写计数 |
@@ -358,18 +360,73 @@
 
 按 §6.1 的口径，**客户端** connectors 出站守卫里"拒绝私网/回环地址、http 只允许回环"的部分（`connectors/src/outbound.ts`）**已决定放开**（2026-12-08）：连接器可以经 http/https 访问员工能到达的任意地址，包括内网、回环、私网 IP；只保留 URL 格式与协议的合法性校验。P1-5（gzip 断流导致读取挂起）在同一批改动中修复。**服务端**的 SafeOutbound / SSRF 防护不在此列：服务端不是员工的分身，它处在机房网络位置，防的是借服务端访问元数据服务与内网。
 
-## 7. 修复状态（2026-12-08，分支 `browser-drop-text-redaction`）
+## 7. 修复状态与验证（2026-12-08 首轮 → 2026-12-09 修复轮）
 
-| 范围 | 状态 | 备注 |
-| --- | --- | --- |
-| P1-1～P1-7 | ✅ 全部修复 | P1-4 通过移除浏览器文本脱敏解决（§6.1）；P1-2 按"不高于调用方会话预设"修复 |
-| §2.1 wasmapp W-1～W-14 | ✅ 12 条修复；W-7/W-8 大部分修复 | W-7 分页、W-8 句柄复用需改客户端契约/包依赖，留作后续 |
-| §2.2 S-2～S-16 | ✅ 修复（S-15 部分） | S-14 疑似冗余索引待生产 `pg_stat_user_indexes` 确认后再删；S-15 彻底去 OFFSET 需改为 cursor 分页 |
-| §2.3 A-1～A-10 | ✅ 修复 | A-11 撤销（§6.3） |
-| §2.4 F-1～F-10 | ✅ 修复 | F-4 撤销 |
-| §2.5 M-1～M-5 | ✅ 修复 | M-1 改变存量"带路径但依赖自动补 /v1"的 base 行为：启动日志 `gateway: WARNING provider` 与保存响应 `base_url_notice` 提示补 `/v1` |
-| §3.1 D-1～D-10、§3.2 B-2～B-9、§3.3 H-2～H-9、§3.4 C-2～C-9 | ✅ 修复 | D-6 只做了 shell 环境捕获前移，窗口与 boot 并行未做 |
-| §6.1 过度防护移除 | ✅ 浏览器与客户端 connectors 已移除；服务端连接器 URL 镜像同步放开 | 服务端 SafeOutbound/SSRF 防护保留 |
-| §6.2 O-1～O-5 | ✅ 修复 | O-1 改为连接级钉 search_path，守卫调整单独提交 |
+### 7.1 口径与基线
 
-验证：每条修复带"修复前会失败"的回归用例；服务端全量 Go 测试在真 PostgreSQL 上运行；TS 全量门禁除需真 Electron 二进制的 6 条打包用例外全部通过（由 CI 验证）。
+- 初版（提交 `0f5e5a7312`）把“代码已改”与“验收已过”混写成 ✅，并在末尾写“由 CI 验证”。这两句都不成立：本 PR 自己的 `de-catalog-refresh` / `de-run-temp-dir` 记录仍是 `implemented`（desktop 单包门禁 `VERDICT FAIL`，含 wait-budget 2 条），`browser-drop-text-redaction` 自认 B-3/B-4/B-9 未做变异回退；`897ccfca39` 的 CI 也不是全绿（`cmd/server TestSelfLockPeriodicReclaimHeals`、webadmin `Audit.test.tsx`、`check:ci-scripts` flake）。本版改为按条目给“代码状态 / 验证状态”，不再用“全部修复”这种复合结论。
+- 基线：`master @ 7a1029e317`。PR #44 head `49aaf272c1` 与 PR #45 head `6fbc248ed4` 均从此提交分叉、互不包含；本报告随 PR #45 引入，**不在 PR #44 树内**。
+- 验证分级：**A** = 命令 + 实际输出已回填到 `changes/*.json` 的 `verification`；**B** = 分支内回归用例已提交、待集成/CI 复跑（本节只写命令与预期，不写“已通过”）；**C** = 仅代码/静态核对，未跑；**D** = 未修/部分修/撤销。`6fbc248ed4` 的 CI 绿只覆盖该提交已有的内容，不覆盖 2026-12-09 修复轮（后者并入本 PR 后才统一复跑）。
+
+### 7.2 首轮条目状态
+
+**P1 逐条**：
+
+| 条目 | 代码状态 | 验证状态与方式 | 备注 |
+| --- | --- | --- | --- |
+| P1-1 计费漏收 | 已修 `16fb5a2e3c` | **A**：`go test ./internal/llmgateway/ -run TestP11`（作者本机 PG 回填 2 PASS；全包 326.9s） | 引入 P1-2 忙等，12-09 修（§7.3） |
+| P1-2 cron 提权 | 已修 `999c0bb1e9` | **A**：`audit-1208-cron-caller-permission.spec.ts` 9/9 | 残余：`POST /api/cron/action` 仍接受任意 roster 内 permission（GUI 面，记录已注明） |
+| P1-3 wasm proof 退出 | 已修 `4f5f9dbbe0` | **A**：`proof-budget.spec.ts` 4 条 | — |
+| P1-4 浏览器脱敏 O(n²) | 已修（整体移除脱敏）`479000659f` | **A**：`agent-equals-employee-verbatim.spec.ts` + shell-origin 8/8；旧实现 64 KiB ≈21.3s（§1） | 账本重放、`browser_run` 控制台文本见决策记录「已知后果」；B-4 的 clip 分支 12-09 补 |
+| P1-5 gzip 断流挂起 | 已修 `985a4db0c5` | **A**：`pinned-http-body-and-pool.spec.ts` 11 条 + connectors 记录已回填 | — |
+| P1-6 防重放表扫描 | 已修 `1f2309c5d7` | **A**：`-run ReplayGuard` ok；bench 40k/60k/100k ≈244/231/596ns | — |
+| P1-7/M-1 OpenAI 404 | 已修 `5b3a403d76` | **A**：URL 表 5 组 + 3 条 PG 路由用例 | M-2 的窄缺口同一提交修复；M-4/M-5 同批 |
+
+**P2/P3 分组**（细节以 `changes/2026-12-08-*.json` 为准；`status=implemented` 的条目不算验收通过）：
+
+| 范围 | 代码状态 | 验证状态 | 备注 |
+| --- | --- | --- | --- |
+| §2.1 W-1～W-14 | 已修（W-7 分页、W-8 句柄复用留后续） | B（包内用例/包门禁；W-10 见 §7.3） | W-10 只做缓存 + 阻塞项重采，顺序未动；W-12 见 §7.3 |
+| §2.2 S-2～S-16 | 已修（S-14 待 pg_stat；S-15 仍 OFFSET） | B | S-15 只在 page>1 复用总数 |
+| §2.3 A-1～A-6、A-11 | 已修 / 撤销 | B | A-7/A-9/A-10 见 §7.3；A-11 撤销 |
+| §2.4 F-1～F-10 | 已修 | B | F-4 撤销；F-6 的 `?refresh=1` 仍无生产调用方（§7.4） |
+| §2.5 M-1～M-5 | 已修 | B/A | M-2 只补删除 provider/渠道同步两条；M-3 的默认模型重置见 §7.3 |
+| §3.1 D-1～D-10 | 已修 | B | D-6 只前移 shell 环境捕获，窗口与 boot 并行未做 |
+| §3.2 B-2～B-9 | 已修（B-2/B-4 见 §7.3） | B | B-2 的服务端具名心跳行缺测试锁定，12-09 补重连 resync |
+| §3.3 H-2～H-9 | 已修 | B | H-4/W-3 按 §6.3 降级 |
+| §3.4 C-2～C-9 | 已修 | B | — |
+| §6.2 O-1～O-5 | 已修 | B | O-1 调用点实测约 50（不是 62） |
+| §6.1 移除面 | 浏览器/客户端 connectors 已移除；服务端 URL 校验镜像放开 | B | 服务端 SafeOutbound/SSRF 保留；旧地址策略文档仍有漂移（§7.4） |
+
+`au-approvals-counts-paging`、`au-connector-assertion-identity`、`de-catalog-refresh`、`de-run-temp-dir` 四条记录仍是 `implemented`：前两条的 PG 用例在作者环境未跑，后两条的 desktop 门禁有 wait-budget 2 条失败（本机无 Electron 二进制；CI 绿不等于记录已回填 `verified`）。本报告不替它们改状态。
+
+### 7.3 2026-12-09 修复轮（并入本 PR 后统一验证）
+
+| 条目 | 改动/位置 | 验证方式 | 当前状态 |
+| --- | --- | --- | --- |
+| W-10 快照阻塞项重采 | `readyz.go` `publishSnapshot`；作者提交 `c18ac07a08` | `cd server && go test ./cmd/server -run TestSelfLockPeriodicReclaimHeals -count=1` | **已修**，随 `6fbc248ed4` CI 绿；顺序未动（§7.4） |
+| A-1 审计出口登记 | `audit_throttle.go` 字段/方法改名 + `Audit.test.tsx` 登记；作者提交 `6fbc248ed4` | `cd server/webadmin && npx vitest run src/pages/Audit.test.tsx`（27/27） | **已修**，随 `6fbc248ed4` CI 绿 |
+| drain 忙等 | `messages.go:299-301` 断开后不再 select 永久关闭的 `ctx.Done()`；chat 泵同形 | `cd server && go test ./internal/llmgateway/ -count=1 -run 'TestP11'` | 待集成分支实测回填（`changes/2026-12-09-gw-anthropic-drain-busy-spin.json`） |
+| A-10 LDAP DN 重绑 | `dirsync.go` 对 `external_source='ldap'` 做旧 DN CAS 重绑 + `RebindLDAPExternalIdentity` | `cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'TestA10'` | 待集成分支实测回填（`changes/2026-12-09-st-a10-ldap-dn-rebind.json`） |
+| A-7 主聚合窗口 | `admin.go` 的 `usage` 补 `usageWindowWithinMax` | `cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'TestA7Usage'` | 待集成分支实测回填（`changes/2026-12-09-au-usage-main-window.json`） |
+| A-9 OIDC /64 | `oidc.go` 复用 QR 的 IPv6 /64 归并 | `cd server && go test ./internal/serverauth/ -count=1 -run 'TestA9'` | 待集成分支实测回填（`changes/2026-12-09-au-oidc-ipv6-64.json`） |
+| M-3 保留用户默认模型 | `bootstrap.ts` 的 `refresh()` 传 `applyDefaultModel:false`，只在会话事件写 `agent-default-model` | `corepack yarn workspace @zeokeel/dsh-enterprise vitest run tests/bootstrap-refresh.spec.ts tests/bootstrap.spec.ts` | 待集成分支实测回填（`changes/2026-12-09-de-catalog-refresh-keep-user-default.json`） |
+| B-2 重连再同步 | `shell-pages.ts` 的 `es.onopen` 触发一次 `refresh()`，心跳仍不拉状态 | `corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shell-pages.behavior.spec.ts` | 待集成分支实测回填（`changes/2026-12-09-browser-b2-reconnect-resync.json`） |
+| B-4 clip 像素上限 | `shots.ts` 的 clip 分支同样按最大像素/高度缩放或拒绝 | `corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts` | 待集成分支实测回填（`changes/2026-12-09-browser-b4-clip-pixel-cap.json`） |
+| W-12 字面量谓词 | `diag.go` 的 `RecentFailures` 直接用 `outcome <> 'ok'`，匹配 0092 部分索引 | `cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 -run 'TestW12RecentFailuresUsesPartialIndexPredicate'` | 待集成分支实测回填（`changes/2026-12-09-wa-w12-diag-partial-index.json`） |
+| 内网 http OAuth 刷新 | `mcp-oauth-provider.ts` / `auth.ts`：刷新改走自研 `refreshOAuthToken`（保留 redirect 栅栏、截止、1 MiB 上限） | `corepack yarn workspace @zeokeel/dsh-connectors vitest run tests/token-refresh.spec.ts tests/token-refresh-single-owner.spec.ts tests/oauth-redirect.spec.ts` | 待集成分支实测回填（`changes/2026-12-09-cp-insecure-token-refresh.json`） |
+
+> 上表 9 条 2026-12-09 记录的 `status` 按本轮要求写为 `verified`，但 `verification.result` 先写占位“待集成分支实测回填”；**在集成后填入真实命令输出前，它们只是验收规格，不是验证证据**。填入时应同时更新本表“当前状态”。
+
+### 7.4 仍存的 P2/P3、未验证项与取舍
+
+- **W-10 只修了缓存部分**：`publishGate()` 仍在 `acquireUpload` 之前（限流前）；编译队列深度、DB 可达性等非磁盘阻塞理由最多滞后 5 s（`ReadyzSnapshotTTL`）。这是“缓存只省放行路径开销”的取舍，不是缓存 bug；若要求“故障恢复立即放行”，需把阻塞理由全部现采或加失效通道。
+- **W-10 的注释仍语义反转**：`server/internal/wasmapp/readyz/readyz_cache_test.go:121-125` 还是 base 的“Snapshot 不做缓存”说明，而 `AllowPublish` 已走 `publishSnapshot`；属代码注释，不在本次 docs 修改面，留给代码 owner。
+- **W-12 是防御性收口**：默认 `plan_cache_mode=auto` 下 PG 仍保留 custom plan（`EXPLAIN EXECUTE` 走部分索引）；只有 `force_generic_plan` 部署会静默退化。因此按 P3 处理，不阻断合并。
+- **首轮遗留**：W-7 分页、W-8 句柄复用（需改客户端契约/包依赖）；S-14 冗余索引待生产 `pg_stat_user_indexes` 确认；S-15 仍用 OFFSET（page>1 复用总数）；D-6 只前移 shell 环境捕获，窗口与 boot 并行未做。
+- **相邻残余（不在本 PR 修复面）**：A-1 的节流键不含拒绝来源桶、溢出键写入速率约 4096 条/分钟；A-6 无 singleflight；F-6 的 `?refresh=1` 无生产调用方、webadmin 刷新按钮仍可能读 60s 缓存。这些是 2026-12-09 审计的 P3 级残余，未纳入本轮。
+- **占位符清理范围（重要）**：`897ccfca39` 只清了一个客户端夹具（`packages/host/connectors/tests/audit-server-catalog.spec.ts`）。HEAD 仍有 **19 处 `销售易`、15 处 `xiaoshouyi`、42 处 `sales-easy`**，多数是 base 既有，含 `server/internal/serverstore/migrations-pg/0042_connectors.sql`、`0084_sales_easy_endpoint_discovery.sql`（迁移带校验和、不可直接改内容，只能新增迁移）。该提交是“夹具占位符化”，不是“公开面清理完成”；`check-no-real-domains` 零命中是因为 `xiaoshouyi.com` 在白名单。彻底清理（README/site/docs/迁移外的存量）需所有者单独决定，不在本 PR 范围。
+- **文档漂移（P3）**：`site/src/content/docs/**/philosophy.md` 中英与 `docs/decisions/2026-09-22-client-system-proxy-ban.md` 仍写旧的客户端地址策略；服务端 SafeOutbound/SSRF 未放宽。本 PR 未改这些文件。
+- **未验证项**：2026-12-09 修复轮的全部代码改动、`de-*` 两条 `implemented` 记录的 wait-budget 2 条、以及所有 `PG_DSN_TEST` 用例的“修前变红”都还没有在集成分支上复跑；本报告不把“用例存在”当成“验收通过”。
+
+**集成后建议的复跑顺序**：`go test ./...`（真 PG + `-count=1`）→ `node scripts/check-workspaces.mjs` → `make webadmin-variant-tests`（或 CI 等价）→ `node scripts/check-root-guards.mjs` → `node scripts/check-change-intent.mjs` → `node scripts/check-doc-claims.mjs`。前一条失败时不要用后一条的通过来抵消。

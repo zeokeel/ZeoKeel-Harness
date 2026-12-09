@@ -2,8 +2,8 @@
   "id": "2026-12-08-macos-preflight-dispatch",
   "status": "implemented",
   "intent": {
-    "zh": "三个 desktop job 收紧成只在 tag 上跑之后，macOS 的原地更新判据（真 /bin/sh + ditto + codesign）在 PR 上不再执行；用户要求「发版前可以手动校验一次，但不用每次 PR 都触发」。新增 macos-preflight job（workflow_dispatch 触发），跑与发版同一条判据加一次未签名打包，让「打不了包 / 帮手在真 mac 上坏了」在发版前暴露。",
-    "en": "After narrowing the three desktop jobs to tag-only runs, the macOS in-place update judge (real /bin/sh + ditto + codesign) no longer runs on PRs. The maintainer asked for a manual pre-release check without triggering on every PR. This adds a macos-preflight job (workflow_dispatch) that runs the same judge plus an unsigned packaging pass, so packaging breakage surfaces before a release."
+    "zh": "三个 desktop job 收紧成只在 tag 上跑之后，macOS 的原地更新判据（真 /bin/sh + ditto + codesign）在 PR 上不再执行；用户要求「发版前可以手动校验一次，但不用每次 PR 都触发」。新增 macos-preflight job（workflow_dispatch 触发），跑与发版同一条判据加一次未签名打包，让「打不了包 / 帮手在真 mac 上坏了」在发版前暴露。 触发面在 2026-12-09 收紧（2026-12-08 审计 P2-1）：dispatch 只运行 changes / gate-guards / gate / macos-preflight；server / webadmin-variants / 三条 desktop / release 的 job 级 `if:` 都排除 `workflow_dispatch` ⇒ 在 tag ref 上手动触发也不会重跑打包或重发布。",
+    "en": "After narrowing the three desktop jobs to tag-only runs, the macOS in-place update judge (real /bin/sh + ditto + codesign) no longer runs on PRs. The maintainer asked for a manual pre-release check without triggering on every PR. This adds a macos-preflight job (workflow_dispatch) that runs the same judge plus an unsigned packaging pass, so packaging breakage surfaces before a release. The trigger surface was tightened on 2026-12-09 (2026-12-08 audit P2-1): a dispatch run now only executes changes / gate-guards / gate / macos-preflight; server / webadmin-variants / the three desktop jobs / release all exclude workflow_dispatch in their job-level `if:`, so a manual run on a tag ref cannot re-package or re-publish."
   },
   "modules": [
     ".github/workflows/ci.yml",
@@ -21,12 +21,12 @@
       "command": "node scripts/check-root-guards.mjs"
     },
     {
-      "criterion": "手动触发（`gh workflow run ci.yml`，分支为 master）：只有 `macOS preflight (manual, unsigned)` 这个 job 真的执行，desktop-linux / desktop-windows / desktop-macos / release 全为 skipped；该 job 内 `macOS in-place update helper` 步骤打印 `macOS in-place update judge: PASS — numPendingTests=0 numTodoTests=0`，且 artifact `macos-preflight-smoke` 里有一个 .dmg。",
+      "criterion": "手动触发（`gh workflow run ci.yml`，分支为 master）：只运行 changes / gate-guards / gate / `macOS preflight (manual, unsigned)`（gate 是 preflight 的 workspace-build 来源）；server / webadmin-variants / desktop-linux / desktop-windows / desktop-macos / release / pr-summary 全为 skipped。该 job 内 `macOS in-place update helper` 步骤打印 `macOS in-place update judge: PASS — numPendingTests=0 numTodoTests=0`，且 artifact `macos-preflight-smoke` 里有一个 .dmg。在 **tag ref** 上手动触发（`--ref vX.Y.Z`）同样只跑上述四个 job，release 不执行。",
       "evidence": "manual",
-      "command": "gh workflow run ci.yml --ref master && gh run list --workflow=ci.yml --limit 1 && gh run view <run id> --json jobs"
+      "command": "gh workflow run ci.yml --ref master && gh run view <run id> --json jobs"
     }
   ],
-  "risk": "新增 job 会多占一个 mac runner，但只在手动触发时（人工可控）。若有人把 macos-preflight 的 `if:` 改成无条件运行，每次 PR 都会重新占用 mac runner —— 这正是本次改动要消除的问题，已由 REGISTERED_JOBS 的逐字登记挡住。artifact 名刻意不以 `desktop-` 开头：若被改成 `desktop-*`，未签名冒烟包会混进 `release` job 的 `pattern: desktop-*` 下载面，即交付事故。",
+  "risk": "新增 job 会多占一个 mac runner，但只在手动触发时（人工可控）。若有人把 macos-preflight 的 `if:` 改成无条件运行，每次 PR 都会重新占用 mac runner —— 这正是本次改动要消除的问题，已由 REGISTERED_JOBS 的逐字登记挡住。artifact 名刻意不以 `desktop-` 开头：若被改成 `desktop-*`，未签名冒烟包会混进 `release` job 的 `pattern: desktop-*` 下载面，即交付事故。 dispatch 触发面由 server / webadmin-variants / desktop-* / release 的 `github.event_name != 'workflow_dispatch'` 合取项守住：check-workflows 的 REGISTERED_JOBS 逐字登记，verify-ci-scripts 另钉住 release job 的 if 必须带 dispatch 排除（去掉即红）。",
   "rollback": "`git revert` 本次提交即可：删除 macos-preflight job 与 workflow_dispatch 触发键、回滚 check-workflows.mjs 的四张登记表。无数据/迁移影响。",
   "verification": []
 }

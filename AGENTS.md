@@ -231,6 +231,8 @@ community/fabric        ← 文档脚手架，不得声明可加载入口
   用 `workflow_dispatch` 手动触发 **`macos-preflight`** job（与 `desktop-macos` 同 spec、同组级判据，
   另打一个未签名 DMG；不需要 Apple 凭据）。它产出的 artifact 名 `macos-preflight-smoke` **刻意不以
   `desktop-` 开头**（否则会混进 `release` 的 `pattern: desktop-*`）。
+  手动触发**只跑预检依赖链**（`changes` / `gate-guards` / `gate` + `macos-preflight`）：
+  `server` / `webadmin-variants` / 三平台打包 / `release` 全部跳过，在 **tag ref** 上手动触发也不会重发布。
 - **分支保护需同步**：`Desktop (Linux)` / `Desktop (Windows installer)` / `Desktop (macOS)` 在 PR 上
   恒为 `skipped`（GitHub 按通过计），**应从必需检查中移除**，只保留
   `Gate (tests + workspace build)` / `Go server`；否则会长期误导评审人。

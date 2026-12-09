@@ -1218,7 +1218,7 @@ jobs:
           # `--allow-db-skip` **只在 PR 上传**（2026-12-08）：PR 的 Go tests 走无 PG 模式，
           # DB 用例按设计被 `requireTestPG` 跳过。带上这个开关时，仅"原因确实是
           # `postgres unavailable`"的 skip 才算合法；`requiresDB` 标记的两条关键用例
-          # 记为"本次未判定"（master push / tag 上照样强制 pass）。
+          # 记为"本次未判定"（master push 上照样强制 pass；tag 上 Go 测试整体不跑）。
           # 非 PR（有 PG）**不带**这个开关 ⇒ 判据与改动前逐字相同。
           DB_SKIP_FLAG=""
           if [ "${{ github.event_name }}" = "pull_request" ]; then DB_SKIP_FLAG="--allow-db-skip"; fi

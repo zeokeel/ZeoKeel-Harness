@@ -18,9 +18,9 @@
       "command": "gh run view <PR run id> --log | grep -E 'Start PostgreSQL|go test 报告检查通过|未判定（缺 PG）'"
     },
     {
-      "criterion": "master push / tag run 上 `Start PostgreSQL` 真跑，`check-go-test-json` **不带** `--allow-db-skip`（判据与改动前逐字相同），且三条关键用例全部真 pass。",
+      "criterion": "master push run 上 `Start PostgreSQL` 真跑，`check-go-test-json` **不带** `--allow-db-skip`（判据与改动前逐字相同），且三条关键用例全部真 pass。tag 上 `Go tests` 步按既有约定整体跳过（`if: github.ref_type != 'tag'`，tag 只编译+打包+发布），不在本验收的判定面内。",
       "evidence": "manual",
-      "command": "gh run view <master run id> --log | grep -E 'postgres ready|关键用例全部 pass'"
+      "command": "gh run view <master push run id> --log | grep -E 'postgres ready|关键用例全部 pass'"
     },
     {
       "criterion": "无 PG 时全仓 `go test ./... -count=1 -p 4` EXIT=0（1676 pass / 1784 skip / 0 fail）；`TestR15SG01DefaultModelClearedByEveryPrunePath` 改为整体 skip 而不是报「夹具失效：只收集到 0/4 条路径」。",

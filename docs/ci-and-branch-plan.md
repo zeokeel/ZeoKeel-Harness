@@ -48,7 +48,7 @@ master（唯一常绿主干，合并即发布候选）
 
 ### 1.3 建议的保护规则（当前未开启，事实见附录 A）
 
-- `master` 开启 Branch Protection：**要求 PR** + 必填检查 `Gate (tests + workspace build)` / `Go server`。**三个 `Desktop (…)` 已从必需检查中移除**（2026-12-08 起它们只在 tag 上跑，PR 上恒为 skipped —— GitHub 虽按通过计，但留着会长期误导评审人）；拒绝直推；
+- `master` 开启 Branch Protection：**要求 PR** + 必填检查 `Gate (tests + workspace build)` / `Go server`。**三个 `Desktop (…)` 应从必需检查中移除**（2026-12-08 起它们只在 tag 上跑，PR 上恒为 skipped —— GitHub 虽按通过计，但留着会长期误导评审人）；这是仓库设置变更，PR 内只能记录，需仓库管理员在 GitHub 侧执行；拒绝直推；
 - tag 推送到 `v*` 直接发布（不需要 PR），由 `release` job 校验版本一致性兜底；
 - fork PR 的门禁照常跑；仅 PR 评论（`pr-summary`）与发布类 secret 不提供。
 
@@ -194,11 +194,11 @@ master（唯一常绿主干，合并即发布候选）
 |---|---|
 | CI 结构 | ✅ 已实施（gate/server/三平台/release/pr-summary） |
 | 重复编译 | ✅ R1-R6 已消除（打包脚本 `--no-prebuild`/`--no-gates`） |
-| 每提交产物 | ✅ 每次 push/PR 四类产物 + PR 评论 |
+| 每提交产物 | ⛔ **已作废（2026-12-08）**：PR / 分支只产 `zeokeel-server-linux-amd64`，三平台安装包只在 tag 上打包；见 [2026-12-08 决策](decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md) |
 | E2E 进 CI | ✅ linux job 接入 |
 | server 门禁补齐 | ✅ gofmt + webadmin 109 测试 |
 | 预发发布链路 | ✅ beta/rc = 打 tag + Pre-release（Release 页面可见、资产可下载）+ 客户端升级源排除；release job 幂等（已存在则更新，2026-09-06 修复） |
-| mac 预发签名 | ✅ 预发 = Developer ID 签名（不公证，`--sign-only` + `dist:mac:dmg`）；正式 = 签名+公证（**含品牌渠道**，2026-09-11 修复）；PR/分支 = 未签名冒烟 |
+| mac 预发签名 | ✅ 预发 = Developer ID 签名（不公证，`--sign-only` + `dist:mac:dmg`）；正式 = 签名+公证（**含品牌渠道**，2026-09-11 修复）；PR/分支 = **不打包**（2026-12-08 起）；发版前手工预检 = `macos-preflight` 的未签名冒烟 |
 | Workflow 命名规范 | ✅ 已实施（§2.8）：CI / Publish server image / Ops · GHCR cleanup / Ops · Notary probe / CodeQL（2026-09-22 起为仓库文件 `codeql.yml`） |
 | master 分支保护 | ✅ 已开启（2026-10-04 实时采样：必需检查 5 条 = Gate / Go server / Desktop×3，`strict` 与 `enforce_admins` 均为真；**不含** CodeQL 的 `Analyze (…)`） |
 | 常用 tag 规范 | ✅ 已有（`vX.Y.Z` 正式 / `-rc`/`-beta` 预发），`version.mjs` 强校验 |

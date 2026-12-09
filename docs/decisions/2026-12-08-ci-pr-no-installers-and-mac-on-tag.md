@@ -65,7 +65,11 @@ PR 上 desktop-* 恒为 `skipped`，那是**正常态**。若把它们留在 `no
 
 **能在 ubuntu 上做的，绝不占用 Windows / macOS runner。** 判定口径：
 
-- 纯 git / 网络 / 文本处理（如 `Fetch channel packages`、AWS CLI、R2 中转）⇒ 必须搬回 ubuntu；
+- 纯 git / 网络 / 文本处理（如 `AWS CLI`、R2 中转）⇒ 必须搬回 ubuntu；
+- **例外（已评估，结论是不搬）**：渠道仓的 `Fetch channel packages` / `channels.list` 不搬 ——
+  它们要跨 OS 传给三个打包 job，唯一通道是 artifact，而 artifact 对任何登录账号可下载，
+  渠道目录名与 `channel.json` 的产品名/appId 属于客户身份。评估全文见 `ci.yml` 的
+  「平台分工评估(2026-12-08)：渠道包**不**搬回 ubuntu」注释；其余纯 git/网络步骤照本条原则搬。
 - 真机工具链（`ditto` / `codesign` / `notarytool` / NSIS / 静默安装）⇒ 才允许留在对应平台；
 - 每条被搬走的步骤都要在对应的 `changes/` 记录里写明「它为什么不需要在 win/mac 上跑」，
   否则下一次有人会把它搬回去。

@@ -22,17 +22,32 @@
 
 ## 决策
 
-**PG 只在 master push / tag 上起；PR 走无 PG 模式。**
+**PG 容器只在非 PR 触发面上起（master push；tag 上容器仍会起，但 Go 测试整体不跑）；PR 走无 PG 模式。**
+
+`PG_DSN_TEST` **不在 job 级 `env:` 里给**（2026-12-08 实测踩过：GitHub 表达式里 `''` 是
+**falsy**，`cond && '' || dsn` 永远得到 `dsn` ⇒ PR 上照样把 DSN 设进环境，`cmd/server` 的
+`requireRealDB` 判"显式配了真库却连不上" ⇒ 27 个用例红）。最终形态是**步骤内 shell 条件导出**：
 
 ```yaml
-env:
-  PG_DSN_TEST: ${{ github.event_name == 'pull_request' && '' || 'postgres://…' }}
 steps:
   - name: Start PostgreSQL
     if: github.event_name != 'pull_request'
+  - name: Go tests (repo-wide) + WASM case-level report
+    if: github.ref_type != 'tag'          # tag 只编译+打包+发布（既有约定）
+    run: |
+      set -euo pipefail
+      if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+        export PG_DSN_TEST="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
+      fi
+      go test -tags=skills,apps,connectors ./... -count=1 -p 4 -timeout 25m -json > go-test.json
+      DB_SKIP_FLAG=""
+      if [ "${{ github.event_name }}" = "pull_request" ]; then DB_SKIP_FLAG="--allow-db-skip"; fi
+      node ../scripts/wasm/check-go-test-json.mjs go-test.json $DB_SKIP_FLAG ...
 ```
 
-`PG_DSN_TEST` 为空时，`requireTestPG` 把 DB 用例标记为 skip（既有行为，未改）。
+`PG_DSN_TEST` **不存在**时，`requireTestPG` 把 DB 用例标记为 skip（既有行为，未改）。
+两条承重条件由 `check-workflows.mjs` 的 `[SK-12]` 逐字看守（`--allow-db-skip` 只能由
+`event_name == 'pull_request'` 给出、`PG_DSN_TEST` 只能在 `!= 'pull_request'` 分支导出）。
 
 ## 为什么不"重写所有测试成纯函数"
 
@@ -57,8 +72,8 @@ steps:
 | 条件 | 结果 |
 | --- | --- |
 | 不传 `--allow-db-skip` | **与改动前逐字相同**（零 skip；528 个 DB skip 仍判红） |
-| 传了，且 skip 原因是 `postgres unavailable` | 记为合法 DB skip |
-| 传了，但 skip 原因是别的（静默 `t.Skip()` 等） | 仍判红 |
+| 传了，且 skip 原因是 `requireTestPG` 的固定前缀 `DB test skipped: postgres unavailable at …` | 记为合法 DB skip（**不是**"文本里含该词"就算 —— 自由文本豁免已被 2026-12-08 审计判为可绕过） |
+| 传了，但 skip 原因不是该固定前缀（静默 `t.Skip()`、伪造文案等） | 仍判红 |
 | 传了，但报告里**一个 pass 的包都没有** | 判红（"PG 挂了却当成没事"的真实形态） |
 | 传了，但 DB-skip 的包数 > 有 pass 的包数 | 判红（形态可疑） |
 
@@ -66,13 +81,13 @@ steps:
 
 `--require` 钉了 3 条契约用例，其中 **2 条依赖 DB**：
 
-| 用例 | requiresDB | PR 上 | master/tag 上 |
+| 用例 | requiresDB | PR 上 | master push 上（tag 上 Go 测试整体不跑） |
 | --- | --- | --- | --- |
 | `TestCheckClientOrigin`（纯函数） | ❌ | **必须真 pass** | 必须真 pass |
 | `TestClientRequest_LoginRequiredWithoutIdentityIs401` | ✅ | 记"本次未判定（缺 PG）" | **强制 pass** |
 | `TestClientFrameUser_ProjectsUserRowAndPublisherFlag` | ✅ | 记"本次未判定（缺 PG）" | **强制 pass** |
 
-"未判定"既不算通过也不算失败，且日志明写"master push / tag 上会强制"。
+"未判定"既不算通过也不算失败，且日志明写"master push 上会强制（tag 上 Go 测试整体不跑）"。
 改名、别包 pass、真失败仍然各报各的（变异测试已验证：把 `TestCheckClientOrigin` 改名 ⇒ exit 1）。
 
 ## 顺带修掉的一个假失败
@@ -90,9 +105,10 @@ steps:
 | 指标 | 改动前 | 改动后 |
 | --- | --- | --- |
 | PR 上 `Go server` | 10m11s | **≈ 2m40s** |
-| PR 上 SQL 判据 | 全跑 | 延后到 master/tag |
+| PR 上 SQL 判据 | 全跑 | 延后到 master push（tag 只编译+打包+发布，不跑 Go 测试） |
 | PR 上 `go test` 用例数 | 3460 | 1676 |
-| master/tag | 全量 | **全量不变** |
+| master push | 全量 | **全量不变** |
+| tag | 只编译+打包+发布（既有 tag 约定：该提交已在 PR/master push 跑过） | **不变**（Go 测试本来就不跑） |
 
 ## 回滚
 

@@ -13,7 +13,7 @@
     {
       "criterion": "RecentFailures 的 SQL 直接写字面量 'ok'（不再把 outcome 作为绑定参数），结果集/排序/limit 与修前逐行一致；PG18 上 EXPLAIN (GENERIC_PLAN) 选择 idx_wasm_call_events_app_failed，EXPLAIN EXECUTE 仍走该索引。",
       "evidence": "test",
-      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 -run 'TestW12RecentFailuresUsesPartialIndexPredicate' -v"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 -run 'TestRecentFailuresQuery'"
     },
     {
       "criterion": "diag 包既有用例与迁移区间判据不回退（0092 文件不变）。",
@@ -25,12 +25,12 @@
   "rollback": "git revert diag.go 的查询改动；无数据库迁移。",
   "verification": [
     {
-      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 -run 'TestW12RecentFailuresUsesPartialIndexPredicate' -v",
-      "result": "待集成分支实测回填"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/wasmapp/diag/ -count=1 -run 'TestRecentFailuresQuery'",
+      "result": "ok 0.155s（静态字面量谓词判据 + PG18 计划级：SET plan_cache_mode=force_generic_plan 后 EXPLAIN 命中 idx_wasm_call_events_app_failed；修前退化到 created 索引 + Filter）"
     },
     {
       "command": "cd server && go test ./internal/wasmapp/diag/ -count=1 && node scripts/check-migration-range.mjs",
-      "result": "待集成分支实测回填"
+      "result": "ok 0.155s；check-migration-range exit 0（0092 迁移文件与 checksum 未改）"
     }
   ]
 }

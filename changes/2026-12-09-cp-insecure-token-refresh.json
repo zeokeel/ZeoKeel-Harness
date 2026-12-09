@@ -14,24 +14,24 @@
     {
       "criterion": "对 http://10.0.0.5/token 与 http://127.0.0.2/token（SDK 不豁免的明文地址）刷新：POST 真的发出（fetch calls=1）、新 access/refresh token 落盘并更新 expiresAt；https 行为不变；3xx 重定向仍拒（refresh token 不外泄）；响应体 1 MiB 上限；并发 401 仍单飞合并。",
       "evidence": "test",
-      "command": "cd packages/host/connectors && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/token-refresh.spec.ts tests/token-refresh-single-owner.spec.ts tests/oauth-redirect.spec.ts"
+      "command": "corepack yarn workspace @zeokeel/dsh-connectors vitest run tests/token-refresh.spec.ts tests/token-refresh-single-owner.spec.ts tests/oauth-redirect.spec.ts"
     },
     {
-      "criterion": "connectors host 类型面通过（tsc --noEmit）。",
+      "criterion": "connectors 单包门禁通过（构建 + 类型 + 全量测试）。",
       "evidence": "guard",
-      "command": "cd packages/host/connectors && node_modules/.bin/tsc -p tsconfig.json --noEmit"
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-connectors"
     }
   ],
   "risk": "刷新改走自研 refreshOAuthToken 后，与 SDK 的 token 状态同步需保持单一所有者（单飞与 adopt 逻辑不拆）；明文 http 会以 Bearer/refresh token 过网，这是“员工可达范围”决定的直接后果，不额外加主机限制。若集成评审改选 fail-fast（连接时拒绝 http 且非 SDK 豁免回环、提示改用 https），则不采用本修法，记录与决策须同步改写。",
   "rollback": "git revert 本次改动，刷新回到 SDK auth()；已落盘的 credential 格式不变。",
   "verification": [
     {
-      "command": "cd packages/host/connectors && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/token-refresh.spec.ts tests/token-refresh-single-owner.spec.ts tests/oauth-redirect.spec.ts",
-      "result": "35 passed（新增 http 非回环刷新用例在内；修前同一用例报 InsecureTokenEndpointError→transient）"
+      "command": "corepack yarn workspace @zeokeel/dsh-connectors vitest run tests/token-refresh.spec.ts tests/token-refresh-single-owner.spec.ts tests/oauth-redirect.spec.ts",
+      "result": "3 个文件 35 tests passed（token-refresh 25 + token-refresh-single-owner 5 + oauth-redirect 5）：私网 http 端点的刷新真的发出 POST、新 token 落盘、3xx 仍拒、1 MiB 上限与并发单飞不回退。EXIT=0。"
     },
     {
-      "command": "cd packages/host/connectors && node_modules/.bin/tsc -p tsconfig.json --noEmit",
-      "result": "exit 0（host 类型面；client 面由包门禁覆盖）"
+      "command": "node scripts/check-workspaces.mjs --only @zeokeel/dsh-connectors",
+      "result": "单包门禁（含 20 条根守卫共 21 个任务）EXIT=1：构建/类型通过，全量 610 用例 609 passed；唯一失败是 live 公网 E2E（`OutboundResolutionUnverifiedError: mcp.deepwiki.com 域名解析超时（5000ms 内没有应答）`，本机 DNS 环境限制，与本改动无关；`final-ts.log` 同形失败）。"
     }
   ]
 }

@@ -13,24 +13,24 @@
     {
       "criterion": "clip 请求 1265×2,000,000、scale 1：在发 Page.captureScreenshot 前被缩放到 ≤16384 px 高且 ≤16 Mpx，或直接以 policy 错误拒绝；不存在 2.56 Gpx 的 clip 命令；错误/提示文案不再把 clip 说成绕过上限的路径；fullPage 既有两条上限用例不变。",
       "evidence": "test",
-      "command": "cd packages/host/browser && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/shots.spec.ts"
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts"
     },
     {
       "criterion": "整页/视口/clip 的既有截图用例与隐藏窗口兜底路径全绿。",
       "evidence": "test",
-      "command": "cd packages/host/browser && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/shots.spec.ts tests/hidden-window-fallbacks.spec.ts"
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts tests/hidden-window-fallbacks.spec.ts"
     }
   ],
   "risk": "过大的 clip 会被缩放或拒绝（调用方需改用更小区域/降 scale）；正常尺寸的 clip 输出不变。",
   "rollback": "git revert shots.ts 的 clip 上限分支；无数据迁移。",
   "verification": [
     {
-      "command": "cd packages/host/browser && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/shots.spec.ts",
-      "result": "16 passed（含新增 4 条：超大 clip/窄超高/缩放后超限拒绝 + 正常 clip 逐值不变）"
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts",
+      "result": "tests/shots.spec.ts 16 tests passed：1280×2,000,000（2.56 Gpx）的 clip 在发出 Page.captureScreenshot 之前以 policy 错误拒绝；窄但超高（300×20,000）按 16384 px 纹理边拒绝；正常 clip 坐标/尺寸/scale 逐值不变。EXIT=0。"
     },
     {
-      "command": "cd packages/host/browser && ELECTRON_OVERRIDE_DIST_PATH=/nonexistent node_modules/.bin/vitest run tests/shots.spec.ts tests/hidden-window-fallbacks.spec.ts",
-      "result": "28 passed（shots 16 + hidden-window-fallbacks 12）"
+      "command": "corepack yarn workspace @zeokeel/dsh-browser vitest run tests/shots.spec.ts tests/hidden-window-fallbacks.spec.ts",
+      "result": "shots 16 + hidden-window-fallbacks 12 = 28 tests passed。EXIT=0。"
     }
   ]
 }

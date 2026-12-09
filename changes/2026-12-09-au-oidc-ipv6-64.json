@@ -13,24 +13,24 @@
     {
       "criterion": "同一 /64 内换 100 个地址：OIDC 在途流程配额共享一个桶，达到 oidcMaxFlowsPerIP 后第 101 个地址被拒（修前全部通过）；QR 的 /64 归并行为不变；IPv4 仍按单地址；空 IP 仍归“未知来源”同一桶。",
       "evidence": "test",
-      "command": "cd server && go test ./internal/serverauth/ -count=1 -run 'TestA9'"
+      "command": "cd server && go test ./internal/serverauth/ -count=1 -run 'TestA9OIDCQuotaAggregatesIPv6Per64|TestA9OIDCQuotaStillBansSingleAddress|TestA9QRFlowQuotaAggregatesIPv6Per64|TestA9SourceKey' -v"
     },
     {
       "criterion": "OIDC 其余流程用例（state/nonce/PKCE、回调容量拒绝、清理）全绿。",
       "evidence": "test",
-      "command": "cd server && go test ./internal/serverauth/ -count=1 -run 'OIDC'"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'OIDC|Oidc' -v"
     }
   ],
   "risk": "同一 /64 内的多个真实用户共享一个配额桶（与 QR 现有取舍一致）；容量上限本身不变，只把“按地址”改成“按 /64”。",
   "rollback": "git revert 本次改动；纯内存表，无数据库迁移。",
   "verification": [
     {
-      "command": "cd server && go test ./internal/serverauth/ -count=1 -run 'TestA9'",
-      "result": "ok 0.362s（同 /64 共享配额 + 单地址语义未放宽）"
+      "command": "cd server && go test ./internal/serverauth/ -count=1 -run 'TestA9OIDCQuotaAggregatesIPv6Per64|TestA9OIDCQuotaStillBansSingleAddress|TestA9QRFlowQuotaAggregatesIPv6Per64|TestA9SourceKey' -v",
+      "result": "4 个用例 PASS、0 FAIL（fix/pr45 实跑）：同一 /64 的 100 个地址共享一份配额、第 101 条返回 errOIDCFlowQuotaPerIP，另一个 /64 与 IPv4 不受影响；同一 IPv4 第 101 条仍拒；QR 侧与 sourceKey 边界表同轮通过。`ok … 0.334s`，EXIT=0。"
     },
     {
-      "command": "cd server && go test ./internal/serverauth/ -count=1 -run 'OIDC'",
-      "result": "ok 7.348s（OIDC 全量；serverauth 全量 ok 123.2s）"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/serverauth/ -count=1 -run 'OIDC|Oidc' -v",
+      "result": "加 PG_DSN_TEST 后 32 个用例 PASS / 0 SKIP / 0 FAIL（state/nonce/PKCE、回调容量拒绝、清理全绿）；`ok … 10.395s`，EXIT=0。无库时相关用例 SKIP，不能当绿。"
     }
   ]
 }

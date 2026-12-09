@@ -13,24 +13,24 @@
     {
       "criterion": "断开后上游继续出流 600 ms：进程 CPU/墙钟 ≤0.05（修前 1.00–1.02）；上游停顿时 drain 仍阻塞在读行/节拍上，退出延迟 ≤1.5 s；计费结果不回退（TestP11 两条仍为 2000 / 900）。",
       "evidence": "test",
-      "command": "cd server && go test ./internal/llmgateway/ -count=1 -run 'TestAnthropicClientGoneDrainDoesNotSpin|TestChatClientGoneDrainDoesNotSpin|TestP11'"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestP11|TestAnthropicClientGoneDrainDoesNotSpin|TestChatClientGoneDrainDoesNotSpin|TestClientGoneDrainDeadlineWakesWithoutIdleTick' -v"
     },
     {
-      "criterion": "chat 泵同形路径一并修复（同一 clientDrain 状态机）：全包用例在 -race 下通过，无 data race、无 unhandled goroutine 泄漏。",
+      "criterion": "chat 泵同形路径一并修复：全包用例在 -race 下通过，无 data race、无 unhandled goroutine 泄漏。",
       "evidence": "test",
-      "command": "cd server && go test ./internal/llmgateway/ -count=1 -race -run 'Drain|ClientDone'"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -race"
     }
   ],
   "risk": "断开后仍需读上游到 message_delta 或 drain 截止（至多 streamDrainTimeout=2 min），只把“自旋”改为“阻塞等待”；若上游长期停顿，连接占用与修前相同。",
   "rollback": "git revert 本次改动；无数据库迁移、无配置。",
   "verification": [
     {
-      "command": "cd server && go test ./internal/llmgateway/ -count=1 -run 'TestAnthropicClientGoneDrainDoesNotSpin|TestChatClientGoneDrainDoesNotSpin|TestP11'",
-      "result": "ok 0.192s（Anthropic/chat 两条不空转判据 + TestP11 计费回归；断开后 drain 窗口泵循环从 411,948/394,156 轮降到 0）"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -run 'TestP11|TestAnthropicClientGoneDrainDoesNotSpin|TestChatClientGoneDrainDoesNotSpin|TestClientGoneDrainDeadlineWakesWithoutIdleTick' -v",
+      "result": "5 个用例 PASS（真 PG）：TestP11 两条计费回归仍为 2000 / 900；Anthropic 与 chat 两条泵在断开后 120 ms 内循环轮次增长 ≤5（修复前变异实测 411,948 / 394,156 轮），且 drain 仍拿到真实 usage；deadline 由 timer 在 80 ms 唤醒。`ok … 2.359s`，EXIT=0。"
     },
     {
-      "command": "cd server && go test ./internal/llmgateway/ -count=1 -race -run 'Drain|ClientDone'",
-      "result": "ok 1.447s（drain 状态机改动面 -race 通过；未整包跑 -race）"
+      "command": "cd server && PG_DSN_TEST=postgres://… go test ./internal/llmgateway/ -count=1 -race",
+      "result": "全包 `-race`：`ok … 278.279s`，EXIT=0；`WARNING: DATA RACE` 0 处。"
     }
   ]
 }

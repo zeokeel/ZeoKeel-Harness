@@ -643,10 +643,10 @@ func sanitizeUpstreamError(body []byte, secrets []string) []byte {
 // final chunk's "usage" field. Rows that can never be backfilled are deleted
 // (C-9): upstream 4xx, client disconnect, write failure. secrets: 上游官方
 // key,用于响应行/头脱敏。
-// streamDrainTimeout 是客户端断开后继续 drain 上游的最长时间(F4):
-// 在拿到真实 usage chunk 与不过度占用上游资源之间折中。
-const streamDrainTimeout = 2 * time.Minute
-
+//
+// F4:客户端断开后继续 drain 上游以便拿到真实 usage；drain 的 done/截止 channel
+// 由 clientDrain 统一提供（P1-2：断开后不监听已关闭的 ctx.Done()、截止用 timer
+// 精确唤醒），见 stream_drain.go。
 func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, secrets []string, requestBody clientBody, promptTokenCap int64) {
 	defer resp.Body.Close()
 	// upstream 4xx: no SSE to stream, the pending row is dropped
@@ -675,7 +675,10 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	c.Writer.WriteHeader(resp.StatusCode)
 	fl, _ := c.Writer.(http.Flusher)
 	br := bufio.NewReader(resp.Body)
-	clientGone := false
+	// 客户端断开状态（P1-2）：drain 期间不再把已关闭的 ctx.Done() 留在 select 里，
+	// 截止由一次性 timer 精确唤醒。两条泵共用同一实现，见 stream_drain.go。
+	drain := newClientDrain(c.Request.Context())
+	defer drain.stop()
 	idleTimedOut := false
 	lineTooLong := false
 	lineEOF := false
@@ -721,16 +724,16 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 	idleTick := time.NewTicker(streamIdleTick())
 	defer idleTick.Stop()
 	lastLineAt := time.Now()
-	// F4:客户端断开后的 drain 上限,防止上游长时间占资源。
-	drainDeadline := time.Time{}
+	// F4:客户端断开后的 drain 上限（P1-2 起由 clientDrain 的 timer 精确唤醒，
+	// 不再只靠循环顶部 time.Now() 轮询）。
 
+pump:
 	for {
-		if !clientGone && c.Request.Context().Err() != nil {
-			clientGone = true
-			drainDeadline = time.Now().Add(streamDrainTimeout)
+		if streamPumpIterationProbe != nil {
+			streamPumpIterationProbe()
 		}
-		if clientGone && !drainDeadline.IsZero() && time.Now().After(drainDeadline) {
-			break
+		if !drain.gone && c.Request.Context().Err() != nil {
+			drain.mark()
 		}
 		select {
 		case r := <-rd.lines:
@@ -771,7 +774,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 									// FIX-05 + G5b:流式回填结算失败 —— SSE 头已发,
 									// 状态码改不了;写一条 error 事件后**终止泵送**,
 									// 不能继续 200 把余下内容白送出去。
-									if !clientGone {
+									if !drain.gone {
 										abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
 									} else {
 										log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
@@ -787,10 +790,9 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 				if !sawTerminal && (fast != nil && fast.terminal || fast == nil && streamTerminalMarkerSeen(line)) {
 					sawTerminal = true
 				}
-				if !clientGone {
+				if !drain.gone {
 					if _, werr := c.Writer.WriteString(line); werr != nil {
-						clientGone = true
-						drainDeadline = time.Now().Add(streamDrainTimeout)
+						drain.mark()
 					} else if fl != nil {
 						touchSSEWriteDeadline(c)
 						fl.Flush()
@@ -802,7 +804,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 					// P2-8: 单行超过上限——不回传半行,直接中断该流。
 					lineTooLong = true
 					log.Printf("gateway: upstream stream line exceeds %d bytes, terminating", maxStreamLineBytes)
-					if !clientGone {
+					if !drain.gone {
 						fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应单行过大"}}`)
 						if fl != nil {
 							touchSSEWriteDeadline(c)
@@ -825,10 +827,10 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 					// error 事件 + 一行可检索日志，并保留"按已交付内容估算"的既有
 					// 结算语义。
 					//
-					// 客户端已断开（clientGone）时两者都不做：那种"截断"是客户端
+					// 客户端已断开（drain.gone）时两者都不做：那种"截断"是客户端
 					// 自己造成的，写不回响应，记日志只会把每个正常的中断都变成噪音
 					// （drain 阶段上游跟着关闭是常态）。
-					if !sawTerminal && !clientGone {
+					if !sawTerminal && !drain.gone {
 						log.Printf("gateway: upstream stream closed before the completion marker "+
 							"(forwarded=%d bytes, delivered_content=%d bytes, chunks=%d): "+
 							"treating as truncated and closing with an error event",
@@ -844,7 +846,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 		case <-idleTick.C:
 			// S-8:节流期间攒下的上报值在节拍上落地(不必等下一条 usage 行或流结束)。
 			if uerr := usage.maybeSettle(time.Now()); uerr != nil {
-				if !clientGone {
+				if !drain.gone {
 					abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
 				} else {
 					log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
@@ -854,7 +856,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 			if time.Since(lastLineAt) > streamIdleTimeout {
 				idleTimedOut = true
 				log.Printf("gateway: stream idle timeout after %v, terminating", streamIdleTimeout)
-				if !clientGone {
+				if !drain.gone {
 					fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应空闲超时"}}`)
 					if fl != nil {
 						touchSSEWriteDeadline(c)
@@ -862,11 +864,11 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 					}
 				}
 			}
-		case <-c.Request.Context().Done():
-			if !clientGone {
-				clientGone = true
-				drainDeadline = time.Now().Add(streamDrainTimeout)
-			}
+		case <-drain.Deadline():
+			// drain 截止（P1-2）：timer 到点即醒，不依赖下一次上游数据行或 idleTick。
+			break pump
+		case <-drain.Done():
+			drain.mark()
 		}
 		if lineEOF || idleTimedOut || lineTooLong {
 			break
@@ -907,7 +909,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 		if _, serr := settleStreamFallback(a.DB, settleIn); serr != nil {
 			// FIX-05 + G5b:收尾结算失败同样不能静默 —— 内容虽然已全部转发,
 			// 但客户端若还在读必须看到失败信号(不能当成"反正流结束了")。
-			if !clientGone {
+			if !drain.gone {
 				abortSettlementFailureStream(c, fl, serr, "chat stream estimated")
 			} else {
 				log.Printf("gateway: estimated settlement failed after client gone: usage=%d forwarded=%d content=%d err=%v",
@@ -915,7 +917,7 @@ func (a *API) serveStream(c *gin.Context, resp *http.Response, usageID int64, se
 			}
 		}
 	} else if uerr := usage.flush(time.Now()); uerr != nil {
-		if !clientGone {
+		if !drain.gone {
 			abortSettlementFailureStream(c, fl, uerr, "chat stream backfill")
 		} else {
 			log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)

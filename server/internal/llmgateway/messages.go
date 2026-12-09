@@ -207,7 +207,10 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 	c.Writer.WriteHeader(resp.StatusCode)
 	fl, _ := c.Writer.(http.Flusher)
 	br := bufio.NewReader(resp.Body)
-	clientGone := false
+	// 客户端断开状态（P1-2）：drain 期间不再把已关闭的 ctx.Done() 留在 select 里，
+	// 截止由一次性 timer 精确唤醒。两条泵共用同一实现，见 stream_drain.go。
+	drain := newClientDrain(c.Request.Context())
+	defer drain.stop()
 	// stopReason 只用于收尾结算的日志(上游 EOF / 空闲超时 / 客户端断开)。
 	stopReason := "upstream_eof"
 	// sawTerminal = 是否见过 Anthropic 的**收尾标记** `event: message_stop`
@@ -252,22 +255,22 @@ func (a *API) serveAnthropicStream(c *gin.Context, resp *http.Response, usageID 
 	// 直到拿到 message_delta 的真实 output_tokens 或 drain 截止;此前直接 break,
 	// 只能按已交付字节估算(且被 message_start 的占位 output_tokens:1 挡掉)。
 	// forwardAnthropic 的流式 context 已与客户端断开解耦,上游会继续发送。
-	drainDeadline := time.Time{}
+	//
+	// P1-2(AUDIT-2026-12-08):drain 的 done/截止 channel 统一由 clientDrain 提供 ——
+	// 断开后不再把已关闭的 ctx.Done() 放进 select(否则每轮立即就绪 = 忙等),截止由
+	// time.Timer 精确唤醒(不再依赖 idleTick / 循环顶部轮询)。
 	markClientGone := func(reason string) {
-		if !clientGone {
-			clientGone = true
+		if drain.mark() {
 			stopReason = reason
-			drainDeadline = time.Now().Add(streamDrainTimeout)
 		}
 	}
 pump:
 	for {
-		if !clientGone && c.Request.Context().Err() != nil {
-			markClientGone("client_gone")
+		if streamPumpIterationProbe != nil {
+			streamPumpIterationProbe()
 		}
-		if clientGone && time.Now().After(drainDeadline) {
-			stopReason = "client_gone_drain_timeout"
-			break
+		if !drain.gone && c.Request.Context().Err() != nil {
+			markClientGone("client_gone")
 		}
 		var r streamLine
 		select {
@@ -276,7 +279,7 @@ pump:
 		case <-idleTick.C:
 			usage.observeSearch(searches.count())
 			if uerr := usage.maybeSettle(time.Now()); uerr != nil {
-				if !clientGone {
+				if !drain.gone {
 					abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
 				} else {
 					log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
@@ -286,7 +289,7 @@ pump:
 			if time.Since(lastLineAt) > streamIdleTimeout {
 				stopReason = "idle_timeout"
 				log.Printf("gateway: anthropic stream idle timeout after %v, terminating", streamIdleTimeout)
-				if !clientGone {
+				if !drain.gone {
 					fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"code":"UPSTREAM","message":"上游响应空闲超时"}}`)
 					if fl != nil {
 						touchSSEWriteDeadline(c)
@@ -296,7 +299,12 @@ pump:
 				break pump
 			}
 			continue
-		case <-c.Request.Context().Done():
+		case <-drain.Deadline():
+			// drain 截止：timer 精确唤醒（P1-2），到点即醒，不依赖下一次上游数据行
+			// 或 idleTick。到这里说明上游在 drain 窗口内没有给出 message_delta。
+			stopReason = "client_gone_drain_timeout"
+			break pump
+		case <-drain.Done():
 			markClientGone("client_gone")
 			continue
 		}
@@ -336,7 +344,7 @@ pump:
 						if uerr := usage.maybeSettle(time.Now()); uerr != nil {
 							// FIX-05 + G5b:流式回填结算失败 —— SSE 头已发,状态码
 							// 改不了;写一条 error 事件后**终止泵送**。
-							if !clientGone {
+							if !drain.gone {
 								abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
 							} else {
 								log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)
@@ -351,7 +359,7 @@ pump:
 			if !sawTerminal && (fast != nil && fast.terminal || fast == nil && streamTerminalMarkerSeen(line)) {
 				sawTerminal = true
 			}
-			if !clientGone {
+			if !drain.gone {
 				if _, werr := c.Writer.WriteString(line); werr != nil {
 					markClientGone("client_write_failed")
 				} else if fl != nil {
@@ -361,7 +369,7 @@ pump:
 			}
 		}
 		if err != nil {
-			if !sawTerminal && !clientGone {
+			if !sawTerminal && !drain.gone {
 				// R15C-R-02：上游在 message_stop 之前断连（或单行超过上限）—— 与 idle
 				// 异常出口同形地显式收尾（in-band error 事件 + 可检索日志），
 				// 否则调用方无法区分"答完了"与"上游挂了"。客户端已断开时不做
@@ -420,14 +428,14 @@ pump:
 		log.Printf("gateway: anthropic stream with missing/zero usage side, fallback settlement: usage=%d stop=%s forwarded=%d content=%d pt=%d ct=%d search=%d settled=%v err=%v",
 			usageID, stopReason, forwardedBytes, deliveredContentBytes, pt, ct, finalSearch, settled, serr)
 		if serr != nil {
-			if !clientGone {
+			if !drain.gone {
 				abortSettlementFailureStream(c, fl, serr, "anthropic stream fallback")
 			}
 		}
 	} else if uerr := usage.flush(time.Now()); uerr != nil {
 		// S-8:节流期间未落地的上报值在这里结算;0085 的"搜索结果在最后一条 usage 行
 		// 之后才到"也由这次 flush 落进去(回填按 usage_id 做差额结算,重复执行不重复扣款)。
-		if !clientGone {
+		if !drain.gone {
 			abortSettlementFailureStream(c, fl, uerr, "anthropic stream backfill")
 		} else {
 			log.Printf("gateway: settlement failed after client gone: usage=%d err=%v", usageID, uerr)

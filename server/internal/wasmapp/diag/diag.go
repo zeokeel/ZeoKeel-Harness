@@ -118,12 +118,7 @@ func RecentFailures(ctx context.Context, db *sql.DB, appID string, limit int) ([
 	if err := requireAppID(appID); err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT created_at, version, outcome, reason_code, guest_exit_code,
-		stderr_tail, evidence, cpu_ms, peak_memory_bytes, db_rows, db_bytes
-		FROM wasm_call_events
-		WHERE app_id = $1 AND outcome <> $2
-		ORDER BY created_at DESC, id DESC
-		LIMIT $3`, appID, outcomeOK, clampLimit(limit))
+	rows, err := db.QueryContext(ctx, recentFailuresQuery, appID, clampLimit(limit))
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +140,21 @@ func RecentFailures(ctx context.Context, db *sql.DB, appID string, limit int) ([
 // outcomeOK 是"成功"的唯一判定值(diag 只看"是不是 ok",其余一律算失败 ——
 // 调用事件表刻意没有 outcome 的 CHECK 枚举,词汇表漂移时也要能看见)。
 const outcomeOK = "ok"
+
+// recentFailuresQuery 是「最近失败」的唯一 SQL（RecentFailures 与用例共用它）。
+//
+// ⚠️ `outcome` 的谓词必须是**字面量**（`<> 'ok'`），不能写成绑定参数
+// （`outcome <> $2`）：0092 的部分索引条件是 `outcome <> 'ok'`，而规划器要做
+// "查询谓词蕴含索引谓词"的证明 —— 绑定参数在 **generic plan** 下不是常量，证明不成立
+// ⇒ 索引不命中，"失败稀少时要沿 (app_id, created_at DESC) 扫完保留期内全部成功事件"
+// 的代价又回来了（AUDIT-2026-12-08 W-12 的收益消失）。
+// outcomeOK 仍是唯一真源：编译期常量拼接，落进 SQL 文本里是字面量，没有注入面。
+const recentFailuresQuery = `SELECT created_at, version, outcome, reason_code, guest_exit_code,
+		stderr_tail, evidence, cpu_ms, peak_memory_bytes, db_rows, db_bytes
+		FROM wasm_call_events
+		WHERE app_id = $1 AND outcome <> '` + outcomeOK + `'
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2`
 
 // Summary 聚合某个应用自 since 以来的调用结果(§4.9 诊断 API)。
 // since 必须由调用方显式给出:诊断窗口是审计口径的一部分,不能隐式取 now。

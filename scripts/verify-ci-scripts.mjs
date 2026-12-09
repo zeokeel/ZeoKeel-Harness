@@ -1131,9 +1131,25 @@ function runChannels({ source, refName = '', ref, dest, list, env = {}, args = [
       if (/^ {2}[A-Za-z0-9_-]+:\s*$/u.test(lines[index])) { end = index; break }
     }
     const releaseJob = start < 0 ? '' : lines.slice(start, end).join('\n')
+    // 2026-12-09(2026-12-08 审计 P2-1 的修复):release job 的 if 允许且**必须**多一个
+    // `github.event_name != 'workflow_dispatch'` —— 手动 mac 预检不得重跑发布。这不是
+    // "tag 形态判定"(那种仍然只允许 ci-release-policy.sh),而是事件面收窄;方向写反
+    // (`== 'workflow_dispatch'`)会让 release 永远不执行,所以这里钉成逐字形态。
+    const releaseIfPattern = /^ {4}if: startsWith\(github\.ref, 'refs\/tags\/v'\) && github\.event_name != 'workflow_dispatch'$/mu
     check(
-      /^ {4}if: startsWith\(github\.ref, 'refs\/tags\/v'\)$/mu.test(releaseJob),
-      'release job 的 if: 只应判"是不是 v 开头的 tag"(形态判定属于 ci-release-policy.sh)',
+      releaseIfPattern.test(releaseJob),
+      'release job 的 if: 必须是 `startsWith(github.ref, \'refs/tags/v\') && github.event_name != \'workflow_dispatch\'`'
+        + '(只判 v tag + 手动触发不重发布;形态判定属于 ci-release-policy.sh)',
+    )
+    // 反例自证:去掉 dispatch 排除(旧形态)后本断言必须不匹配 —— 否则"钉住事件面"
+    // 这条断言就是恒绿的装饰。
+    const noDispatchGuard = releaseJob.replace(
+      /^ {4}if: .*$/mu,
+      "    if: startsWith(github.ref, 'refs/tags/v')",
+    )
+    check(
+      noDispatchGuard !== releaseJob && !releaseIfPattern.test(noDispatchGuard),
+      '反例自证失败:把 release job 的 if 改回不带 dispatch 排除的旧形态时,断言必须不匹配',
     )
     // **只禁"用 tag 名形状判形态"**,不是禁用 github.ref_name 本身:
     // `VERSION: ${{ github.ref_name }}` / `TAG="${GITHUB_REF_NAME}"` 这类**取值**位是
@@ -7066,24 +7082,47 @@ exit 0
       )
     }
   }
-  // 三个平台各自都要有"tag 传全量 / 非 tag 传 official"这一对,缺一个平台就是一条泄漏面。
-  for (const artifact of ['desktop-Linux', 'desktop-Windows-installer']) {
+  // 三个平台各自都要有"tag 传全量"的上传步骤。
+  // 2026-12-09（2026-12-08 审计 P3-3）：循环此前只有 Linux / Windows —— macOS 的非 tag
+  // fallback 从来没被这条反向判据覆盖（删掉 mac fallback 的那次改动也就没有判据看守）。
+  // 三个平台都是"只在 tag 上打包"，任何 official-only fallback 都是死代码。
+  //
+  // 2026-12-08 改判据(用户拍板"PR 不需要可下载安装包",见
+  // docs/decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md):
+  // 三个 desktop job 只在 tag 上跑,所以"非 tag 传 official/**"那条 fallback 步骤
+  // **已不存在**,而且**不该**存在 —— 它在一个永不于非 tag 上执行的 job 里是死代码,
+  // 留着只会让读者以为 PR 上还能下载到包。旧判据("每个提交都要有可下载产物")
+  // 随产品承诺一并废除。
+  //
+  // 收口点改成**两条仍然成立**的:
+  //   ① tag 上传必须带 tag 守卫(防"分支名形如 v9.9.9"把品牌产物泄进公开 artifact);
+  //   ② tag 上传必须覆盖 client-assets/(品牌产物由 transfer 搬走后剩下的 official/beta)。
+  // 另外补一条**反向**判据:若有人把 fallback 步骤加回来,必须同时把 job 的 `if:`
+  // 放宽 —— 只加步骤不改 `if:` 就是死代码,这里主动报出来。
+  for (const artifact of ['desktop-Linux', 'desktop-Windows-installer', 'desktop-macOS']) {
     const names = []
     for (const [id, steps] of jobs) {
       for (const candidate of steps) {
-        if (candidate.keys.get('name') === artifact) names.push({ job: id, keys: candidate.keys })
+        // `line` 必须一起存:下面的报错文案要指到具体步骤(2026-12-08 审计 C.6,
+        // 此前只存 job+keys,反向判据命中时报出的是 `ci.yml:)` —— 行号为空,
+        // 排障时指不到位置)。
+        if (candidate.keys.get('name') === artifact) names.push({ job: id, line: candidate.line, keys: candidate.keys })
       }
     }
-    check(names.length >= 2, `${artifact} 应有 tag/非 tag 两个上传步骤(否则非 tag 上没有可下载产物),实际 ${names.length}`)
+    check(names.length >= 1, `${artifact} 缺少上传步骤(仓库里一个都没有)`)
     const guarded = names.filter(entry => tagGuarded(entry.keys.get('if') ?? ''))
     check(guarded.length >= 1, `${artifact} 缺少带 tag 守卫的上传步骤`)
     check(
       guarded.some(entry => (entry.keys.get('path') ?? '').includes('client-assets/')),
       `${artifact} 的 tag 上传必须覆盖 client-assets/(品牌产物由 transfer 搬走后剩下的 official/beta)`,
     )
+    const officialFallback = names.filter(entry => (entry.keys.get('path') ?? '').startsWith('client-assets/official/'))
     check(
-      names.some(entry => (entry.keys.get('path') ?? '').startsWith('client-assets/official/')),
-      `${artifact} 非 tag 时必须有一个只传 client-assets/official/** 的上传步骤(每个提交都要有可下载产物)`,
+      officialFallback.length === 0,
+      `${artifact} 出现了"只传 client-assets/official/**"的非 tag fallback 步骤(ci.yml:`
+        + `${officialFallback.map(entry => entry.line).join(',')})。2026-12-08 起三个 desktop job`
+        + '只在 tag 上执行,这条 fallback 是**死代码**:要恢复 PR 可下载产物,必须先改 job 的 `if:`'
+        + '并更新本判据与 docs/decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md。',
     )
   }
 }
@@ -7285,7 +7324,7 @@ exit 0
     return ''
   })
 
-  const runScript = async body => {
+  const runScript = async (body, eventName = 'pull_request') => {
     const posted = []
     const github = {
       rest: {
@@ -7300,7 +7339,14 @@ exit 0
     // 于是"正文依赖了别的上下文"会当场 ReferenceError（fail-loud，不是静默空值）。
     const sandbox = {
       github,
-      context: { repo: { owner: 'owner', repo: 'repo' }, issue: { number: 1 }, runId: 1 },
+      // 2026-12-08 起脚本要读 `context.eventName`（区分 PR / tag 的产物提示）——
+      // 沙箱面随之扩大一格。刻意只加这一个字段：正文若依赖别的上下文仍会 ReferenceError。
+      context: {
+        repo: { owner: 'owner', repo: 'repo' },
+        issue: { number: 1 },
+        runId: 1,
+        eventName,
+      },
       process: { env: { GITHUB_SERVER_URL: 'https://github.example' } },
       console,
     }
@@ -7308,41 +7354,70 @@ exit 0
     return posted
   }
 
-  const ARTIFACTS = ['desktop-Linux', 'desktop-Windows-installer', 'desktop-macOS', 'zeokeel-server-linux-amd64']
+  // 2026-12-08:三个 desktop job 只在 tag 上跑,PR 上恒为 skipped。
+  //   · `GREEN` 描述**PR 的正常态**:gate/server success + 三个 desktop skipped;
+  //   · `TAG_GREEN` 描述 tag 的正常态:全部 success;
+  //   · `ARTIFACTS` 拆成两块:PR 上能下载的只有 server 二进制;三平台安装包只在 tag。
+  const PR_ARTIFACTS = ['zeokeel-server-linux-amd64']
+  const TAG_ONLY_ARTIFACTS = ['desktop-Linux', 'desktop-Windows-installer', 'desktop-macOS']
   const GREEN = {
+    gate: 'success',
+    server: 'success',
+    'desktop-linux': 'skipped',
+    'desktop-windows': 'skipped',
+    'desktop-macos': 'skipped',
+  }
+  const TAG_GREEN = {
     gate: 'success',
     server: 'success',
     'desktop-linux': 'success',
     'desktop-windows': 'success',
     'desktop-macos': 'success',
   }
-  const commentOf = async (results, code) => {
-    const posted = await runScript(render(results, code))
+  // `eventName` 只影响"安装包仅 tag 产出"那段提示；默认按 PR 渲染，tag 样本显式传 'push'。
+  const commentOf = async (results, code, eventName = 'pull_request') => {
+    const posted = await runScript(render(results, code), eventName)
     check(posted.length === 1, `pr-summary 应恰好提交一条评论，实际 ${posted.length} 条`)
     return posted[0] ?? ''
   }
 
-  // ① 全绿：允许（也应当）说"全部通过"，且四个 artifact 名齐全。
+  // ① PR 正常态：gate + server 全绿，三个 desktop skipped —— 必须如实说"全部通过"
+  //    （skipped ≠ 未通过，否则每个 PR 都会误报成 CI 红），且只列 server 二进制。
   const green = await commentOf(GREEN, 'true')
-  check(green.includes('全部通过'), '全绿时正文应如实说"全部通过"（三态里的"绿"这一态）')
-  for (const name of ARTIFACTS) check(green.includes(name), `全绿时正文应列出 ${name}`)
+  check(green.includes('全部通过'), 'PR 正常态（desktop-* skipped）时正文应如实说"全部通过"')
+  for (const name of PR_ARTIFACTS) check(green.includes(name), `全绿时正文应列出 ${name}`)
+  for (const name of TAG_ONLY_ARTIFACTS) {
+    check(!green.includes(name),
+      `PR 上不得列出 ${name}（三个 desktop job 只在 tag 上跑，PR 上根本没有这个产物）`)
+  }
+  check(green.includes('macos-preflight'),
+    'PR 正文必须提示"发版前可手动触发 macos-preflight"（否则读者无从知道 mac 判据怎么手工跑）')
+
+  // ①b tag 正常态：五个 job 全 success —— 四个 artifact 名齐全。
+  const tagGreen = await commentOf(TAG_GREEN, 'true', 'push')
+  check(tagGreen.includes('全部通过'), 'tag 全绿时正文应如实说"全部通过"')
+  for (const name of [...PR_ARTIFACTS, ...TAG_ONLY_ARTIFACTS]) {
+    check(tagGreen.includes(name), `tag 全绿时正文应列出 ${name}`)
+  }
+  check(!tagGreen.includes('macos-preflight'),
+    'tag 上不需要打印"手动触发 macos-preflight"的提示（tag 自己就会跑 desktop-macos）')
 
   // ② 门禁红：**不得**出现"全部通过"，必须点名每个未成功的 job 与它的 result，
   //    且**不得**列出未成功 job 的 artifact（那正是"列出不存在的产物"的现场）。
-  const redGate = await commentOf({ ...GREEN, gate: 'failure', 'desktop-windows': 'skipped' }, 'true')
+  //    `server` 在 PR 上必跑，所以用它做"被跳过"的样本（desktop-* 在 PR 上 skipped 属正常）。
+  const redGate = await commentOf({ ...GREEN, gate: 'failure', server: 'skipped' }, 'true')
   check(!redGate.includes('全部通过'),
     '有任何 job 的 result != success 时，正文**不得**出现"全部通过"（门禁红还发假绿评论正是本条的缺陷形态）')
   check(/`gate`\s*—\s*`failure`/u.test(redGate), `正文必须点名失败的 job 与它的 result，实际：${JSON.stringify(redGate)}`)
-  check(/`desktop-windows`\s*—\s*`skipped`/u.test(redGate), '被跳过的 job 同样必须如实列出（skip 不是 success）')
-  check(!redGate.includes('desktop-Windows-installer'),
+  check(/`server`\s*—\s*`skipped`/u.test(redGate), '被跳过的 job 同样必须如实列出（skip 不是 success）')
+  check(!redGate.includes('zeokeel-server-linux-amd64'),
     '未成功 job 的 artifact 不得出现在正文里（它根本不存在 —— 这正是"列出不存在的产物"）')
-  check(redGate.includes('desktop-Linux') && redGate.includes('zeokeel-server-linux-amd64'),
-    '成功的 job 仍应列出它的 artifact（失败信息要完整：既说清什么没成，也说清什么能下载）')
 
-  // ③ 单个 job 被跳过（不是失败）也必须算作"未全绿"。
-  const redSkipped = await commentOf({ ...GREEN, server: 'skipped' }, 'true')
-  check(!redSkipped.includes('全部通过'), '任一 job 被跳过（skipped）时同样不得说"全部通过"')
-  check(/`server`\s*—\s*`skipped`/u.test(redSkipped), '被跳过的 job 必须被点名')
+  // ③ 判据 job 被跳过（不是失败）也必须算作"未全绿"。
+  //    `gate` 在 PR 上必跑（`if: !cancelled()`）：它 skipped = 门禁真的没了。
+  const redSkipped = await commentOf({ ...GREEN, gate: 'skipped' }, 'true')
+  check(!redSkipped.includes('全部通过'), '判据 job 被跳过（skipped）时同样不得说"全部通过"')
+  check(/`gate`\s*—\s*`skipped`/u.test(redSkipped), '被跳过的 job 必须被点名')
 
   // ④ 全失败：不得崩（正文仍要给出运行页入口），且不能谎称有产物。
   const allRed = await commentOf({
@@ -7353,7 +7428,7 @@ exit 0
     'desktop-macos': 'failure',
   }, 'true')
   check(!allRed.includes('全部通过'), '全失败时不得说"全部通过"')
-  for (const name of ARTIFACTS) {
+  for (const name of [...PR_ARTIFACTS, ...TAG_ONLY_ARTIFACTS]) {
     check(!allRed.includes(name), `全失败时不得列出 ${name}（没有 job 产出它）`)
   }
   check(allRed.includes('github.example'), '全失败时正文仍应给出 Actions 运行页入口（可诊断性）')

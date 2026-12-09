@@ -1,0 +1,37 @@
+{
+  "id": "2026-12-08-ci-audit-fixes-and-doc-sync",
+  "status": "implemented",
+  "intent": {
+    "zh": "对前两次 CI 改动做独立审计后修复三处缺陷，并把仍然宣称「每次提交都产出三平台安装包」的四份文档同步到新行为：①workflow_dispatch 声明了一个从不被读取的 include_gate 输入（UI 上暴露无效开关）；②macos-preflight 从纯 docs-only 分支手动触发时，download-artifact 会以「Artifact not found」报错而真实原因是 gate 按 docs-only 规则跳过了打包，报错信息误导；③verify-ci-scripts 的上传步骤断言命中时打印的行号为空，指不到具体步骤。",
+    "en": "After an independent audit of the two previous CI changes: fix three defects and sync four documents that still claim every commit produces three-platform installers. (1) workflow_dispatch declared an include_gate input that is never read (an ineffective toggle in the UI). (2) When macos-preflight is manually dispatched from a docs-only branch, download-artifact fails with 'Artifact not found' although the real reason is that gate skipped packaging per the docs-only rule. (3) The upload-step assertion in verify-ci-scripts prints an empty line number when it fires."
+  },
+  "modules": [
+    ".github/workflows/ci.yml",
+    "scripts/verify-ci-scripts.mjs",
+    "scripts/check-root-guards.mjs",
+    "AGENTS.md",
+    "docs/agent/release.md",
+    "docs/decisions/2026-09-06-ci-pipeline-redesign.md",
+    "docs/ci-and-branch-plan.md"
+  ],
+  "acceptance": [
+    {
+      "criterion": "`node scripts/check-workflows.mjs` exit 0 且输出的 job 计数为 11（macos-preflight 仍在）；ci.yml 里 `inputs.` 出现 0 次（include_gate 已删）。",
+      "evidence": "guard",
+      "command": "node scripts/check-workflows.mjs && grep -c 'inputs\\.' .github/workflows/ci.yml"
+    },
+    {
+      "criterion": "`node scripts/check-root-guards.mjs` 输出 `check-root-guards: VERDICT PASS guards=20`；`node scripts/check-doc-claims.mjs` exit 0 且仍报「已覆盖 14 项」；`node scripts/check-no-real-domains.mjs` 零命中。",
+      "evidence": "guard",
+      "command": "node scripts/check-root-guards.mjs && node scripts/check-doc-claims.mjs && node scripts/check-no-real-domains.mjs"
+    },
+    {
+      "criterion": "四份文档不再出现「每次提交都有可下载产物 / 非 docs-only 提交产出 Artifacts：desktop-*」这类断言；2026-09-06 决策的 D6 段与其文件头都带有指向 2026-12-08 决策的废除标记。",
+      "evidence": "manual",
+      "command": "grep -n '每次提交都有可下载产物' AGENTS.md docs/agent/release.md docs/ci-and-branch-plan.md docs/decisions/2026-09-06-ci-pipeline-redesign.md（应为 0 命中）；grep -n 'D6 已被后续决策取代' docs/decisions/2026-09-06-ci-pipeline-redesign.md（应为 1 命中）"
+    }
+  ],
+  "risk": "文档改动面积较大（4 份），若措辞与实际行为不符会误导下一个人；`docs/ci-and-branch-plan.md` 与 `AGENTS.md` 在 check-doc-claims 的「禁止写死条数」白名单里，但本次改动不含任何 `N 断言` / `webadmin npm test (N)` 句式（已实跑确认 exit 0）。ci.yml 删除 include_gate 不改变任何执行路径（它本来就没有被读取）。",
+  "rollback": "`git revert` 本次提交即可回到「有死输入 + 文档仍写旧承诺」的状态；无数据/迁移影响。",
+  "verification": []
+}

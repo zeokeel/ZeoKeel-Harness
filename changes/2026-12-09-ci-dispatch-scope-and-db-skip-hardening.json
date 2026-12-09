@@ -1,0 +1,91 @@
+{
+  "id": "2026-12-09-ci-dispatch-scope-and-db-skip-hardening",
+  "status": "verified",
+  "intent": {
+    "zh": "对 PR#44 的两条 P2 做合并前修复：①`workflow_dispatch` 触发面收口 —— 手动 mac 预检只跑 preflight 依赖链（changes/gate-guards/gate + macos-preflight），release/server/webadmin-variants/三条 desktop 的 job 级 `if:` 排除 `workflow_dispatch`，于是在 tag ref 上手动触发也不会重跑打包或重发布；②`--allow-db-skip` 的豁免判据收紧 —— skip 原因只认 `requireTestPG` 的固定文案（不再接受任意含 `postgres unavailable` 的自由文本）、output 归集 key 改为 `pkg::test`（跨包同名不串味）、`requiresDB` 的未判定分支绑 owner 包，并补自检样本；③配套：无库模式的两条承重条件（开关只在 PR、DSN 只在非 PR）进 check-workflows 的 SK-12 逐字判据，release job 的 if 判据要求 dispatch 排除，verify-ci-scripts 的反向 fallback 判据补上 desktop-macOS。",
+    "en": "Pre-merge fix for PR#44's two P2s: (1) tighten the workflow_dispatch trigger surface so a manual macOS preflight only runs the preflight dependency chain (changes/gate-guards/gate + macos-preflight) — release/server/webadmin-variants and the three desktop jobs exclude workflow_dispatch in their job-level if, so a manual run on a tag ref can neither re-package nor re-publish; (2) harden the --allow-db-skip exemption — only requireTestPG's fixed message is accepted (no free-text 'postgres unavailable'), output is keyed by pkg::test (no cross-package bleed), the requiresDB deferral is bound to the owner package, and self-test samples were added; (3) accompanying guards: the two load-bearing conditions of the no-PG mode are pinned by check-workflows' SK-12, the release job if assertion requires the dispatch exclusion, and verify-ci-scripts' reverse fallback check now covers desktop-macOS."
+  },
+  "modules": [
+    ".github/workflows/ci.yml",
+    "AGENTS.md",
+    "changes/2026-12-08-ci-pr-go-tests-without-pg.json",
+    "changes/2026-12-08-macos-preflight-dispatch.json",
+    "docs/agent/release.md",
+    "docs/ci-and-branch-plan.md",
+    "docs/decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md",
+    "docs/decisions/2026-12-08-pr-go-tests-without-pg.md",
+    "scripts/check-root-guards.mjs",
+    "scripts/check-workflows.mjs",
+    "scripts/verify-ci-scripts.mjs",
+    "scripts/wasm/check-go-test-json.mjs"
+  ],
+  "acceptance": [
+    {
+      "criterion": "`node scripts/check-workflows.mjs` exit 0：六条被改 job 的 `if:` 与 REGISTERED_JOBS 登记值逐字一致；SK-12 新增的两条承重条件断言在正确形态上放行、在合成样本 r6c（非 PR 也带 `--allow-db-skip`）上变红。",
+      "evidence": "guard",
+      "command": "node scripts/check-workflows.mjs"
+    },
+    {
+      "criterion": "`node scripts/verify-ci-scripts.mjs` exit 0：release job 的 `if:` 判据要求 `startsWith(refs/tags/v) && github.event_name != 'workflow_dispatch'`（改回旧形态必须红，脚本内自带反例自证）；上传步骤的反向 fallback 判据覆盖三个平台（含 desktop-macOS）。",
+      "evidence": "guard",
+      "command": "node scripts/verify-ci-scripts.mjs"
+    },
+    {
+      "criterion": "`node scripts/check-root-guards.mjs` 输出 `check-root-guards: VERDICT PASS guards=20`（20 条根守卫全跑且通过；其中 check:ci-scripts/check:workflows 的新内容由摘要登记看守）。",
+      "evidence": "guard",
+      "command": "node scripts/check-root-guards.mjs"
+    },
+    {
+      "criterion": "`node scripts/check-guard-parser-integrity.mjs` exit 0：check:workflows / check:ci-scripts 两条摘要 = 提交后 HEAD 那份脚本的 sha256（改判据 = 改结论必须显式进 diff）。",
+      "evidence": "guard",
+      "command": "node scripts/check-guard-parser-integrity.mjs"
+    },
+    {
+      "criterion": "`node scripts/check-scripts-types.mjs` exit 0：改动的根脚本通过 `tsc -p tsconfig.scripts.json`（allowJs + checkJs + noUnused*）。",
+      "evidence": "guard",
+      "command": "node scripts/check-scripts-types.mjs"
+    },
+    {
+      "criterion": "`node scripts/check-change-intent.mjs` exit 0：本记录自身及各改动记录字段契约合规。",
+      "evidence": "guard",
+      "command": "node scripts/check-change-intent.mjs"
+    },
+    {
+      "criterion": "`node scripts/check-doc-claims.mjs` exit 0 且报「已覆盖 14 项」：改写的四份文档（no-PG 决策、no-installers 决策、ci-and-branch-plan、release.md）里的数字/承诺与真源一致。",
+      "evidence": "guard",
+      "command": "node scripts/check-doc-claims.mjs"
+    }
+  ],
+  "risk": "① 触发面收窄是行为变更：手动 dispatch 不再跑 server / webadmin-variants（preflight 不需要），若未来需要在手动触发上跑测试，必须同时改 ci.yml 的 job `if:` 与 REGISTERED_JOBS 登记（逐字比对会拒绝单边修改）。② 判据收紧可能造成假红：如果未来 `requireTestPG` 的文案改了而 `DB_SKIP_REASON_PREFIX` 没同步，PR 上合法 DB skip 会重新变红 —— 这是有意的失败方向（宁红勿假绿），但改文案时必须同批同步两处。③ 本修复只动 CI/判据/文档，不触碰 server 代码与 PR#45 文件。",
+  "rollback": "`git revert` 本批提交即可恢复「手动触发会连带发布链」与「自由文本豁免」的旧形态；无数据/迁移影响。注意 revert 判据提交后必须同时 revert 摘要提交（或按 --print-digests 重算），否则 check-guard-parser-integrity 红。",
+  "verification": [
+    {
+      "command": "node scripts/check-workflows.mjs",
+      "result": "exit 0；[SK-15] ci.yml 的 11 个 job 全部登记且 if: 形态符合登记值；[SK-12] WASM 接线检查通过（含新增的两条承重条件断言与 r6b/r6c 样本）"
+    },
+    {
+      "command": "node scripts/verify-ci-scripts.mjs",
+      "result": "exit 0；pr-summary 三态/公开 artifact 守卫等全部通过，release if 判据要求 dispatch 排除（脚本内反例自证通过）"
+    },
+    {
+      "command": "node scripts/check-root-guards.mjs",
+      "result": "exit 0；`check-root-guards: VERDICT PASS guards=20`（20 通过、0 失败、0 告警，总耗时 55.3s）"
+    },
+    {
+      "command": "node scripts/check-guard-parser-integrity.mjs",
+      "result": "exit 0；20 条守卫脚本内容摘要与登记值一致（锚到 HEAD 那份的 sha256）"
+    },
+    {
+      "command": "node scripts/check-scripts-types.mjs",
+      "result": "exit 0；scripts/** 通过 tsc -p tsconfig.scripts.json"
+    },
+    {
+      "command": "node scripts/check-change-intent.mjs",
+      "result": "exit 0；40 条变更记录全部合规"
+    },
+    {
+      "command": "node scripts/check-doc-claims.mjs",
+      "result": "exit 0；已覆盖 14 项并全部与真源一致"
+    }
+  ]
+}

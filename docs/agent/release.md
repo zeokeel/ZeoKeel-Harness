@@ -7,9 +7,16 @@
 ## 1. 触发与产物
 
 - 触发：`pull_request` + `push`（全分支含 tag）。
-- 非 docs-only 的提交产出可下载 Artifacts：
-  `desktop-Linux`（AppImage；`dist:linux` 会一并构建 `deb`，但归集面只收 AppImage）、
-  `desktop-Windows-installer`（NSIS）、`desktop-macOS`（DMG）、`zeokeel-server-linux-amd64`。
+- 产出按**触发面**分（2026-12-08 起）：
+  - PR / 分支推送：`zeokeel-server-linux-amd64`（Go 服务端二进制）。**三平台安装包不产出**。
+  - tag 推送：以上 + `desktop-Linux`（AppImage；`dist:linux` 会一并构建 `deb`，但归集面只收
+    AppImage）、`desktop-Windows-installer`（NSIS）、`desktop-macOS`（DMG）。
+  - 手动 `workflow_dispatch`：只跑预检依赖链（`changes` / `gate-guards` / `gate` + `macos-preflight`），
+    产出 `workspace-build` 与 `macos-preflight-smoke`（未签名 DMG，发版前预检用）；
+    `server` / `webadmin-variants` / 三平台打包 / `release` 全部跳过（**在 tag ref 上手动触发也不会重发布**）。
+- 平台专属**真判据**与打包同生命周期、随之只在 tag 上跑：客户端 E2E（要真包）、Windows 静默安装
+  验证（要真 Setup.exe）、macOS 原地更新帮手（要真 `/bin/sh`+`ditto`+`codesign`）。
+  其中 mac 那条另有手动通道 `macos-preflight`（见 §2）。
 - docs-only（只改 `docs/`、`site/`、`*.md`）由 `changes` job 判定：`gate`/`server`/三平台 job
   全跳过 ⇒ **零 artifact**，但 `gate-guards` 照跑（docs-only 的 PR 也执行根守卫）。
   分支首推（`before` 全零）用 `merge-base(origin/master, HEAD)` 作基点；取不到即 fail-safe
@@ -25,8 +32,9 @@
 15 包 `lib/**` + desktop `build/**`）→ `server`（PG 18 容器 + gofmt + vet +
 `go test -p 4 -timeout 25m` + webadmin `npm test` + `make build-server`）
 ∥ `webadmin-variants`（4 个非缺省变体单测 + 5 次 vite 产物判据）
-→ `desktop-linux/win/macos`（`needs: gate`，下载 `workspace-build` 恢复后**只做打包 + 平台验证**，
+→ `desktop-linux/win/macos`（**仅 tag**，`needs: gate`，下载 `workspace-build` 恢复后**只做打包 + 平台验证**，
 linux 追加 `e2e:client`）→ tag 时 `release`（needs `gate` + 三平台 job）。
+另有手动通道 `macos-preflight`（`workflow_dispatch`，与 `desktop-macos` 同一条 mac 判据 + 未签名打包）。
 
 ## 3. 发布面硬规则
 

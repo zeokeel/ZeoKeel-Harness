@@ -6,8 +6,15 @@
 > 挂 GitHub Release（只对 beta/official）→ `publish-update-server` job 上传 R2
 > `release.zeokeel.com/<channel>/`。下文涉及 `docker.yml`/GHCR 的描述仅作历史记录。
 
+> ⚠️ **产物面已被后续变更取代（2026-12-08）**：三平台安装包**不再随 PR / 分支推送产出**，
+> 只在 **tag** 上打包（`desktop-Linux` / `desktop-Windows-installer` / `desktop-macOS` 的 `if:`
+> 已收紧为 tag-only）。PR / 分支推送仍产出 `zeokeel-server-linux-amd64`。发版前需要手工校验
+> macOS 判据时，用 `workflow_dispatch` 触发 `macos-preflight` job。下文 §1.1 / §1.2 / §2.4
+> 里"每次提交都有产物"的描述仅作历史记录，权威口径见
+> [decision](decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md)。
+
 > 维护者视角。设计决策溯源：[CI 流程重设计](decisions/2026-09-06-ci-pipeline-redesign.md)；问题清单：[审计报告](planning/2026-09-06-ci-pipeline-audit.md)。
-> 一句话总结：**主分支常绿、功能走分支 + PR、每次提交都有可下载产物、构建只做一次（gate）、平台只负责打包、发布独立于日常门禁。**
+> 一句话总结：**主分支常绿、功能走分支 + PR、门禁每次提交都跑、安装包只随 tag 产出、构建只做一次（gate）、平台只负责打包、发布独立于日常门禁。**
 
 ---
 
@@ -25,8 +32,8 @@ master（唯一常绿主干，合并即发布候选）
 
 | 分支 | 用途 | 触发 CI | 产物 | 备注 |
 |---|---|---|---|---|
-| `master` | 唯一主干，始终可发布 | push 全量 | 三平台 + server | 建议开启保护：必须 PR + 门禁绿（见 §1.3） |
-| `feat/*` / `fix/*` / `docs/*` | 团队协作任务分支 | push 全量（每个人每提交都有门禁与产物） | 三平台 + server | PR 合入 master；不需要长期维护 |
+| `master` | 唯一主干，始终可发布 | push 全量 | server 二进制 | 建议开启保护：必须 PR + 门禁绿（见 §1.3） |
+| `feat/*` / `fix/*` / `docs/*` | 团队协作任务分支 | push 全量（每个人每提交都有门禁） | server 二进制 | PR 合入 master；不需要长期维护 |
 | `v*` 标签 | 发布 | push 全量（mac 转签名路径） | 三平台 + server + **GitHub Release** | 只从 master 打；正式=`vX.Y.Z`，预发=`v*` 带 `-rc`/`-beta` 段 |
 
 > **预发（beta/rc）也是完整发布，不是"只构建"**：`vX.Y.Z-beta.N` / `-rc.N` 同样要求 tag，同样过全量 CI + 三平台产物，并创建 **Pre-release（Releases 页面可见，带 Pre-release 徽章、资产可下载）**。与正式版的唯一区别是「推送面」：`releases/latest` 自动排除 Pre-release，客户端升级源（update-checker 读 latest）与正式用户都不会收推；镜像侧不打 `latest`/宽版本 tag，只留具体版本。**下载与可见性不受影响，正式用户"不更新"≠"不发布"。**
@@ -34,14 +41,14 @@ master（唯一常绿主干，合并即发布候选）
 ### 1.2 协作流程（每个成员）
 
 1. 从 `master` 切分支：`git checkout -b feat/<功能名>`；
-2. 开发 + 提交，推到远端后 **CI 立即全量运行**：门禁（gate + server）、三平台打包、E2E；
-3. 打开 PR → `pr-summary` job 自动在 PR 内评论**本次提交的四类可下载产物**（安装包 + 服务端二进制），团队任何人都能直接下载安装/部署验证——**不必自己编译**；
+2. 开发 + 提交，推到远端后 **CI 立即全量运行**：门禁（gate + server）、webadmin 变体；**不再打包三平台**（安装包只随 tag 产出）；
+3. 打开 PR → `pr-summary` job 自动在 PR 内评论**本次可下载产物**（`zeokeel-server-linux-amd64`），团队任何人都能直接下载部署验证——**不必自己编译**；
 4. 门禁全绿 + 至少 1 人 review 后 squash/merge 回 `master`；
 5. 每次 push 到该分支都会刷新产物（旧 run 的 Artifacts 仍按 runs 留存，默认 90 天）。
 
 ### 1.3 建议的保护规则（当前未开启，事实见附录 A）
 
-- `master` 开启 Branch Protection：**要求 PR** + 必填检查 `Gate (tests + workspace build)` / `Go server` / `Desktop (Linux)` / `Desktop (Windows installer)` / `Desktop (macOS)`；拒绝直推；
+- `master` 开启 Branch Protection：**要求 PR** + 必填检查 `Gate (tests + workspace build)` / `Go server`。**三个 `Desktop (…)` 应从必需检查中移除**（2026-12-08 起它们只在 tag 上跑，PR 上恒为 skipped —— GitHub 虽按通过计，但留着会长期误导评审人）；这是仓库设置变更，PR 内只能记录，需仓库管理员在 GitHub 侧执行；拒绝直推；
 - tag 推送到 `v*` 直接发布（不需要 PR），由 `release` job 校验版本一致性兜底；
 - fork PR 的门禁照常跑；仅 PR 评论（`pr-summary`）与发布类 secret 不提供。
 
@@ -108,18 +115,21 @@ master（唯一常绿主干，合并即发布候选）
 - `make build-server`（webadmin 前端构建 + Go 静态编译，产物=server 二进制）；
 - 部署脚本 `bash -n` + compose 语法校验（PG18 挂载点运行验证以 `RUN_PG18_MOUNT_CHECK=1` 显式开启）。
 
-### 2.4 产物清单（每次提交）
+### 2.4 产物清单（按触发面）
 
-| Artifact | 内容 | 消费方 |
-|---|---|---|
-| `desktop-Linux` | AppImage + deb | 团队下载安装 / release |
-| `desktop-Windows-installer` | NSIS Setup.exe | 团队 / release |
-| `desktop-macOS` | DMG（正式 tag=签名+公证版） | 团队 / release |
-| `zeokeel-server-linux-amd64` | Go 服务端二进制 | 团队部署 |
-| `workspace-build` | 8 包 lib/ + 桌面构建产物 | 三平台 job（内部复用） |
-| `e2e-report` | 客户端 E2E 报告 + 截图 | 失败排查（`if: always()` 留存） |
+| Artifact | 产出时机 | 内容 | 消费方 |
+|---|---|---|---|
+| `zeokeel-server-linux-amd64` | PR / push / tag | Go 服务端二进制 | 团队部署 |
+| `workspace-build` | PR / push / tag（gate 内） | workspace 包 `lib/**` + 桌面构建产物 | 三平台 job（内部复用） |
+| `desktop-Linux` | **仅 tag** | AppImage（deb 不归集） | `release`（打进镜像） |
+| `desktop-Windows-installer` | **仅 tag** | NSIS Setup.exe | `release`（打进镜像） |
+| `desktop-macOS` | **仅 tag** | DMG（正式 tag = 签名+公证） | `release`（打进镜像） |
+| `e2e-report` | **仅 tag**（随 `desktop-linux`） | 客户端 E2E 报告 + 截图 | 失败排查（`if: always()` 留存） |
+| `macos-preflight-smoke` | 仅手动 `workflow_dispatch` | 未签名 DMG（发版前预检） | 人工核验；**刻意不以 `desktop-` 开头**，避免混进 `release` 的 `pattern: desktop-*` |
 
-> 取用：PR 内的 `pr-summary` 评论 → 点击 Actions 运行页 → Artifacts。也可以 `gh run download <run-id> -n desktop-Linux`。
+> 取用（PR / 分支）：`zeokeel-server-linux-amd64` 可在 `pr-summary` 评论 → Actions 运行页 → Artifacts 下载。
+> 安装包**只在 tag 的 run** 上存在；`gh run download <run-id> -n desktop-Linux` 只对 tag run 有效。
+> 依据：[2026-12-08 决策](decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md)。
 
 ### 2.5 构建复用（消除重复编译）
 
@@ -184,11 +194,11 @@ master（唯一常绿主干，合并即发布候选）
 |---|---|
 | CI 结构 | ✅ 已实施（gate/server/三平台/release/pr-summary） |
 | 重复编译 | ✅ R1-R6 已消除（打包脚本 `--no-prebuild`/`--no-gates`） |
-| 每提交产物 | ✅ 每次 push/PR 四类产物 + PR 评论 |
+| 每提交产物 | ⛔ **已作废（2026-12-08）**：PR / 分支只产 `zeokeel-server-linux-amd64`，三平台安装包只在 tag 上打包；见 [2026-12-08 决策](decisions/2026-12-08-ci-pr-no-installers-and-mac-on-tag.md) |
 | E2E 进 CI | ✅ linux job 接入 |
 | server 门禁补齐 | ✅ gofmt + webadmin 109 测试 |
 | 预发发布链路 | ✅ beta/rc = 打 tag + Pre-release（Release 页面可见、资产可下载）+ 客户端升级源排除；release job 幂等（已存在则更新，2026-09-06 修复） |
-| mac 预发签名 | ✅ 预发 = Developer ID 签名（不公证，`--sign-only` + `dist:mac:dmg`）；正式 = 签名+公证（**含品牌渠道**，2026-09-11 修复）；PR/分支 = 未签名冒烟 |
+| mac 预发签名 | ✅ 预发 = Developer ID 签名（不公证，`--sign-only` + `dist:mac:dmg`）；正式 = 签名+公证（**含品牌渠道**，2026-09-11 修复）；PR/分支 = **不打包**（2026-12-08 起）；发版前手工预检 = `macos-preflight` 的未签名冒烟 |
 | Workflow 命名规范 | ✅ 已实施（§2.8）：CI / Publish server image / Ops · GHCR cleanup / Ops · Notary probe / CodeQL（2026-09-22 起为仓库文件 `codeql.yml`） |
 | master 分支保护 | ✅ 已开启（2026-10-04 实时采样：必需检查 5 条 = Gate / Go server / Desktop×3，`strict` 与 `enforce_admins` 均为真；**不含** CodeQL 的 `Analyze (…)`） |
 | 常用 tag 规范 | ✅ 已有（`vX.Y.Z` 正式 / `-rc`/`-beta` 预发），`version.mjs` 强校验 |

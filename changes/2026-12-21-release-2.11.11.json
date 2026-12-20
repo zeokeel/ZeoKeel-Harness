@@ -1,0 +1,39 @@
+{
+  "id": "2026-12-21-release-2.11.11",
+  "status": "implemented",
+  "intent": {
+    "zh": "发布 v2.11.11：收口 2026-12-08 全仓审计的缺陷修复（网关计费与模型路由、认证与权限、用量与审计、客户端/浏览器、WASM 与定时任务），登记迁移 0092 与策展发布说明，在已通过全量 CI 的合并提交上打出正式 tag。",
+    "en": "Release v2.11.11: consolidate the 2026-12-08 audit fixes (gateway billing and model routing, auth and permissions, usage and audit, client/browser, WASM and scheduled tasks), register migration 0092 and curated release notes, and tag a commit that already passed full CI."
+  },
+  "modules": [
+    "package.json",
+    "packages/host/desktop/package.json",
+    "docs/releases/v2.11.11.md",
+    "scripts/check-release-notes-migrations.mjs",
+    "changes/2026-12-08-au-approvals-counts-paging.json",
+    "changes/2026-12-08-browser-drop-text-redaction.json",
+    "changes/2026-12-08-connectors-outbound-open.json",
+    "changes/2026-12-08-gw-anthropic-stream-billing.json",
+    "changes/2026-12-08-gw-model-routing-chain.json",
+    "changes/2026-12-08-wc-cron-caller-permission.json",
+    "changes/2026-12-08-wc-cron-ledger-churn.json",
+    "changes/2026-12-08-wc-wasm-proof-budget.json",
+    "changes/2026-12-08-wa-replay-guard-head-pop.json",
+    "changes/2026-12-09-wa-w12-diag-partial-index.json"
+  ],
+  "acceptance": [
+    {
+      "criterion": "两处 manifest 为 2.11.11，版本与发布说明通过本地检查（含迁移清单锚点与发布链登记），发布 PR 的 CI 全绿。",
+      "evidence": "guard",
+      "command": "node scripts/version.mjs manifests && node scripts/check-change-intent.mjs && node scripts/check-release-notes-migrations.mjs --self-test"
+    },
+    {
+      "criterion": "合并后的提交上打出的 v2.11.11 正式 tag 完成 tag CI：三平台客户端构建、全部渠道镜像打包、R2 发布与 GitHub Release 均成功。",
+      "evidence": "guard",
+      "command": "gh run list --workflow=ci.yml --limit 5 && gh release view v2.11.11"
+    }
+  ],
+  "risk": "本版包含客户端安全口径变化（智能体按员工分身访问网络与本地资源）和服务端计费/权限修复；需按发布说明告知管理员在升级前评估隔离边界。服务端数据库仅新增 0092 部分索引，但旧版二进制会拒绝未知的 92 号迁移记录，回滚需先删除该记录并移除索引。",
+  "rollback": "服务端回退到 v2.11.10 镜像前，先停服、删除 schema_migrations 中 version=92 的记录并 DROP INDEX idx_wasm_call_events_app_failed，再切回旧镜像；客户端回退到上一版安装包。若恢复升级前 pg_dump，会丢失升级后写入的数据，需先确认。",
+  "verification": []
+}
